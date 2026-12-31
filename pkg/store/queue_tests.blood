@@ -1,0 +1,342 @@
+namespace store;
+
+priv fn offline() -> domain.AppError { domain.AppError.CopilotRuntime("offline") }
+
+priv fn bad_reply() -> domain.AppError { domain.AppError.CopilotSchema("not JSON") }
+
+test "an unfinished message is retried later and after a restart" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        let batch = one("m-1")
+        provide { Store.Sqlite(db_in(dir)) } {
+            assert ports.Store.enqueue_message(batch.messages[0], at(0))?
+            assert !ports.Store.enqueue_message(batch.messages[0], at(0))?
+            assert ids(ports.Store.take_due_messages(at(0), 10)?) == ["m-1"]
+            assert ports.Store.take_due_messages(at(0), 10)?.is_empty()
+
+            ports.Store.postpone_messages(batch, offline(), at(0))?
+            assert ports.Store.take_due_messages(at(0), 10)?.is_empty()
+            assert ids(ports.Store.take_due_messages(at(5), 10)?) == ["m-1"]
+            // Being investigated again, so it is not handed out twice.
+            assert ports.Store.take_due_messages(at(5), 10)?.is_empty()
+        }
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.recover_interrupted_work(at(0))?
+            let due = ports.Store.take_due_messages(at(0), 10)?
+            assert due.len() == 1 && due[0] == batch.messages[0]
+
+            ports.Store.finish_messages(batch, .DroppedByTriage, .Some("FYI only"), at(6))?
+            ports.Store.recover_interrupted_work(at(7))?
+            assert ports.Store.take_due_messages(at(100), 10)?.is_empty()
+            assert !ports.Store.enqueue_message(batch.messages[0], at(100))?
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "claims are bounded and oldest first, and overflow drains across a restart without gaps or duplicates" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        let drained: Vec<str> = []
+        provide { Store.Sqlite(db_in(dir)) } {
+            // Stored out of order, with two that arrived at the same instant.
+            for pair in [("m-5", 5i64), ("m-2", 2), ("m-7", 7), ("m-1", 1), ("m-4b", 4), ("m-4a", 4), ("m-3", 3)] {
+                let (id, minute) = pair
+                assert ports.Store.enqueue_message(message(id, at(minute)), at(10))?
+            }
+            assert ports.Store.take_due_messages(at(10), 0)?.is_empty()
+            let first = ports.Store.take_due_messages(at(10), 3)?
+            assert ids(first) == ["m-1", "m-2", "m-3"]
+            for m in first { drained.push(m.message_id.clone()) }
+            ports.Store.finish_messages(batch_of(first), .CardCreated, .None, at(11))?
+        }
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.recover_interrupted_work(at(12))?
+            for round in 0..3 {
+                for m in ports.Store.take_due_messages(at(12), 2)? { drained.push(m.message_id.clone()) }
+            }
+            assert ports.Store.take_due_messages(at(12), 2)?.is_empty()
+        }
+        assert drained == ["m-1", "m-2", "m-3", "m-4a", "m-4b", "m-5", "m-7"]
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+priv fn in_chat(chat: str) -> domain.Message {
+    domain.Message { conversation_id: chat.clone(), ..message("1700000000000", at(0)) }
+}
+
+test "the same message id in two chats is two Messages" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            for chat in ["chat-a", "chat-b", "chat-c"] { assert ports.Store.enqueue_message(in_chat(chat), at(0))? }
+            let claimed = ports.Store.take_due_messages(at(0), 10)?
+            assert claimed.len() == 3
+
+            ports.Store.postpone_messages(batch_of([in_chat("chat-a")]), bad_reply(), at(0))?
+            ports.Store.finish_messages(batch_of([in_chat("chat-b")]), .DroppedByTriage, .Some("FYI only"), at(0))?
+            let source = domain.SourceRecord { source: .Teams, conversation_id: "chat-c", message_id: "1700000000000", received_at: at(0) }
+            ports.Store.insert_card(domain.Card { sources: [source.clone()], actions: [], traces: [], ..sample_card() })?
+
+            ports.Store.recover_interrupted_work(at(0))?
+            let left = ports.Store.take_due_messages(days(1), 10)?
+            assert left.len() == 1 && left[0].conversation_id == "chat-a"
+            assert ports.Store.search_history("pipeline", 10)?.len() == 1
+            assert ports.Store.search_history("fail", 10)?.len() == 4
+
+            let same_chat_source = domain.SourceRecord { conversation_id: "chat-d", ..source.clone() }
+            let repeat = domain.Card { id: "card-2", sources: [same_chat_source], actions: [], traces: [], ..sample_card() }
+            assert ports.Store.join_card("card-1", repeat, batch_of([in_chat("chat-d")]), at(1))?
+            assert load("card-1")?.sources.len() == 2
+
+            ports.Store.record_sent(domain.SentRecord { kind: .Teams, remote_id: "5", conversation_key: "chat-a", text: "Yes", sent_at: at(1) })?
+            ports.Store.record_sent(domain.SentRecord { kind: .Teams, remote_id: "5", conversation_key: "chat-b", text: "No", sent_at: at(2) })?
+            assert ports.Store.sent_records(.Teams)?.len() == 2
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "unreadable queued rows are set aside with a diagnostic and do not use up the claim" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            for pair in [("m-1", 1i64), ("m-2", 2), ("m-3", 3), ("m-4", 4), ("m-5", 5)] {
+                let (id, minute) = pair
+                assert ports.Store.enqueue_message(message(id, at(minute)), at(10))?
+            }
+        }
+        {
+            let db = bsqlite.Database.open_rw(db_in(dir))?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE pending SET payload = '{' WHERE message_id IN ('m-1', 'm-2', 'm-4')")?
+        }
+        provide { Store.Sqlite(db_in(dir)) } {
+            assert ids(ports.Store.take_due_messages(at(10), 2)?) == ["m-3", "m-5"]
+            let log = ports.Store.query_audit(domain.AuditQuery { event_type: .Some("message_unreadable"), search: .None })?
+            assert log.len() == 3 && log[2].details_json.contains("\"messageId\":\"m-1\"")
+            assert log[2].details_json.contains("unreadable stored record")
+        }
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.recover_interrupted_work(at(11))?
+            assert ids(ports.Store.take_due_messages(at(11), 10)?) == ["m-3", "m-5"]
+            assert ports.Store.query_audit(everything())?.len() == 3
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a queued row whose payload does not belong to its key is set aside, not handed out" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            for pair in [("m-1", 1i64), ("m-2", 2), ("m-3", 3), ("m-4", 4), ("m-5", 5), ("m-6", 6)] {
+                let (id, minute) = pair
+                assert ports.Store.enqueue_message(message(id, at(minute)), at(10))?
+            }
+        }
+        {
+            let db = bsqlite.Database.open_rw(db_in(dir))?
+            defer bsqlite.Database.close(move db)
+            for change in [("m-1", "\"m-1\"", "\"m-9\""), ("m-2", "\"teams\"", "\"slack\""),
+                           ("m-3", "\"conv-1\"", "\"conv-2\""), ("m-4", "\"teams\"", "\"outlook\"")] {
+                let (id, old, new) = change
+                let _ = db.exec("UPDATE pending SET payload = replace(payload, '${old}', '${new}') WHERE message_id = '${id}'")?
+            }
+        }
+        provide { Store.Sqlite(db_in(dir)) } {
+            assert ids(ports.Store.take_due_messages(at(10), 2)?) == ["m-5", "m-6"]
+            let log = ports.Store.query_audit(domain.AuditQuery { event_type: .Some("message_unreadable"), search: .None })?
+            assert log.len() == 4 && log[3].details_json.contains("\"messageId\":\"m-1\"")
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "only other people's messages without a card count as handled quietly" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            for id in ["mine", "muted", "fyi", "scope", "broken", "waiting"] {
+                assert ports.Store.enqueue_message(message(id, at(0)), at(0))?
+            }
+            ports.Store.finish_messages(one("mine"), .DroppedByFilter, .Some("self_message"), at(1))?
+            ports.Store.finish_messages(one("muted"), .DroppedByFilter, .Some("muted_sender"), at(1))?
+            ports.Store.finish_messages(one("fyi"), .DroppedByTriage, .Some("FYI only"), at(1))?
+            ports.Store.finish_messages(one("scope"), .OutOfScopeSkipped, .None, at(1))?
+            ports.Store.finish_messages(one("broken"), .Failed, .Some("x"), at(1))?
+
+            assert ports.Store.count_handled_quietly(at(-1))? == 3
+            assert ports.Store.count_handled_quietly(at(24 * 60))? == 0
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a message that keeps failing is given up after twelve attempts and logged" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            let batch = one("m-1")
+            assert ports.Store.enqueue_message(batch.messages[0], at(0))?
+            let minute = 0i64
+            let attempts: u64 = 0
+            loop {
+                ports.Store.postpone_messages(batch, bad_reply(), at(minute))?
+                attempts += 1
+                minute += 120
+                if ports.Store.take_due_messages(at(minute), 10)?.is_empty() { break }
+                assert attempts < 100
+            }
+            assert attempts == 12
+            let log = ports.Store.query_audit(domain.AuditQuery { event_type: .Some("message_failed"), search: .None })?
+            assert log.len() == 1
+            assert log[0].details_json.contains("\"messageIds\":[\"m-1\"]")
+            assert log[0].details_json.contains("not JSON")
+            assert ports.Store.count_handled_quietly(at(-1))? == 0
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "backoff doubles from one minute and is capped at an hour" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            let batch = one("m-1")
+            assert ports.Store.enqueue_message(batch.messages[0], at(0))?
+            let minute = 0i64
+            for wait in [1i64, 2, 4, 8, 16, 32, 60, 60] {
+                ports.Store.postpone_messages(batch, bad_reply(), at(minute))?
+                let early = std.time.Timestamp { ns: at(minute + wait).ns - 1_000_000_000 }
+                assert ports.Store.take_due_messages(early, 10)?.is_empty()
+                minute += wait
+                assert ports.Store.take_due_messages(at(minute), 10)?.len() == 1
+            }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a long outage does not use up a message's attempts, but a week-old message is given up" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            let batch = one("m-1")
+            assert ports.Store.enqueue_message(batch.messages[0], at(0))?
+            let minute = 0i64
+            for hour in 0..72 {
+                ports.Store.postpone_messages(batch, offline(), at(minute))?
+                minute += 60
+                assert ports.Store.take_due_messages(at(minute), 10)?.len() == 1
+            }
+            // One bad answer after the outage must not be the last straw.
+            ports.Store.postpone_messages(batch, bad_reply(), at(minute))?
+            minute += 60
+            assert ports.Store.take_due_messages(at(minute), 10)?.len() == 1
+
+            minute += 7 * 24 * 60
+            ports.Store.postpone_messages(batch, offline(), at(minute))?
+            assert ports.Store.take_due_messages(at(minute + 24 * 60), 10)?.is_empty()
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "watermarks, sent ids, the org cache and pause survive a restart" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        let leader = " Pat.Taylor@Example.com "
+        let watermark = domain.Watermark { source: .Outlook, last_item_at: at(1), last_poll_at: at(2) }
+        provide { Store.Sqlite(db_in(dir)) } {
+            assert ports.Store.watermark(.Outlook)? is .None
+            ports.Store.set_watermark(domain.Watermark { source: .Outlook, last_item_at: at(0), last_poll_at: at(0) })?
+            ports.Store.set_watermark(watermark)?
+
+            ports.Store.record_sent(sent("r-1", at(1)))?
+            ports.Store.record_sent(sent("r-1", at(2)))?
+            ports.Store.record_sent(domain.SentRecord { kind: .Outlook, remote_id: "r-2", conversation_key: "mail", text: "Done", sent_at: at(1) })?
+            // A reply that returned no id is kept by Conversation, text and time.
+            ports.Store.record_sent(sent("", at(3)))?
+            ports.Store.record_sent(sent("", at(4)))?
+
+            let unknown = ports.Store.org_members(leader)?
+            assert unknown.members.is_empty() && !unknown.complete
+            assert ports.Store.org_synced_at(leader)? is .None
+            let members: Vec<domain.OrgMember> = [
+                domain.OrgMember { email: "pat.taylor@example.com", name: "Pat Taylor", manager_email: .None, depth: 0 },
+                domain.OrgMember { email: " Alex.Morgan@Example.com", name: "Alex Morgan", manager_email: .Some("Pat.Taylor@example.com"), depth: 1 },
+            ]
+            ports.Store.replace_org_hierarchy(leader, domain.OrgHierarchy { members: [], complete: false }, at(1))?
+            ports.Store.replace_org_hierarchy(leader, domain.OrgHierarchy { members, complete: true }, at(5))?
+            ports.Store.set_paused(true)?
+        }
+        provide { Store.Sqlite(db_in(dir)) } {
+            assert ports.Store.watermark(.Outlook)? == .Some(watermark)
+            assert ports.Store.watermark(.Teams)? is .None
+
+            let teams = ports.Store.sent_records(.Teams)?
+            assert teams.len() == 3
+            assert teams[0] == sent("r-1", at(2)) && teams[2] == sent("", at(4))
+            assert ports.Store.sent_records(.Outlook)?.len() == 1
+
+            let org = ports.Store.org_members("pat.taylor@example.com")?
+            assert org.complete && org.members.len() == 2
+            assert org.members[1].email == "alex.morgan@example.com"
+            assert org.members[1].manager_email == .Some("pat.taylor@example.com")
+            assert ports.Store.org_synced_at(leader)? == .Some(at(5))
+
+            ports.Store.replace_org_hierarchy(leader, domain.OrgHierarchy { members: org.members.clone(), complete: false }, at(6))?
+            assert !ports.Store.org_members(leader)?.complete
+
+            assert ports.Store.is_paused()?
+            ports.Store.set_paused(false)?
+            assert !ports.Store.is_paused()?
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "mutes are one per target, expire, and can be removed" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            let chat = domain.Mute { source: .Teams, kind: .Conversation, target_id: "conv-1", label: "Chat", muted_at: at(0), expires_at: .None }
+            let sam = domain.Mute { source: .Outlook, kind: .Sender, target_id: "sam@example.com", label: "Sam", muted_at: at(1), expires_at: .Some(at(60)) }
+            ports.Store.add_mute(chat)?
+            ports.Store.add_mute(sam)?
+            ports.Store.add_mute(domain.Mute { label: "Renamed chat", muted_at: at(2), ..chat.clone() })?
+
+            let active = ports.Store.active_mutes(at(3))?
+            assert active.len() == 2
+            assert active[0].label == "Renamed chat" && active[1].label == "Sam"
+            assert ports.Store.active_mutes(at(60))?.len() == 1
+
+            ports.Store.remove_mute(active[0].id)?
+            assert ports.Store.active_mutes(at(3))?.len() == 1
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a database made by a newer version is refused and left alone" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } { ports.Store.set_paused(true)? }
+        {
+            let db = bsqlite.Database.open_rw(db_in(dir))?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("PRAGMA user_version = 99")?
+        }
+
+        let outcome = try {
+            provide { Store.Sqlite(db_in(dir)) } { let _ = ports.Store.is_paused()? }
+            "opened"
+        } catch {
+            e => e.message(),
+        }
+        assert outcome.contains("newer version")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

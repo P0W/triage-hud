@@ -1,0 +1,471 @@
+namespace comms;
+
+// The poller's watermark has nanoseconds, which Graph must not see as `+00:00`.
+const SINCE: str = "2026-12-28T10:00:00.123456789Z"
+const ME: str = "alex.morgan@example.com"
+
+priv fn since() -> std.time.Timestamp fails { std.Malformed } { std.time.parse_rfc3339(SINCE)? }
+
+priv fn chat_message(id: str, user: str, at: str, text: str) -> str {
+    "{\"id\":\"${id}\",\"messageType\":\"message\",\"createdDateTime\":\"${at}\",\"lastModifiedDateTime\":\"${at}\",\"deletedDateTime\":null,\"replyToId\":null,\"webUrl\":null,\"from\":{\"application\":null,\"user\":{\"id\":\"${user}\",\"displayName\":\"${user}\"}},\"body\":{\"contentType\":\"html\",\"content\":\"<p>${text}</p>\"},\"mentions\":[]}"
+}
+
+priv fn chat(id: str, kind: str, last_at: str) -> str {
+    let topic = if kind == "group" { "\"Core Platform\"" } else { "null" }
+    "{\"id\":\"${id}\",\"chatType\":\"${kind}\",\"topic\":${topic},\"lastMessagePreview\":{\"id\":\"p\",\"createdDateTime\":\"${last_at}\"}}"
+}
+
+priv fn list(items: str) -> str { "{\"value\":[${items}]}" }
+
+priv fn members() -> str {
+    list("{\"userId\":\"u-sam\",\"email\":\"Sam@Example.com\"},{\"userId\":\"u-alex\",\"email\":\"${ME}\"}")
+}
+
+priv fn ids(messages: Vec<domain.Message>) -> str {
+    let out = ""
+    for m in messages {
+        if out.len() > 0 { out.push(",") }
+        out.push(m.message_id)
+    }
+    out
+}
+
+test "an outlook poll reads the live envelope and decodes the body" {
+    let script = new_script()
+    defer release_script(move script)
+    serve(script, "/me/mailFolders/inbox/messages", list("{\"id\":\"mail-1\",\"conversationId\":\"conv-1\",\"subject\":\"PR 42\",\"receivedDateTime\":\"2026-12-28T10:05:00Z\",\"from\":{\"emailAddress\":{\"name\":\"Sam Lee\",\"address\":\"sam@example.com\"}},\"replyTo\":[{\"emailAddress\":{\"name\":\"Team\",\"address\":\"team@example.com\"}}],\"body\":{\"contentType\":\"html\",\"content\":\"<p>Sam&nbsp;&amp;&nbsp;I can&#39;t merge &lt;main&gt;, can you review?</p>\"},\"internetMessageHeaders\":[{\"name\":\"List-Unsubscribe\",\"value\":\"x\"}]}"))
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        let got = ports.WorkIq.poll_outlook(since()?, 10, false)?
+        assert got.len() == 1
+        assert got[0].sender.email == "sam@example.com"
+        assert got[0].reply_to[0].email == "team@example.com"
+        assert got[0].body_plain == "Sam & I can't merge <main>, can you review?"
+        assert got[0].has_auto_submitted_header
+        let _ = ports.WorkIq.poll_outlook(since()?, 10, true)?
+    }
+    let urls = fetched_urls(script)
+    assert urls[1].contains("receivedDateTime gt 2026-12-28T10:00:00Z&") && !urls[1].contains("isRead")
+    assert urls[0].contains("internetMessageHeaders")
+    assert urls[0].contains("receivedDateTime gt 2026-12-28T10:00:00Z and isRead eq false")
+}
+
+test "a teams poll walks recent chats and resolves sender emails" {
+    let script = new_script()
+    defer release_script(move script)
+    serve(script, "/me/chats?", list("${chat("chat-1", "oneOnOne", "2026-12-28T10:05:00.5Z")},${chat("chat-old", "oneOnOne", "2026-12-27T10:05:00Z")}"))
+    // A reaction resurfaces an old message.
+    serve(script, "/chats/chat-1/messages", list("${chat_message("m-new", "u-sam", "2026-12-28T10:05:00.5Z", "Is PR 42 ready?")},${chat_message("m-reacted", "u-sam", "2026-12-20T10:00:00Z", "old")}"))
+    serve(script, "/chats/chat-1/members", members())
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        let got = ports.WorkIq.poll_teams(since()?, since()?, 10)?
+        assert ids(got) == "m-new"
+        assert got[0].conversation_id == "chat-1"
+        assert got[0].sender.email == "sam@example.com"
+        assert got[0].is_direct_one_on_one && !got[0].is_from_bot
+        assert got[0].body_plain == "Is PR 42 ready?"
+    }
+    for url in fetched_urls(script) { assert !url.contains("chat-old") }
+}
+
+priv fn read_until(chat: str, at: str) -> str {
+    "${chat[0..chat.len() - 1]},\"viewpoint\":{\"lastMessageReadDateTime\":\"${at}\"}}"
+}
+
+test "catching up reads older chats only when unread, from where the user stopped" {
+    let script = new_script()
+    defer release_script(move script)
+    let unread = read_until(chat("chat-unread", "oneOnOne", "2026-12-27T10:00:00Z"), "2026-12-26T10:00:00Z")
+    let never = read_until(chat("chat-never", "oneOnOne", "2026-12-26T09:00:00Z"), "0001-01-01T00:00:00Z")
+    let read = read_until(chat("chat-read", "oneOnOne", "2026-12-26T08:00:00Z"), "2026-12-26T08:00:00Z")
+    let ancient = read_until(chat("chat-ancient", "oneOnOne", "2026-12-01T10:00:00Z"), "0001-01-01T00:00:00Z")
+    serve(script, "/me/chats?", list("${unread},${never},${read},${ancient}"))
+    serve(script, "/chats/chat-unread/messages", list("${chat_message("m-new", "u-sam", "2026-12-27T10:00:00Z", "Any update?")},${chat_message("m-read", "u-sam", "2026-12-26T09:00:00Z", "Hi")}"))
+    serve(script, "/chats/chat-never/messages", list("${chat_message("m-never", "u-sam", "2026-12-26T09:00:00Z", "Hello")},${chat_message("m-ancient", "u-sam", "2026-12-02T09:00:00Z", "Old")}"))
+    serve(script, "/chats/chat-unread/members", members())
+    serve(script, "/chats/chat-never/members", members())
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        assert ids(ports.WorkIq.poll_teams(since()?, std.time.parse_rfc3339("2026-12-21T10:00:00Z")?, 10)?) == "m-never,m-new"
+        assert ports.WorkIq.poll_teams(since()?, since()?, 10)?.is_empty()
+    }
+    for url in fetched_urls(script) { assert !url.contains("chat-read") && !url.contains("chat-ancient") }
+}
+
+test "a person mention is not a channel blast and system events are skipped" {
+    let script = new_script()
+    defer release_script(move script)
+    let mention = std.text.replace(chat_message("m-1", "u-sam", "2026-12-28T10:05:00Z", "Alex please look"), "\"mentions\":[]",
+        "\"mentions\":[{\"id\":0,\"mentionText\":\"Alex\",\"mentioned\":{\"conversation\":null,\"user\":{\"id\":\"u-alex\",\"displayName\":\"Alex\"}}}]")
+    let system = std.text.replace(chat_message("m-2", "u-sam", "2026-12-28T10:06:00Z", "joined"), "\"messageType\":\"message\"", "\"messageType\":\"systemEventMessage\"")
+    serve(script, "/me/chats?", list(chat("chat-1", "group", "2026-12-28T10:06:00Z")))
+    serve(script, "/chats/chat-1/messages", list("${system},${mention}"))
+    serve(script, "/chats/chat-1/members", members())
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        let got = ports.WorkIq.poll_teams(since()?, since()?, 10)?
+        assert ids(got) == "m-1"
+        assert got[0].mentions[0].email == ME
+        assert !got[0].is_channel_wide_mention && !got[0].is_direct_one_on_one
+        assert got[0].subject_or_channel == "Core Platform"
+    }
+}
+
+priv fn serve_one_bad_chat(script: view std.sync.Shared<std.sync.Mutex<Script>>, status: u32) {
+    serve(script, "/me/chats?", list("${chat("chat-bad", "group", "2026-12-28T10:06:00Z")},${chat("chat-1", "oneOnOne", "2026-12-28T10:05:00Z")}"))
+    refuse(script, "/chats/chat-bad/", status)
+    serve(script, "/chats/chat-1/messages", list(chat_message("m-1", "u-sam", "2026-12-28T10:05:00Z", "hi")))
+    serve(script, "/chats/chat-1/members", members())
+}
+
+priv fn teams_poll_fails(at: std.time.Timestamp) -> bool needs { ports.WorkIq } {
+    try {
+        let _ = ports.WorkIq.poll_teams(at, at, 10)?
+        false
+    } catch { e => e is .McpToolError { .. } }
+}
+
+test "a teams poll skips a forbidden chat but fails when throttled" {
+    let forbidden = new_script()
+    defer release_script(move forbidden)
+    serve_one_bad_chat(forbidden, 403)
+    provide { TestHost, McpTransport.Scripted(forbidden.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        assert ids(ports.WorkIq.poll_teams(since()?, since()?, 10)?) == "m-1"
+    }
+
+    // Succeeding here would advance the watermark past the unread chat.
+    let throttled = new_script()
+    defer release_script(move throttled)
+    serve_one_bad_chat(throttled, 429)
+    provide { TestHost, McpTransport.Scripted(throttled.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        assert teams_poll_fails(since()?)
+    }
+}
+
+test "a busy chat is read page by page, oldest first" {
+    let script = new_script()
+    defer release_script(move script)
+    serve(script, "/me/chats?", list(chat("chat-1", "group", "2026-12-28T10:06:00Z")))
+    serve(script, "/chats/chat-1/messages?$$skiptoken=2", list(chat_message("m-1", "u-sam", "2026-12-28T10:05:00Z", "first")))
+    serve(script, "/chats/chat-1/messages", "{\"value\":[${chat_message("m-2", "u-sam", "2026-12-28T10:06:00Z", "second")}],\"@odata.nextLink\":\"https://graph.microsoft.com/v1.0/chats/chat-1/messages?$$skiptoken=2\"}")
+    serve(script, "/chats/chat-1/members", members())
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        assert ids(ports.WorkIq.poll_teams(since()?, since()?, 1)?) == "m-1,m-2"
+    }
+}
+
+test "the stale check finds the user's own reply in both providers" {
+    let script = new_script()
+    defer release_script(move script)
+    serve(script, "/chats/chat-1/messages", list(chat_message("m-9", "u-alex", "2026-12-28T10:30:00Z", "Done")))
+    serve(script, "/chats/chat-1/members", members())
+    let draft = "{\"id\":\"d\",\"isDraft\":true,\"receivedDateTime\":\"2026-12-28T10:40:00Z\",\"from\":{\"emailAddress\":{\"address\":\"${ME}\"}},\"bodyPreview\":\"unsent\"}"
+    let sent = "{\"id\":\"mail-2\",\"receivedDateTime\":\"2026-12-28T10:30:00Z\",\"from\":{\"emailAddress\":{\"address\":\"${ME}\"}},\"bodyPreview\":\"Replied\"}"
+    serve(script, "/me/messages", list("${draft},${sent}"))
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        let teams = ports.WorkIq.check_stale(.Teams, "chat-1", "Alex.Morgan@example.com", since()?)?
+        assert teams.is_stale
+        assert teams.latest_user_reply_snippet == .Some("Done")
+        let outlook = ports.WorkIq.check_stale(.Outlook, "conv-1", ME, since()?)?
+        assert outlook.is_stale
+        assert outlook.latest_user_reply_snippet == .Some("Replied")
+    }
+}
+
+priv fn stale_outcome(source: domain.Source, email: str, at: std.time.Timestamp) -> str needs { ports.WorkIq } {
+    try {
+        if ports.WorkIq.check_stale(source, "chat-1", email, at)?.is_stale { "stale" } else { "fresh" }
+    } catch {
+        domain.AppError.Config { .. } => "config",
+        domain.AppError.McpToolError { .. } => "unknown",
+        e => "other: ${e.message()}",
+    }
+}
+
+test "the stale check needs the user's email" {
+    let script = new_script()
+    defer release_script(move script)
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        assert stale_outcome(.Outlook, " ", since()?) == "config"
+    }
+    assert fetched_urls(script).is_empty()
+}
+
+priv fn serve_fifty_messages(script: view std.sync.Shared<std.sync.Mutex<Script>>, last_at: str) {
+    let items = ""
+    for i in 0..49 { items.push("${chat_message("m-${i}", "u-sam", "2026-12-28T10:30:00Z", "hi")},") }
+    items.push(chat_message("m-49", "u-sam", last_at, "hi"))
+    serve(script, "/chats/chat-1/messages", list(items))
+    serve(script, "/chats/chat-1/members", members())
+}
+
+test "the stale check fails when newer messages do not fit in one read" {
+    // The user's own reply could be just beyond the page.
+    let full = new_script()
+    defer release_script(move full)
+    serve_fifty_messages(full, "2026-12-28T10:30:00Z")
+    provide { TestHost, McpTransport.Scripted(full.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        assert stale_outcome(.Teams, ME, since()?) == "unknown"
+    }
+
+    let reaches_back = new_script()
+    defer release_script(move reaches_back)
+    serve_fifty_messages(reaches_back, "2026-12-28T09:00:00Z")
+    provide { TestHost, McpTransport.Scripted(reaches_back.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        assert stale_outcome(.Teams, ME, since()?) == "fresh"
+    }
+}
+
+test "thread context is the latest messages oldest first" {
+    let script = new_script()
+    defer release_script(move script)
+    serve(script, "/me/messages?", list("{\"receivedDateTime\":\"2026-12-28T10:30:00Z\",\"from\":{\"emailAddress\":{\"name\":\"Sam\"}},\"bodyPreview\":\"second\"},{\"receivedDateTime\":\"2026-12-28T10:00:00Z\",\"from\":{\"emailAddress\":{\"name\":\"Alex\"}},\"bodyPreview\":\"first\"}"))
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        let lines = ports.WorkIq.thread_context(.Outlook, "it's", 2)?
+        assert lines.len() == 2
+        assert lines[0] == "[2026-12-28T10:00:00Z] Alex: first"
+        assert lines[1] == "[2026-12-28T10:30:00Z] Sam: second"
+    }
+    assert fetched_urls(script)[0].contains("conversationId eq 'it''s'")
+}
+
+test "mail thread context follows pages, prefers the full unquoted body and skips drafts" {
+    let script = new_script()
+    defer release_script(move script)
+    serve(script, "/me/messages?$$skip=1", list("{\"receivedDateTime\":\"2026-12-27T10:00:00Z\",\"from\":{\"emailAddress\":{\"name\":\"Alex\"}},\"bodyPreview\":\"start\"}"))
+    serve(script, "/me/messages?", "{\"value\":[{\"isDraft\":true,\"receivedDateTime\":\"2026-12-28T11:00:00Z\",\"bodyPreview\":\"unsent\"},{\"receivedDateTime\":\"2026-12-28T10:30:00Z\",\"from\":{\"emailAddress\":{\"name\":\"Sam\"}},\"bodyPreview\":\"cut\",\"uniqueBody\":{\"content\":\"<p>the whole text</p>\"}}],\"@odata.nextLink\":\"https://graph.microsoft.com/v1.0/me/messages?$$skip=1\"}")
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        assert ports.WorkIq.thread_context(.Outlook, "c", 100)? == ["[2026-12-27T10:00:00Z] Alex: start", "[2026-12-28T10:30:00Z] Sam: the whole text"]
+    }
+}
+
+test "org sync reads reports across pages" {
+    let script = new_script()
+    defer release_script(move script)
+    serve(script, "/users/pat@example.com/directReports?$$skiptoken=2", list("{\"displayName\":\"Bo\",\"mail\":\"bo@example.com\"}"))
+    serve(script, "/users/pat@example.com/directReports", "{\"value\":[{\"displayName\":\"Alex\",\"mail\":null,\"userPrincipalName\":\"Alex.Morgan@example.com\"}],\"@odata.nextLink\":\"https://graph.microsoft.com/v1.0/users/pat@example.com/directReports?$$skiptoken=2\"}")
+    serve(script, "/users/alex.morgan@example.com/directReports", list(""))
+    serve(script, "/users/bo@example.com/directReports", list(""))
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        let org = ports.WorkIq.org_hierarchy("Pat@example.com", "Pat")?
+        assert org.complete
+        assert org.members.len() == 3
+        assert org.members[1].email == ME
+        assert org.members[1].manager_email == .Some("pat@example.com")
+        assert org.members[2].depth == 1
+    }
+}
+
+priv fn org_outcome() -> str needs { ports.WorkIq } {
+    try {
+        let org = ports.WorkIq.org_hierarchy("pat@example.com", "Pat")?
+        "${org.members.len()} ${org.complete}"
+    } catch { e => "failed: ${e.message()}" }
+}
+
+test "a failed lookup below the leader leaves the org incomplete, and at the leader fails" {
+    let partial = new_script()
+    defer release_script(move partial)
+    serve(partial, "/users/pat@example.com/directReports", list("{\"displayName\":\"Alex\",\"mail\":\"alex@example.com\"}"))
+    refuse(partial, "/users/alex@example.com/directReports", 403)
+    provide { TestHost, McpTransport.Scripted(partial.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        assert org_outcome() == "2 false"
+    }
+
+    let broken = new_script()
+    defer release_script(move broken)
+    refuse(broken, "/users/", 403)
+    provide { TestHost, McpTransport.Scripted(broken.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        assert org_outcome().starts_with("failed: ")
+    }
+}
+
+test "an org walk cut at the depth limit is incomplete" {
+    let script = new_script()
+    defer release_script(move script)
+    for i in 0..8 {
+        serve(script, "/users/p${i}@x/directReports", list("{\"mail\":\"p${i + 1}@x\"}"))
+    }
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        let org = ports.WorkIq.org_hierarchy("p0@x", "Lead")?
+        assert org.members.len() == 7
+        assert !org.complete
+    }
+}
+
+test "replies use the tools and arguments Work IQ accepts" {
+    let script = new_script()
+    defer release_script(move script)
+    answer_writes(script, "{\"isError\":false,\"structuredContent\":{\"data\":{\"id\":\"sent-1\"},\"statusCode\":201}}")
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        let _ = ports.WorkIq.send_outlook_reply("mail-1", false, "On \"it\"", "")?
+        assert ports.WorkIq.send_teams_reply("19:a_b@unq.gbl.spaces", "m-1", .None, "On it\n<b>", "🤖 By AI & me")? == "sent-1"
+        let _ = ports.WorkIq.send_outlook_reply("mail-1", true, "All", "By AI")?
+    }
+    let writes = written(script)
+    assert writes.len() == 3
+    assert writes[0] == "do_action {\"actionUrl\":\"/me/messages/mail-1/reply\",\"jsonBody\":{\"comment\":\"On \\\"it\\\"\"}}"
+    assert writes[1].starts_with("do_action {\"actionUrl\":\"/chats/19:a_b@unq.gbl.spaces/messages/replyWithQuote\",\"jsonBody\":{\"messageIds\":[\"m-1\"],")
+    assert writes[1].contains("<p>On it<br>&lt;b&gt;</p><hr><p align=\\\"right\\\"><span style=\\\"font-size:small\\\"><em><span style=\\\"font-size:x-small\\\">🤖</span> By AI &amp; me</em></span></p>")
+    assert writes[2].contains("/me/messages/mail-1/replyAll") && writes[2].contains("All\\n\\n──────────\\nBy AI")
+}
+
+test "a group reply goes to the message's thread, and is quoted only where there are none" {
+    let script = new_script()
+    defer release_script(move script)
+    script.with_mutex(|mut s: Script| { s.thread_answer = .Some("77") })
+    provide { TestHost, McpTransport.Scripted(script.share()) } {
+        provide { TeamsThreads.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+            configure_workiq("workiq", [])?
+            assert ports.WorkIq.send_teams_reply("19:abc@thread.v2", "m-2", .Some("m-1"), "Hi", "")? == "77"
+            assert written(script).is_empty()
+            script.with_mutex(|mut s: Script| { s.thread_answer = .None })
+            let _ = ports.WorkIq.send_teams_reply("19:meeting_x@thread.v2", "m-3", .None, "Hi", "")?
+            assert written(script).len() == 1 && written(script)[0].contains("[\"m-3\"]")
+            // A failure may mean it was sent, so nothing else is tried.
+            script.with_mutex(|mut s: Script| { s.thread_fails = .Some(domain.AppError.McpUnconfirmed { server: "t", detail: "d" }) })
+            assert reply_outcome() == "unconfirmed"
+            assert written(script).len() == 1
+        }
+    }
+    let threads = script.with_mutex(|mut s: Script| -> Vec<str> { s.threads.clone() })
+    assert threads[0] == "$TEST_TEAMS_API 19:abc@thread.v2 m-2 m-1 <p>Hi</p>"
+}
+
+test "without a Teams chat service a group reply is not sent, and a one-to-one reply is" {
+    let script = new_script()
+    defer release_script(move script)
+    provide { TestHost, McpTransport.Scripted(script.share()) } {
+        provide { TeamsThreads.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+            configure_workiq_at("workiq", [], "")?
+            assert reply_outcome().contains("set Teams chat service under Connections")
+            assert written(script).is_empty()
+            let _ = ports.WorkIq.send_teams_reply("19:a_b@unq.gbl.spaces", "m-1", .None, "Hi", "")?
+            assert written(script).len() == 1
+        }
+    }
+    assert script.with_mutex(|mut s: Script| -> bool { s.threads.is_empty() })
+}
+
+test "a draft reply returns where to open it" {
+    let script = new_script()
+    defer release_script(move script)
+    answer_writes(script, "{\"structuredContent\":{\"data\":{\"id\":\"d-1\",\"webLink\":\"https://outlook.office365.com/owa/?ItemID=d-1\"},\"statusCode\":201}}")
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        assert ports.WorkIq.draft_outlook_reply("mail-1", false, "Hi", "By AI")? == "https://outlook.office365.com/owa/?ItemID=d-1"
+    }
+    let writes = written(script)
+    assert writes.len() == 1 && writes[0].contains("/me/messages/mail-1/createReply\"") && writes[0].contains("Hi\\n\\n──────────\\nBy AI")
+}
+
+test "the profile fills in the user's own details" {
+    let script = new_script()
+    defer release_script(move script)
+    serve(script, "/me?", "{\"displayName\":\"Alex Morgan\",\"mail\":\"Alex.Morgan@example.com\",\"userPrincipalName\":\"alex@example.com\"}")
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        assert ports.WorkIq.profile()? == domain.UserSettings { display_name: "Alex Morgan", email: ME, aliases: ["alex@example.com"] }
+    }
+}
+
+test "a reply without a returned id still counts as sent" {
+    let script = new_script()
+    defer release_script(move script)
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        assert ports.WorkIq.send_outlook_reply("mail-1", false, "Hi", "")? == "outlook-reply-mail-1"
+        assert ports.WorkIq.send_teams_reply("chat-1", "m-1", .None, "Hi", "")?.starts_with("teams-msg-")
+    }
+}
+
+/// "sent", "refused" or "unconfirmed".
+priv fn reply_outcome() -> str needs { ports.WorkIq } {
+    try {
+        let _ = ports.WorkIq.send_teams_reply("chat-1", "m-1", .None, "Hi", "")?
+        "sent"
+    } catch {
+        domain.AppError.McpToolError { .. } => "refused",
+        domain.AppError.McpUnconfirmed { .. } => "unconfirmed",
+        e => "other: ${e.message()}",
+    }
+}
+
+test "a rejected or unconfirmed reply is never reported as sent or repeated" {
+    let script = new_script()
+    defer release_script(move script)
+    let cases: Vec<(str, str)> = [
+        ("{\"structuredContent\":{\"data\":null,\"error\":\"Forbidden\",\"statusCode\":403}}", "refused"),
+        ("{\"structuredContent\":{\"results\":[{\"data\":null,\"error\":{\"code\":\"Forbidden\"},\"statusCode\":403}]}}", "refused"),
+        ("{\"structuredContent\":{\"data\":null,\"error\":\"Gateway timeout\",\"statusCode\":504}}", "unconfirmed"),
+        ("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"boom\"}]}", "unconfirmed"),
+    ]
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        for case in cases {
+            answer_writes(script, case.0)
+            assert reply_outcome() == case.1
+        }
+    }
+    assert written(script).len() == 4
+}
+
+test "a tool override still has to pass the policy gate" {
+    let script = new_script()
+    defer release_script(move script)
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [domain.NameValue { name: "workiq_do_action", value: "delete_entity" }])?
+        let blocked: bool = try {
+            let _ = ports.WorkIq.send_outlook_reply("mail-1", false, "Hi", "")?
+            false
+        } catch { e => e is .McpPolicyViolation { .. } }
+        assert blocked
+    }
+    assert written(script).is_empty()
+}
+
+test "health follows probes and the session attachment holds only reviewed reads" {
+    let script = new_script()
+    defer release_script(move script)
+    script.with_mutex(|mut s: Script| { s.tools = ["fetch", "do_action", "delete_entity"] })
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("workiq", [])?
+        let before = ports.WorkIq.health()
+        assert before.configured && !before.connected
+        let probed = ports.WorkIq.probe()
+        assert probed.connected
+        assert probed.read_tools_discovered.len() == 1
+        assert probed.write_tools_discovered.len() == 1
+        let attached = ports.WorkIq.read_attachment()
+        assert attached is .Some(_)
+        if attached is .Some(a) { assert a.allowed_tools.len() == 1 && a.allowed_tools[0] == "fetch" }
+    }
+}
+
+test "a missing server is a configuration error and is reported in health" {
+    let script = new_script()
+    defer release_script(move script)
+    provide { TestHost, McpTransport.Scripted(script.share()), WorkIq.Mcp(std.sys.EnvMap.empty()) } {
+        configure_workiq("nope", [])?
+        let health = ports.WorkIq.health()
+        assert !health.configured
+        assert health.error == .Some("Server key 'nope' not found in GHCP mcp.json")
+        assert ports.WorkIq.read_attachment() is .None
+        assert stale_outcome(.Teams, ME, since()?) == "config"
+    }
+}

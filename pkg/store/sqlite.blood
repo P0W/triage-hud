@@ -1,0 +1,110 @@
+namespace store;
+
+/// The SQLite-backed Store: one connection, owned by the Engine loop. The database stays in
+/// WAL mode with full sync, so what a call returned from survives a crash.
+pub layer Store.Sqlite(path: str): ports.Store needs { std.sys.Fs, std.sys.Random } fails { domain.AppError } {
+    let db: std.sync.Mutex<bsqlite.Database> = open_shared(path)?
+    defer close(move db)
+
+    fn recover_interrupted_work(now: std.time.Timestamp) -> () fails { domain.AppError } { db.with({ mut d => recover_op(mut d, now)? }) }
+    fn watermark(source: domain.Source) -> Option<domain.Watermark> fails { domain.AppError } { db.with({ mut d => watermark_op(mut d, source)? }) }
+    fn set_watermark(watermark: domain.Watermark) -> () fails { domain.AppError } { db.with({ mut d => set_watermark_op(mut d, watermark)? }) }
+    fn enqueue_message(message: domain.Message, now: std.time.Timestamp) -> bool fails { domain.AppError } { db.with({ mut d => enqueue_op(mut d, message, now)? }) }
+    fn finish_messages(batch: domain.Batch, outcome: domain.MessageOutcome, reason: Option<str>, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        db.with({ mut d => finish_messages_op(mut d, batch, outcome, reason, now)? })
+    }
+    fn postpone_messages(batch: domain.Batch, error: domain.AppError, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        db.with({ mut d => postpone_op(mut d, batch, error, now)? })
+    }
+    fn take_due_messages(now: std.time.Timestamp, max: u64) -> Vec<domain.Message> fails { domain.AppError } { db.with({ mut d => take_due_op(mut d, now, max)? }) }
+    fn count_handled_quietly(since: std.time.Timestamp) -> u64 fails { domain.AppError } { db.with({ mut d => count_quiet_op(mut d, since)? }) }
+
+    fn record_sent(record: domain.SentRecord) -> () fails { domain.AppError } { db.with({ mut d => record_sent_row(mut d, record)? }) }
+    fn sent_records(source: domain.Source) -> Vec<domain.SentRecord> fails { domain.AppError } { db.with({ mut d => sent_records_op(mut d, source)? }) }
+
+    fn replace_org_hierarchy(leader_email: str, hierarchy: domain.OrgHierarchy, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        db.with({ mut d => replace_org_op(mut d, leader_email, hierarchy, now)? })
+    }
+    fn org_members(leader_email: str) -> domain.OrgHierarchy fails { domain.AppError } { db.with({ mut d => org_members_op(mut d, leader_email)? }) }
+    fn org_synced_at(leader_email: str) -> Option<std.time.Timestamp> fails { domain.AppError } { db.with({ mut d => org_synced_op(mut d, leader_email)? }) }
+
+    fn active_mutes(now: std.time.Timestamp) -> Vec<domain.Mute> fails { domain.AppError } { db.with({ mut d => active_mutes_op(mut d, now)? }) }
+    fn add_mute(mute: domain.Mute) -> () fails { domain.AppError } { db.with({ mut d => add_mute_op(mut d, mute)? }) }
+    fn remove_mute(id: i64) -> () fails { domain.AppError } { db.with({ mut d => remove_mute_op(mut d, id)? }) }
+
+    fn insert_card(card: domain.Card) -> () fails { domain.AppError } { db.with({ mut d => insert_card_op(mut d, card)? }) }
+    fn card(card_id: str) -> Option<domain.Card> fails { domain.AppError } { db.with({ mut d => load_card(mut d, card_id)? }) }
+    fn active_cards() -> Vec<domain.Card> fails { domain.AppError } {
+        db.with({ mut d => cards_where(mut d, "'queued', 'presented', 'partially_executed', 'executing'")? })
+    }
+    fn waiting_cards() -> Vec<domain.Card> fails { domain.AppError } { db.with({ mut d => cards_where(mut d, "'queued', 'presented', 'snoozed'")? }) }
+    fn join_card(card_id: str, repeat: domain.Card, batch: domain.Batch, now: std.time.Timestamp) -> bool fails { domain.AppError } {
+        db.with({ mut d => join_op(mut d, card_id, repeat, batch, now)? })
+    }
+    fn set_card_status(card_id: str, status: domain.CardStatus, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        db.with({ mut d => set_status(mut d, card_id, status, .None, now)? })
+    }
+    fn transition_card(card_id: str, from: domain.CardStatus, to: domain.CardStatus, now: std.time.Timestamp) -> bool fails { domain.AppError } {
+        db.with({ mut d => transition_op(mut d, card_id, from, to, now)? })
+    }
+    fn claim_card_for_execution(card_id: str, revision: u64, now: std.time.Timestamp) -> domain.CardStatus fails { domain.AppError } {
+        db.with({ mut d => claim_op(mut d, card_id, revision, now)? })
+    }
+    fn latest_source_message_at(card_id: str) -> std.time.Timestamp fails { domain.AppError } { db.with({ mut d => latest_source_op(mut d, card_id)? }) }
+    fn dismiss_card(card_id: str, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        db.with({ mut d => put_away_op(mut d, card_id, .Dismissed, .None, now)? })
+    }
+    fn snooze_card(card_id: str, until: std.time.Timestamp, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        db.with({ mut d => put_away_op(mut d, card_id, .Snoozed, .Some(until), now)? })
+    }
+    fn wake_due_snoozed(now: std.time.Timestamp) -> u64 fails { domain.AppError } { db.with({ mut d => wake_op(mut d, now)? }) }
+    fn expire_old_cards(max_age_hours: u64, now: std.time.Timestamp) -> u64 fails { domain.AppError } { db.with({ mut d => expire_op(mut d, max_age_hours, now)? }) }
+    fn reopen_expired_card(card_id: str, revision: u64, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        db.with({ mut d => reopen_op(mut d, card_id, revision, now)? })
+    }
+    fn update_action_draft(card_id: str, revision: u64, action_id: str, draft: str, enabled: bool, now: std.time.Timestamp) -> u64 fails { domain.AppError } {
+        db.with({ mut d => edit_draft_op(mut d, card_id, revision, action_id, draft, .Some(enabled), now)? })
+    }
+    fn add_action(card_id: str, revision: u64, action: domain.Action, now: std.time.Timestamp) -> u64 fails { domain.AppError } {
+        db.with({ mut d => add_action_op(mut d, card_id, revision, action, now)? })
+    }
+    fn apply_refined_draft(card_id: str, revision: u64, action_id: str, draft: str, now: std.time.Timestamp) -> u64 fails { domain.AppError } {
+        db.with({ mut d => edit_draft_op(mut d, card_id, revision, action_id, draft, .None, now)? })
+    }
+    fn append_trace(card_id: str, trace: domain.Trace) -> () fails { domain.AppError } {
+        db.with({ mut d =>
+            let _ = run(mut d, "INSERT INTO traces (card_id, seq, body) SELECT ?1, COALESCE(MAX(seq), -1) + 1, ?2 FROM traces WHERE card_id = ?1",
+                [text(card_id), text(trace_json(trace))])?
+        })
+    }
+    fn set_action_status(action_id: str, status: domain.ActionStatus, remote_result_id: Option<str>, error_message: Option<str>, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        db.with({ mut d => set_action_status_op(mut d, action_id, status, remote_result_id, error_message, now)? })
+    }
+
+    fn record_send_attempt(attempt: domain.SendAttempt) -> () fails { domain.AppError } { db.with({ mut d => record_attempt_op(mut d, attempt)? }) }
+    fn finish_send_attempt(action_id: str, state: domain.AttemptState, remote_id: Option<str>, error: Option<str>, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        db.with({ mut d => finish_attempt(mut d, action_id, state, remote_id, error, now)? })
+    }
+    fn send_attempts(card_id: str) -> Vec<domain.SendAttempt> fails { domain.AppError } { db.with({ mut d => send_attempts_op(mut d, card_id)? }) }
+    fn record_delivery(result: domain.ActionResult, sent: Option<domain.SentRecord>, audit: domain.AuditEntry, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        db.with({ mut d => delivery_op(mut d, result, sent, audit, now)? })
+    }
+
+    fn append_audit(entry: domain.AuditEntry) -> () fails { domain.AppError } { db.with({ mut d => append_audit_op(mut d, entry)? }) }
+    fn query_audit(query: domain.AuditQuery) -> Vec<domain.AuditEntry> fails { domain.AppError } { db.with({ mut d => query_audit_op(mut d, query)? }) }
+    fn search_history(text: str, limit: u64) -> Vec<domain.SearchHit> fails { domain.AppError } { db.with({ mut d => search_op(mut d, text, limit)? }) }
+    fn prune(retention: domain.RetentionSettings, wake_lookback_minutes: u64, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        db.with({ mut d => prune_op(mut d, retention, wake_lookback_minutes, now)? })
+    }
+
+    fn is_paused() -> bool fails { domain.AppError } { db.with({ mut d => is_paused_op(mut d)? }) }
+    fn set_paused(paused: bool) -> () fails { domain.AppError } { db.with({ mut d => set_paused_op(mut d, paused)? }) }
+}
+
+priv fn open_shared(path: str) -> std.sync.Mutex<bsqlite.Database> needs { std.sys.Fs, std.sys.Random } fails { domain.AppError } {
+    std.sync.Mutex.new(open(path)?)
+}
+
+priv fn close(move db: std.sync.Mutex<bsqlite.Database>) needs { std.sys.Fs } {
+    bsqlite.Database.close(move db.into_inner())
+}

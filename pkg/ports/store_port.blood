@@ -1,0 +1,104 @@
+namespace ports;
+
+/// Everything the app remembers. Owned by the Engine loop alone, so it is not shareable.
+/// Callers pass `now` so behaviour follows the Engine's clock. Real layer: `store`.
+pub service Store {
+    /// Repair what the previous run left half done: unfinished Messages become due, a cut-off
+    /// send becomes Unconfirmed and is never repeated. Call once, before any work.
+    fn recover_interrupted_work(now: std.time.Timestamp) -> () fails { domain.AppError };
+
+    fn watermark(source: domain.Source) -> Option<domain.Watermark> fails { domain.AppError };
+    fn set_watermark(watermark: domain.Watermark) -> () fails { domain.AppError };
+
+    /// Record a seen Message and queue it durably, due at once but not handed out until
+    /// claimed. A Message is identified by source, Conversation and id. False when it was
+    /// already seen.
+    fn enqueue_message(message: domain.Message, now: std.time.Timestamp) -> bool fails { domain.AppError };
+    /// Record why a Batch needs no Card, so its Messages are never looked at again.
+    fn finish_messages(batch: domain.Batch, outcome: domain.MessageOutcome, reason: Option<str>, now: std.time.Timestamp) -> () fails { domain.AppError };
+    /// Schedule another attempt with backoff; give up after repeated failures, more slowly for
+    /// outages.
+    fn postpone_messages(batch: domain.Batch, error: domain.AppError, now: std.time.Timestamp) -> () fails { domain.AppError };
+    /// Claim at most `max` due Messages (new, or postponed and waited out), oldest first.
+    /// Only the returned ones are marked in flight, each handed out once per attempt. A queued
+    /// Message that cannot be read back is marked failed and audited.
+    fn take_due_messages(now: std.time.Timestamp, max: u64) -> Vec<domain.Message> fails { domain.AppError };
+    /// Messages read since `since` that needed no Card, leaving out the user's own.
+    fn count_handled_quietly(since: std.time.Timestamp) -> u64 fails { domain.AppError };
+
+    fn record_sent(record: domain.SentRecord) -> () fails { domain.AppError };
+    /// Ids are only unique within their `conversation_key`.
+    fn sent_records(source: domain.Source) -> Vec<domain.SentRecord> fails { domain.AppError };
+
+    fn replace_org_hierarchy(leader_email: str, hierarchy: domain.OrgHierarchy, now: std.time.Timestamp) -> () fails { domain.AppError };
+    /// Incomplete (and empty) when nothing is cached.
+    fn org_members(leader_email: str) -> domain.OrgHierarchy fails { domain.AppError };
+    fn org_synced_at(leader_email: str) -> Option<std.time.Timestamp> fails { domain.AppError };
+
+    fn active_mutes(now: std.time.Timestamp) -> Vec<domain.Mute> fails { domain.AppError };
+    fn add_mute(mute: domain.Mute) -> () fails { domain.AppError };
+    fn remove_mute(id: i64) -> () fails { domain.AppError };
+
+    /// Stores the Card with its Actions and Traces and finishes its source Messages.
+    fn insert_card(card: domain.Card) -> () fails { domain.AppError };
+    fn card(card_id: str) -> Option<domain.Card> fails { domain.AppError };
+    /// Cards on show (queued, presented, partially executed or executing), in display order.
+    fn active_cards() -> Vec<domain.Card> fails { domain.AppError };
+    /// Cards the user has not dealt with (queued, presented or snoozed), so eligible for joining.
+    fn waiting_cards() -> Vec<domain.Card> fails { domain.AppError };
+    /// Join a repeated request to a waiting Card and bump its revision. False, changing
+    /// nothing, when that Card can no longer take it.
+    fn join_card(card_id: str, repeat: domain.Card, batch: domain.Batch, now: std.time.Timestamp) -> bool fails { domain.AppError };
+    fn set_card_status(card_id: str, status: domain.CardStatus, now: std.time.Timestamp) -> () fails { domain.AppError };
+    /// Moves the Card only if it is still `from`.
+    fn transition_card(card_id: str, from: domain.CardStatus, to: domain.CardStatus, now: std.time.Timestamp) -> bool fails { domain.AppError };
+    /// Reserve a Card for sending and return its previous status. Fails `CardBusy` if another
+    /// send holds it, `StaleRevision` if it changed since the user saw `revision`.
+    fn claim_card_for_execution(card_id: str, revision: u64, now: std.time.Timestamp) -> domain.CardStatus fails { domain.AppError };
+    fn latest_source_message_at(card_id: str) -> std.time.Timestamp fails { domain.AppError };
+    /// Fails `CardBusy` while sending or once sent.
+    fn dismiss_card(card_id: str, now: std.time.Timestamp) -> () fails { domain.AppError };
+    fn snooze_card(card_id: str, until: std.time.Timestamp, now: std.time.Timestamp) -> () fails { domain.AppError };
+    /// Returns how many Cards woke.
+    fn wake_due_snoozed(now: std.time.Timestamp) -> u64 fails { domain.AppError };
+    fn expire_old_cards(max_age_hours: u64, now: std.time.Timestamp) -> u64 fails { domain.AppError };
+    /// Bring back an expired Card with its Action states. Fails `StaleRevision` if it changed.
+    fn reopen_expired_card(card_id: str, revision: u64, now: std.time.Timestamp) -> () fails { domain.AppError };
+    /// The user's edit of `revision`. Returns the Card's new revision (unchanged if nothing
+    /// changed). Fails `StaleRevision`, or `CardBusy` while sending.
+    fn update_action_draft(card_id: str, revision: u64, action_id: str, draft: str, enabled: bool, now: std.time.Timestamp) -> u64 fails { domain.AppError };
+    /// Like `update_action_draft` for a Refine result: changes only the text.
+    fn apply_refined_draft(card_id: str, revision: u64, action_id: str, draft: str, now: std.time.Timestamp) -> u64 fails { domain.AppError };
+    /// Add an Action the user started on `revision`. Returns the Card's new revision. Fails
+    /// `StaleRevision`, or `CardBusy` while sending.
+    fn add_action(card_id: str, revision: u64, action: domain.Action, now: std.time.Timestamp) -> u64 fails { domain.AppError };
+    /// Record the model call even when the result failed or came back too late to apply.
+    fn append_trace(card_id: str, trace: domain.Trace) -> () fails { domain.AppError };
+    /// Changes an Action outside a delivery. Sent is final, only an Action being sent becomes
+    /// Sent, Failed or Unconfirmed, and nothing else replaces a send in flight.
+    fn set_action_status(action_id: str, status: domain.ActionStatus, remote_result_id: Option<str>, error_message: Option<str>, now: std.time.Timestamp) -> () fails { domain.AppError };
+
+    /// Must succeed before any external call is made. Marks the Action as sending. Needs the
+    /// claim on the Card (else `CardBusy`) with `card_revision` the one claimed (else
+    /// `StaleRevision`), and a ticked Action (else `SecurityViolation`). Each claim allows one
+    /// attempt per Action (else `CardBusy`).
+    fn record_send_attempt(attempt: domain.SendAttempt) -> () fails { domain.AppError };
+    fn finish_send_attempt(action_id: str, state: domain.AttemptState, remote_id: Option<str>, error: Option<str>, now: std.time.Timestamp) -> () fails { domain.AppError };
+    fn send_attempts(card_id: str) -> Vec<domain.SendAttempt> fails { domain.AppError };
+    /// Record one Action's delivery in a single transaction: attempt result, Action status,
+    /// sent id and audit entry. Bumps the Card revision. Follows the same status rules as
+    /// `set_action_status`.
+    fn record_delivery(result: domain.ActionResult, sent: Option<domain.SentRecord>, audit: domain.AuditEntry, now: std.time.Timestamp) -> () fails { domain.AppError };
+
+    fn append_audit(entry: domain.AuditEntry) -> () fails { domain.AppError };
+    /// Newest first; `limit` is capped at `domain.AUDIT_QUERY_MAX`.
+    fn query_audit(query: domain.AuditQuery) -> Vec<domain.AuditEntry> fails { domain.AppError };
+    /// Cards, Messages and audit entries containing every word typed, most recently written first.
+    fn search_history(text: str, limit: u64) -> Vec<domain.SearchHit> fails { domain.AppError };
+    /// Apply retention. Never removes pending work, open or partly sent Cards, or Unconfirmed
+    /// attempts, and keeps sent and seen ids at least as long as the wake lookback.
+    fn prune(retention: domain.RetentionSettings, wake_lookback_minutes: u64, now: std.time.Timestamp) -> () fails { domain.AppError };
+
+    fn is_paused() -> bool fails { domain.AppError };
+    fn set_paused(paused: bool) -> () fails { domain.AppError };
+}

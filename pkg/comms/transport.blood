@@ -1,0 +1,264 @@
+namespace comms;
+
+// The real `ports.McpTransport`: one stdio child or HTTP session per configured server.
+
+const MAX_TOOL_PAGES: u64 = 20
+/// How often a caller with a budget looks again for a server that is busy.
+const LOCK_POLL_MILLIS: i64 = 5
+/// The detail when a caller's budget, not the server, ended a call.
+const OUT_OF_TIME: str = "gave up: the caller ran out of time"
+
+/// Whether the caller's budget, if it has one, is spent.
+fn expired(until: Option<u64>) -> bool needs { std.sys.Clock } {
+    match until {
+        .Some(end) => std.sys.Clock.now() >= end,
+        .None => false,
+    }
+}
+
+/// `deadline`, brought forward to the caller's budget.
+fn capped(deadline: u64, until: Option<u64>) -> u64 {
+    match until {
+        .Some(end) if end < deadline => end,
+        _ => deadline,
+    }
+}
+
+struct HttpSlot {
+    sessions: Vec<HttpSession> = []
+}
+
+/// The connection state of one server, locked for the length of each request to it.
+struct Peer {
+    key: str
+    stdio: std.sync.Shared<std.sync.Mutex<StdioSlot>>
+    http: std.sync.Shared<std.sync.Mutex<HttpSlot>>
+}
+
+struct Peers {
+    list: Vec<Peer> = []
+}
+
+priv fn peer_index(mut peers: Peers, key: str) -> u64 {
+    for i in 0..peers.list.len() {
+        if peers.list[i].key == key { return i }
+    }
+    peers.list.push(Peer {
+        key: key.clone(),
+        stdio: std.sync.Shared.new_mutex(StdioSlot {}),
+        http: std.sync.Shared.new_mutex(HttpSlot {}),
+    })
+    peers.list.len() - 1
+}
+
+priv fn close_stdio(move slot: std.sync.Shared<std.sync.Mutex<StdioSlot>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move slot) { move s => stop_servers(move s) }
+}
+
+priv fn stop_servers(move slot: StdioSlot) needs { std.sys.Process } {
+    let StdioSlot { conns } = slot
+    for conn in move conns {
+        let StdioConn { spec: _, child, input: _, next_id: _, timeouts: _ } = conn
+        child.abort()
+    }
+}
+
+priv fn close_http(move slot: std.sync.Shared<std.sync.Mutex<HttpSlot>>) {
+    std.sync.Shared.release_mutex_with(move slot) { move _ => () }
+}
+
+priv fn drop_peers(move peers: Peers) needs { std.sys.Process } {
+    for peer in move peers.list {
+        let Peer { key: _, stdio, http } = peer
+        close_stdio(move stdio)
+        close_http(move http)
+    }
+}
+
+fn release_peers(move peers: std.sync.Shared<std.sync.Mutex<Peers>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move peers) { move p => drop_peers(move p) }
+}
+
+priv fn stdio_turn(mut slot: StdioSlot, server: domain.McpServer, method: str, params: str, write: bool, timeout_secs: u64, until: Option<u64>) -> Result<str, domain.AppError>
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    try { .Ok(stdio_request(mut slot, server, method, params, write, timeout_secs, until)?) } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn http_turn(mut slot: HttpSlot, server: domain.McpServer, method: str, params: str, write: bool, timeout_secs: u64, until: Option<u64>) -> Result<str, domain.AppError>
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    try { .Ok(over_http(mut slot, server, method, params, write, timeout_secs, until)?) } catch {
+        e => .Err(e),
+    }
+}
+
+// Waiting for a server another request holds cannot be cancelled, so with a budget `send`
+// looks again until it is free or the budget is spent.
+priv fn send(peers: view std.sync.Shared<std.sync.Mutex<Peers>>, server: domain.McpServer, method: str, params: str, write: bool, timeout_secs: u64, until: Option<u64>) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { domain.AppError }
+{
+    match server.spec {
+        .Stdio { .. } => {
+            let slot = peers.with_mutex(|mut p: Peers| -> std.sync.Shared<std.sync.Mutex<StdioSlot>> {
+                let i = peer_index(mut p, server.key)
+                p.list[i].stdio.share()
+            })
+            let outcome: Result<str, domain.AppError> = loop {
+                if until is .None {
+                    break slot.with_mutex(|mut s: StdioSlot| -> Result<str, domain.AppError> { stdio_turn(mut s, server, method, params, write, timeout_secs, until) })
+                }
+                if expired(until) { break .Err(transient(server.key, OUT_OF_TIME)) }
+                let turn = slot.try_with_mutex(|mut s: StdioSlot| -> Result<str, domain.AppError> { stdio_turn(mut s, server, method, params, write, timeout_secs, until) })
+                if turn is .Some(done) { break done.clone() }
+                std.sys.Clock.sleep(std.time.millis(LOCK_POLL_MILLIS))
+            }
+            close_stdio(move slot)
+            match outcome {
+                .Ok(result) => result.clone(),
+                .Err(e) => fail e.clone(),
+            }
+        },
+        .Http { .. } => {
+            let slot = peers.with_mutex(|mut p: Peers| -> std.sync.Shared<std.sync.Mutex<HttpSlot>> {
+                let i = peer_index(mut p, server.key)
+                p.list[i].http.share()
+            })
+            let outcome: Result<str, domain.AppError> = loop {
+                if until is .None {
+                    break slot.with_mutex(|mut s: HttpSlot| -> Result<str, domain.AppError> { http_turn(mut s, server, method, params, write, timeout_secs, until) })
+                }
+                if expired(until) { break .Err(transient(server.key, OUT_OF_TIME)) }
+                let turn = slot.try_with_mutex(|mut s: HttpSlot| -> Result<str, domain.AppError> { http_turn(mut s, server, method, params, write, timeout_secs, until) })
+                if turn is .Some(done) { break done.clone() }
+                std.sys.Clock.sleep(std.time.millis(LOCK_POLL_MILLIS))
+            }
+            close_http(move slot)
+            match outcome {
+                .Ok(result) => result.clone(),
+                .Err(e) => fail e.clone(),
+            }
+        },
+    }
+}
+
+priv fn over_http(mut slot: HttpSlot, server: domain.McpServer, method: str, params: str, write: bool, timeout_secs: u64, until: Option<u64>) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { domain.AppError }
+{
+    if slot.sessions.is_empty() || slot.sessions[0].spec != server.spec {
+        slot.sessions.clear()
+        slot.sessions.push(HttpSession { key: server.key.clone(), spec: server.spec.clone() })
+    }
+    http_request(mut slot.sessions[0], method, params, write, timeout_secs, server.max_retries, until)?
+}
+
+/// Errors may quote a server's response, which can echo what was sent to it.
+priv fn scrubbed(e: domain.AppError, secrets: Vec<str>) -> domain.AppError {
+    match e {
+        .McpAuthExpired { server, detail } => .McpAuthExpired { server: server.clone(), detail: scrub(detail, secrets) },
+        .McpTransient { server, detail } => .McpTransient { server: server.clone(), detail: scrub(detail, secrets) },
+        .McpUnconfirmed { server, detail } => .McpUnconfirmed { server: server.clone(), detail: scrub(detail, secrets) },
+        .McpToolError { server, detail } => .McpToolError { server: server.clone(), detail: scrub(detail, secrets) },
+        other => other.clone(),
+    }
+}
+
+priv fn timeout_secs_of(timeout: std.time.Duration) -> u64 {
+    if timeout.ns <= 1000000000 { 1 } else { (timeout.ns / 1000000000).to_u64() }
+}
+
+priv fn result_member(result: str, key: str) -> Option<str> {
+    try {
+        let value = std.json.Value.parse(result)?
+        match value.get_view(key) {
+            .Some(v) => v.as_str(),
+            .None => .None,
+        }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn tool_names(result: str) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        let value = std.json.Value.parse(result)?
+        let .Some(tools) = value.get_view("tools") else { return out }
+        for i in 0..tools.len() {
+            let .Some(tool) = tools.at_view(i) else { continue }
+            let .Some(name) = tool.get_view("name") else { continue }
+            if name.as_str() is .Some(n) { out.push(n.clone()) }
+        }
+    } catch { std.json.Bad { .. } => return [] }
+    out
+}
+
+priv fn list_all_tools(peers: view std.sync.Shared<std.sync.Mutex<Peers>>, server: domain.McpServer, timeout_secs: u64) -> Vec<str>
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { domain.AppError }
+{
+    let tools: Vec<str> = []
+    let cursor: Option<str> = .None
+    for _ in 0..MAX_TOOL_PAGES {
+        let params = match cursor {
+            .Some(c) => "{\"cursor\":${std.json.encode(c)}}",
+            .None => "{}",
+        }
+        let page = try { send(peers, server, "tools/list", params, false, timeout_secs, .None)? } catch {
+            e => fail scrubbed(e, secrets_of(server.spec)),
+        }
+        for name in tool_names(page) { tools.push(name.clone()) }
+        let next = result_member(page, "nextCursor")
+        if next is .None || next == cursor { break }
+        cursor = next.clone()
+    }
+    tools
+}
+
+pub layer McpTransport.Native(move env: std.sys.EnvMap): ports.McpTransport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let peers: std.sync.Shared<std.sync.Mutex<Peers>> = std.sync.Shared.new_mutex(Peers {})
+    defer release_peers(move peers)
+
+    fn list_tools(server: domain.McpServer, timeout: std.time.Duration) -> Vec<str> fails { domain.AppError } {
+        provide { std.sys.Env.Fixed(env.clone()) } { list_all_tools(peers, server, timeout_secs_of(timeout))? }
+    }
+
+    fn call_tool(server: domain.McpServer, tool: str, arguments_json: str, timeout: std.time.Duration, within: Option<std.time.Duration>) -> str fails { domain.AppError } {
+        let until: Option<u64> = match within {
+            .Some(budget) => .Some(std.sys.Clock.now() + (if budget.ns > 0 { budget.ns.to_u64() } else { 0 })),
+            .None => .None,
+        }
+        let params = "{\"name\":${std.json.encode(tool)},\"arguments\":${compact_json(arguments_json)?}}"
+        let write = !is_known_read(tool)
+        provide { std.sys.Env.Fixed(env.clone()) } {
+            try { send(peers, server, "tools/call", params, write, timeout_secs_of(timeout), until)? } catch {
+                e => fail scrubbed(e, secrets_of(server.spec)),
+            }
+        }
+    }
+
+    /// Stops every server process and forgets every session.
+    fn close() -> () {
+        let old = peers.with_mutex(|mut p: Peers| -> Vec<str> {
+            let keys: Vec<str> = []
+            for peer in p.list { keys.push(peer.key.clone()) }
+            keys
+        })
+        for key in old {
+            let slot = peers.with_mutex(|mut p: Peers| -> std.sync.Shared<std.sync.Mutex<StdioSlot>> {
+                let i = peer_index(mut p, key)
+                p.list[i].stdio.share()
+            })
+            slot.with_mutex(|mut s: StdioSlot| { kill_server(mut s) })
+            close_stdio(move slot)
+            let sessions = peers.with_mutex(|mut p: Peers| -> std.sync.Shared<std.sync.Mutex<HttpSlot>> {
+                let i = peer_index(mut p, key)
+                p.list[i].http.share()
+            })
+            sessions.with_mutex(|mut s: HttpSlot| { s.sessions.clear() })
+            close_http(move sessions)
+        }
+    }
+}

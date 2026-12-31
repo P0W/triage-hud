@@ -1,0 +1,169 @@
+namespace triage_hud;
+
+priv const FOLDER: str = "triage-hud"
+
+priv fn paths() -> Option<engine.Paths> needs { std.sys.Env } {
+    let config = std.sys.config_dir()?
+    let state = std.sys.state_dir()?
+    .Some(engine.Paths {
+        config_dir: std.path.join(config, FOLDER),
+        data_dir: std.path.join(state, FOLDER),
+    })
+}
+
+/// Turn the UI loop until the Engine stops. False when no window could be opened.
+priv fn ui_loop(
+    commands: std.sync.Channel<api.Command>,
+    updates: std.sync.Channel<api.Update>,
+) -> bool needs { ui.WindowHost, native.Pointer, ports.Shell, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let state = face.State {}
+    state.software = software_rendering()
+    state.utc_offset_secs = utc_offset()
+    // Draw the first frame from a real snapshot.
+    state.receive(updates.recv() catch { std.sync.ChannelClosed { .. } => return true })
+    let headless = headless_render()
+    let runner = ui.app.Runner.open<Win, face.Msg>()
+    defer runner.close()
+    // Closing the Panel hides it; only the Engine stopping ends the app. A headless render
+    // ends when its window closes.
+    runner.set_quit_policy(if headless { .LastWindowClosed } else { .Explicit })
+    let placed: Option<(Win, u32, u32, bool)> = .None
+    // Read once per appearance, so the Panel does not chase the pointer as it changes.
+    let anchor: Option<Anchor> = .None
+    while runner.next(mut state, |s, mut sh| shell(s, headless, mut sh), draw, face.update) {
+        if no_window(runner) { return false }
+        // The system asked the app to quit.
+        if runner.quit_requested() { face.request_quit(mut state) }
+        if face.settle(mut state) { runner.invalidate_all() }
+        let changed = false
+        while updates.try_recv() is .Ok { value } {
+            state.receive(value.clone())
+            changed = true
+        }
+        while ports.Shell.take_event() is .Some(event) {
+            face.shell_event(mut state, event)
+            changed = true
+        }
+        if state.copilot_setup is .Some(action) {
+            state.copilot_setup = .None
+            state.flash = try {
+                copilot.setup(action)?
+                .Some("When finished, choose Reconnect Copilot.")
+            } catch { e => .Some(e.message()) }
+            changed = true
+        }
+        let window = surface_window(state)
+        clipboard(mut runner, mut state, window)
+        face.flush_outbox(mut state.outbox, commands)
+        let near = window != .Orb && near_pointer(state)
+        if !near { anchor = .None }
+        else if anchor is .None { anchor = pointer_anchor(mut runner, window) }
+        let size = if window == .Orb { ui.Size.new(ORB_SIZE, ORB_SIZE) } else { state.panel_size() }
+        let wanted = (window, size.w.to_u32(), size.h.to_u32(), near)
+        if placed != .Some(wanted) && place(mut runner, window, size, anchor) { placed = .Some(wanted) }
+        if changed { runner.invalidate_all() }
+        // The Engine stopped, for example after Quit.
+        if updates.is_closed() { break }
+    }
+    true
+}
+
+/// Run the Engine on a background task and the UI on this one. False when either failed.
+priv fn launch(move instance: engine.Instance, cli: copilot.Launch, comms_env: std.sys.EnvMap) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ui.WindowHost, native.Pointer, ports.Shell }
+{
+    let commands = std.sync.Channel.new<api.Command>(64)
+    let updates = std.sync.Channel.new<api.Update>(256)
+    let database = instance.paths.database()
+    // A linear value cannot be moved into a fork, so the Engine receives it through a channel.
+    let hand_off = std.sync.Channel.new<engine.Instance>(1)
+    match hand_off.try_send(move instance) {
+        .Ok { .. } => {},
+        .Err { error } => match error {
+            .Full { item } => item.release(),
+            .Closed { item } => item.release(),
+        },
+    }
+    hand_off.close()
+    let ok = false
+    scope {
+        let worker = fork {
+            let ran = false
+            try {
+                provide {
+                    store.Store.Sqlite(database.clone()),
+                    comms.McpTransport.Native(comms_env.clone()),
+                    comms.TeamsThreads.ChatService(comms_env.clone()),
+                    comms.WorkIq.Mcp(comms_env.clone()),
+                    comms.Ado.Mcp(comms_env.clone()),
+                    copilot.Copilot.Cli(cli.clone()),
+                } {
+                    if hand_off.try_recv() is .Ok { value: claimed } {
+                        try {
+                            engine.run(move claimed, commands, updates)?
+                            ran = true
+                        } catch {
+                            e => std.sys.Stdio.eprintln("Triage HUD stopped: ${e.message()}"),
+                        }
+                    }
+                }
+            } catch {
+                e => std.sys.Stdio.eprintln("Triage HUD could not open its database: ${e.message()}"),
+            }
+            updates.close()
+            ports.Shell.wake_ui()
+            ran
+        }
+        let drawn = ui_loop(commands, updates)
+        commands.close()
+        updates.close()
+        let ran = std.tasks.Task.join_ok(move worker)
+        ok = ran && drawn
+    }
+    commands.close_drain({ move _ => () })
+    updates.close_drain({ move _ => () })
+    hand_off.close_drain({ move i => i.release() })
+    ok
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    if std.sys.Env.arg(0) is .Some(flag) && flag == "--demo" {
+        let scene = (std.sys.Env.arg(1) ?? "home").clone()
+        provide { ui.WindowHost } {
+            demo_loop(scene)
+        }
+        return
+    }
+    let .Some(folders) = paths() else {
+        std.sys.Stdio.eprintln("Triage HUD cannot find your home folder")
+        std.sys.Process.exit(1)
+        return
+    }
+    let cli = copilot.discover()
+    let comms_env = comms.environment()
+    provide { std.tasks.PoolTasks, ui.WindowHost, native.Wake, native.Pointer, native.Tray, native.Desktop, native.Shell.Os } {
+        try {
+            let instance = engine.claim(folders)?
+            instance.log_filter = std.sys.Env.var("TRIAGE_HUD_LOG") ?? "info"
+            let tray = !headless_render() && std.os.windows()
+            if tray && native.Tray.start() == 0 {
+                instance.release()
+                native.Tray.alert("Could not start the notification icon. Restart Triage HUD after Windows Explorer is ready.")
+                std.sys.Process.exit(1)
+                return
+            }
+            let ok = launch(move instance, cli, comms_env)
+            if tray { native.Tray.stop() }
+            if !ok {
+                if tray { native.Tray.alert("Triage HUD stopped. Check your data folder and graphics driver, then try again.") }
+                std.sys.Process.exit(1)
+            }
+        } catch {
+            e => {
+                if std.os.windows() && !headless_render() { native.Tray.alert(e.message()) }
+                else { std.sys.Stdio.eprintln(e.message()) }
+                std.sys.Process.exit(1)
+            },
+        }
+    }
+}

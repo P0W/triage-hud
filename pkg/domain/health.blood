@@ -1,0 +1,81 @@
+namespace domain;
+
+pub const COPILOT_SIGN_IN_HINT: str = "Sign in to Copilot with your work account, then choose Reconnect Copilot in Connections."
+
+@derive(Copy, Eq)
+pub enum CopilotSetup { Install, SignIn }
+
+@derive(Eq)
+pub struct CopilotAuthStatus {
+    pub authenticated: bool = false
+    pub setup: Option<CopilotSetup> = .None
+    pub account_login: Option<str>
+    pub auth_source: str = "cached_copilot_cli"
+    pub error_hint: Option<str>
+}
+
+/// One entry of the Copilot model list. Text fields are empty when the service does not say.
+@derive(Eq)
+pub struct ModelInfo {
+    pub id: str
+    pub name: str
+    pub vendor: Option<str>
+    /// lightweight, versatile or powerful. An entry without one is not a model to choose.
+    pub category: str = ""
+    /// low, medium, high or very_high.
+    pub price_category: str = ""
+    /// enabled, disabled or unconfigured.
+    pub policy_state: str = ""
+    pub tool_calls: bool = true
+    pub context_window_tokens: u64 = 0
+    pub utility: bool = false
+    /// Warnings and issues the service reports for the model.
+    pub warnings: u64 = 0
+}
+
+@derive(Eq)
+pub struct McpServerHealth {
+    pub server_key: str
+    pub configured: bool = false
+    pub connected: bool = false
+    /// The program name or host only; never arguments, paths or headers.
+    pub endpoint_redacted: Option<str>
+    pub read_tools_discovered: Vec<str> = []
+    pub write_tools_discovered: Vec<str> = []
+    pub error: Option<str>
+}
+
+@derive(Eq)
+pub struct McpHealthReport {
+    pub config_path: Option<str>
+    pub workiq: McpServerHealth
+    pub ado: McpServerHealth
+}
+
+@derive(Eq)
+pub struct OrgSyncSummary {
+    pub leader_email: str
+    pub member_count: u64
+    pub synced_at: std.time.Timestamp
+}
+
+@derive(Eq)
+pub struct PollSummary {
+    pub outlook_fetched: u64 = 0
+    pub teams_fetched: u64 = 0
+    pub enqueued_unseen: u64 = 0
+    pub polled_at: std.time.Timestamp
+    /// One entry per Source that could not be read.
+    pub errors: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct DaemonHealth {
+    pub copilot_auth: CopilotAuthStatus
+    pub workiq_ok: bool = false
+    pub ado_ok: bool = false
+    pub paused: bool = false
+    pub last_poll_at: Option<std.time.Timestamp>
+    pub last_error: Option<str>
+    pub presentation_state: PresentationState = .Available
+}

@@ -1,0 +1,101 @@
+namespace domain;
+
+/// What happened to a seen Message.
+@derive(Copy, Eq)
+pub enum MessageOutcome { Debouncing, DroppedByFilter, DroppedByTriage, OutOfScopeSkipped, CardCreated, Failed }
+
+pub fn MessageOutcome.name(o: MessageOutcome) -> str {
+    match o {
+        .Debouncing => "debouncing",
+        .DroppedByFilter => "dropped_stage1",
+        .DroppedByTriage => "dropped_stage2",
+        .OutOfScopeSkipped => "out_of_scope_skipped",
+        .CardCreated => "card_created",
+        .Failed => "failed",
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Watermark {
+    pub source: Source
+    pub last_item_at: std.time.Timestamp
+    pub last_poll_at: std.time.Timestamp
+}
+
+@derive(Copy, Eq)
+pub enum MuteKind { Conversation, Sender }
+
+pub fn MuteKind.name(k: MuteKind) -> str {
+    match k { .Conversation => "conversation", .Sender => "sender" }
+}
+
+pub fn MuteKind.from_name(s: str) -> Option<MuteKind> {
+    match s {
+        "conversation" => .Some(MuteKind.Conversation),
+        "sender" => .Some(MuteKind.Sender),
+        _ => .None,
+    }
+}
+
+@derive(Eq)
+pub struct Mute {
+    pub id: i64 = 0
+    pub source: Source
+    pub kind: MuteKind
+    pub target_id: str
+    pub label: str
+    pub muted_at: std.time.Timestamp
+    pub expires_at: Option<std.time.Timestamp>
+}
+
+@derive(Eq)
+pub struct AuditEntry {
+    pub id: i64 = 0
+    pub card_id: Option<str>
+    pub action_id: Option<str>
+    pub event_type: str
+    pub details_json: str = "{}"
+    pub created_at: std.time.Timestamp
+}
+
+/// The store caps `limit` at 500.
+@derive(Eq)
+pub struct AuditQuery {
+    pub limit: u64 = 100
+    pub offset: u64 = 0
+    pub event_type: Option<str>
+    pub search: Option<str>
+}
+
+pub const AUDIT_QUERY_MAX: u64 = 500
+
+@derive(Copy, Eq)
+pub enum HitKind { Card, Message, Audit }
+
+@derive(Eq)
+pub struct SearchHit {
+    pub kind: HitKind
+    pub id: str
+    pub card_id: Option<str>
+    pub title: str
+    pub snippet: str
+    pub at: std.time.Timestamp
+    /// Set for Messages, whose `id` is only unique within a source and Conversation.
+    pub source: Option<Source> = .None
+    pub conversation_id: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct OrgMember {
+    pub email: str
+    pub name: str
+    pub manager_email: Option<str>
+    pub depth: u32
+}
+
+@derive(Eq)
+pub struct OrgHierarchy {
+    pub members: Vec<OrgMember>
+    /// False when the walk was truncated or a lookup failed, so absence proves nothing.
+    pub complete: bool
+}

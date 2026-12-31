@@ -1,0 +1,720 @@
+namespace face;
+
+/// Panel screens.
+@derive(Copy, Eq)
+pub enum Screen { Home, Live, Search, Help }
+
+/// Where typed text goes in the Panel.
+@derive(Eq)
+pub enum Focus {
+    Nav
+    Draft(str)
+    Search
+}
+
+/// Something the user asked for with a button, a key or the palette.
+pub enum Act {
+    /// A Command that needs no approval.
+    Send(api.Command)
+    /// The send button, carrying what it showed so nothing unseen is approved.
+    Approve { card_id: str, print: str, revision: u64, force: bool }
+    /// Keyboard or palette send: the first press arms, the second confirms.
+    Arm { force: bool }
+    Disarm
+    Refine { action_id: str, instruction: str }
+    /// Turn the shown Card's suggested reply into a draft to edit and send.
+    Reply
+    Toggle(str)
+    EditDraft(str)
+    SelectAction(u64)
+    StepCard(bool)
+    StepAction(bool)
+    Snooze(u64)
+    Dismiss
+    Mute(domain.MuteKind)
+    Original
+    Traces
+    Show(Screen)
+    Find(str)
+    OpenPalette
+    ClosePalette
+    Run(u64)
+    DismissNotice
+    DismissRefusal
+    DismissReport
+    CancelStale
+    Copy(str)
+    Hit(str)
+    Back
+    OpenSettings(Tab)
+    SetupCopilot(domain.CopilotSetup)
+    CloseSettings
+    ShowTab(Tab)
+    FocusControl(u64)
+    FocusSetting { tab: Tab, key: str }
+    Activate(str)
+    Choose { key: str, value: str }
+    Slide { key: str, value: u32 }
+    SaveSettings
+    SaveStyle
+    AuditType(Option<str>)
+    Hide
+    /// The Orb was clicked.
+    Open
+}
+
+/// Which editor a click landed in.
+@derive(Eq)
+pub enum FieldRef {
+    DraftField(str)
+    SearchField
+    PaletteField
+    FormField(u64)
+}
+
+/// `owner` is the Card of a Draft or the key of a setting.
+@derive(Eq)
+pub struct ClipboardTarget {
+    pub field: FieldRef
+    pub owner: str
+    pub settings: bool
+    pub before: Editor
+    /// Ctrl+V presses still waiting for the clipboard.
+    pub times: u64 = 1
+}
+
+pub struct CopyRequest {
+    pub text: str
+    pub settings: bool
+    pub cut: Option<ClipboardTarget> = .None
+}
+
+pub enum Msg {
+    Key { key: ui.KeyIn, mods: ui.Mods, repeat: bool, settings: bool }
+    Typed { text: str, settings: bool }
+    Composing { text: str, settings: bool }
+    Do { act: Act, settings: bool }
+    /// Put the caret at `at`, extending the selection when `select`.
+    Point { field: FieldRef, at: u64, select: bool }
+    /// Move the caret from the keyboard; unlike `Point`, no drag starts.
+    Caret { field: FieldRef, at: u64, select: bool }
+    Drag { at: u64 }
+    Release
+    PickWord { field: FieldRef, at: u64 }
+    FocusLost
+    /// Debounce timer for draft saves.
+    Flush(u64)
+    Pasted { text: str }
+    Cut(ClipboardTarget)
+    /// Wake the app loop so it retries Commands the Engine has not accepted yet.
+    Retry
+}
+
+/// What the Face keeps between frames: the latest Update, the user's unsaved edits and
+/// Commands waiting to be sent.
+pub struct State {
+    pub update: Option<api.Update> = .None
+    pub outbox: Vec<api.Command> = []
+    pub copy_wanted: Option<CopyRequest> = .None
+    /// The app should read the clipboard and pass it to `paste`.
+    pub paste_wanted: bool = false
+    pub paste_settings: bool = false
+    /// Where that text goes: the editor as it was when the paste was asked for.
+    pub paste_into: Option<ClipboardTarget> = .None
+    /// The user asked for the Panel, so it takes keyboard focus.
+    pub focus_wanted: bool = false
+    pub settings_open: bool = false
+    pub copilot_setup: Option<domain.CopilotSetup> = .None
+    /// Rendering on the CPU: motion is reduced.
+    pub software: bool = false
+    pub screen: Screen = .Home
+    pub card_id: Option<str> = .None
+    pub action_ix: u64 = 0
+    pub focus: Focus = .Nav
+    pub drafts: Vec<Draft> = []
+    pub intent: Option<Intent> = .None
+    /// The second keyboard press landed; `settle` confirms it once the whole batch is read.
+    pub confirm_pending: bool = false
+    /// Dismiss, snooze, mute or quit, waiting for the edits they would discard to be saved.
+    pub waiting: Vec<api.Command> = []
+    /// The Command last given up on after a failed save; asking again discards the edit.
+    pub refused: str = ""
+    pub refused_note: Option<str> = .None
+    /// The Card whose send is on its way, so it cannot be approved twice.
+    pub sending: Option<str> = .None
+    /// The Card whose suggested reply is being turned into a draft.
+    pub replying: Option<str> = .None
+    pub flash: Option<str> = .None
+    pub palette: Option<Palette> = .None
+    pub search: Editor = Editor {}
+    pub hit_ix: u64 = 0
+    pub show_original: bool = false
+    pub show_traces: bool = false
+    pub notice_seen: u64 = 0
+    pub notice_shown: bool = false
+    pub report: Option<domain.ExecutionReport> = .None
+    pub report_shown: bool = false
+    pub report_seen: u64 = 0
+    pub labels: Vec<Label> = []
+    /// The stale warning the user dismissed, as `card@revision`.
+    pub stale_hidden: str = ""
+    pub generation: u64 = 0
+    pub dragging: bool = false
+    pub drag_field: Option<FieldRef> = .None
+    pub form: Option<Form> = .None
+    pub first_run_shown: bool = false
+    /// The local time zone, in seconds east of UTC, for showing times.
+    pub utc_offset_secs: i64 = 0
+}
+
+/// An Action's short name, kept so a send report can name Actions of a closed Card.
+@derive(Eq)
+pub struct Label {
+    pub action_id: str
+    pub text: str
+}
+
+/// What `handle` wants from the UI runtime after a message.
+@derive(Copy, Eq)
+priv struct Effect {
+    /// Start the draft-save debounce timer with this generation.
+    timer: Option<u64> = .None
+}
+
+priv const DEBOUNCE_MS: i64 = 400
+priv const CHANGED: str = "The card changed, so nothing was sent. Review it and approve again."
+
+pub fn update(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
+    let effect = handle(mut s, move m)
+    if effect.timer is .Some(generation) {
+        c.after(std.time.millis(DEBOUNCE_MS), Msg.Flush(generation))
+    }
+    // Keys always reach the window's root, which routes them by the Face's own focus.
+    c.focus(ui.Id.root().child("root"))
+}
+
+priv fn handle(mut s: State, move m: Msg) -> Effect {
+    let effect = Effect {}
+    match move m {
+        .Key { key, mods, repeat, settings } => on_key(mut s, key, mods, repeat, settings, mut effect),
+        .Typed { text, settings } => on_text(mut s, text, settings, mut effect),
+        .Composing { text, settings } => compose(mut s, text, settings),
+        .Do { act, settings } => {
+            if !settings { claim_focus(mut s) }
+            run(mut s, act, settings, mut effect)
+        },
+        .Retry => {},
+        .Point { field, at, select } => {
+            if field is .DraftField(_) | .SearchField { claim_focus(mut s) }
+            point(mut s, field, .Place { at, select }, mut effect)
+            s.dragging = true
+            s.drag_field = .Some(field)
+        },
+        .Caret { field, at, select } => point(mut s, field, .Place { at, select }, mut effect),
+        .PickWord { field, at } => point(mut s, field, .SelectWord { at }, mut effect),
+        .Drag { at } => {
+            if s.dragging && s.drag_field is .Some(field) {
+                point(mut s, field, .Place { at, select: true }, mut effect)
+            }
+        },
+        .Release => {
+            s.dragging = false
+            s.drag_field = .None
+        },
+        .FocusLost => {
+            // An armed first press is cancelled; an approval already confirmed still goes.
+            disarm(mut s)
+            s.dragging = false
+            flush(mut s)
+        },
+        .Flush(generation) => {
+            if generation == s.generation { flush(mut s) }
+        },
+        .Pasted { text } => insert_paste(mut s, text, mut effect),
+        .Cut(target) => finish_cut(mut s, target, mut effect),
+    }
+    effect
+}
+
+/// Act on what a whole batch of input left standing: call after every turn of the UI loop.
+/// True when the Panel needs to be drawn again.
+pub fn settle(mut s: State) -> bool {
+    let waiting = s.waiting.len()
+    release(mut s)
+    if !s.confirm_pending { return s.waiting.len() != waiting }
+    s.confirm_pending = false
+    let .Some(i) = s.intent else { return false }
+    if i.confirmed { return false }
+    s.intent = .Some(Intent { confirmed: true, ..i.clone() })
+    flush(mut s)
+    try_fire(mut s)
+    true
+}
+
+/// A cut can only change the editor after the window accepted the text.
+pub fn copied(mut s: State, success: bool) -> Option<Msg> {
+    let .Some(request) = std.mem.take(mut s.copy_wanted) else { return .None }
+    s.flash = .Some(if success { "Copied" } else { "Copy failed" })
+    if success && request.cut is .Some(target) { return .Some(.Cut(target.clone())) }
+    .None
+}
+
+/// Take clipboard text asked for with `paste_wanted`.
+pub fn paste(mut s: State, text: str) -> Option<Msg> {
+    s.paste_wanted = false
+    if text.len == 0 {
+        s.paste_into = .None
+        return .None
+    }
+    .Some(Msg.Pasted { text: text.clone() })
+}
+
+/// A tray, hotkey or Orb request.
+pub fn shell_event(mut s: State, event: domain.ShellEvent) {
+    let view = current_view(s)
+    let paused = match s.update {
+        .Some(u) => u.health.paused,
+        .None => false,
+    }
+    match event {
+        .Hotkey => {
+            if view == domain.View.Panel {
+                s.outbox.push(.HideOverlay)
+                s.focus_wanted = false
+            } else {
+                open_panel(mut s)
+            }
+        },
+        .TrayOpen | .OrbClicked => open_panel(mut s),
+        .TraySettings => open_settings(mut s, .General),
+        .TrayCheckNow => s.outbox.push(.PollNow),
+        .TrayTogglePause => s.outbox.push(.SetPaused(!paused)),
+        .TrayQuit => request_quit(mut s),
+    }
+}
+
+/// Quit once the user's edits are saved.
+pub fn request_quit(mut s: State) {
+    send(mut s, .Quit)
+}
+
+priv fn open_panel(mut s: State) {
+    s.focus_wanted = true
+    s.outbox.push(.OpenOverlay)
+}
+
+/// A click in an app-shown Panel is the user asking for it, so it now takes keyboard focus.
+priv fn claim_focus(mut s: State) {
+    if !s.focus_wanted && current_view(s) == domain.View.Panel {
+        s.focus_wanted = true
+        s.dragging = false
+        s.drag_field = .None
+    }
+}
+
+priv fn current_view(s: State) -> domain.View {
+    match s.update {
+        .Some(u) => u.view,
+        .None => .Hidden,
+    }
+}
+
+/// Take a new snapshot, keeping the user's edits and cancelling an approval it invalidates.
+pub fn State.receive(mut s: State, move u: api.Update) {
+    let new_notice: Option<api.Notice> = match u.notice {
+        .Some(n) => if n.seq > s.notice_seen { .Some(n.clone()) } else { .None },
+        .None => .None,
+    }
+    if new_notice is .Some(n) {
+        s.notice_seen = n.seq
+        s.notice_shown = true
+        s.sending = .None
+    }
+    follow_cards(mut s, u)
+    reconcile(mut s, u, new_notice)
+    if u.execution_report is .Some(report) && (u.report_seq != s.report_seen || s.report != .Some(report.clone())) {
+        s.report_seen = u.report_seq
+        s.report = .Some(report.clone())
+        s.report_shown = true
+        s.sending = .None
+    }
+    if u.stale_warning is .Some(_) { s.sending = .None }
+    if s.sending is .Some(id) && !still_sendable(u, id) { s.sending = .None }
+    let first = u.first_run && !s.first_run_shown
+    if u.view != .Panel { s.focus_wanted = false }
+    s.update = .Some(move u)
+    show_reply(mut s, new_notice)
+    if first {
+        s.first_run_shown = true
+        open_settings(mut s, .General)
+    }
+    refresh_form(mut s, new_notice)
+    check_intent(mut s)
+    flush(mut s)
+    try_fire(mut s)
+    release(mut s)
+}
+
+priv fn still_sendable(u: api.Update, id: str) -> bool {
+    for c in u.cards {
+        if c.id == id { return c.status != .Executing }
+    }
+    false
+}
+
+/// Keep the shown Card; jump to a new one only when the Panel was closed.
+priv fn follow_cards(mut s: State, u: api.Update) {
+    let previous: Vec<str> = match s.update {
+        .Some(old) => card_ids(old.cards),
+        .None => [],
+    }
+    let kept = match s.card_id {
+        .Some(id) => find_card(u.cards, id) is .Some(_),
+        .None => false,
+    }
+    if u.was_hidden {
+        for c in u.cards {
+            if !contains(previous, c.id) {
+                show_card(mut s, .Some(c.id.clone()))
+                s.screen = .Home
+                return
+            }
+        }
+    }
+    if !kept {
+        // Stay at the same place in the list, so dismissing moves on to the next Card.
+        let at: u64 = 0
+        for i in 0..previous.len() {
+            if s.card_id == .Some(previous[i].clone()) { at = i }
+        }
+        let next: Option<str> = if u.cards.is_empty() {
+            .None
+        } else {
+            .Some(u.cards[std.num.min(at, u.cards.len() - 1)].id.clone())
+        }
+        show_card(mut s, next)
+    }
+}
+
+priv fn card_ids(cards: Vec<domain.Card>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in cards { out.push(c.id.clone()) }
+    out
+}
+
+priv fn contains(list: Vec<str>, item: str) -> bool {
+    for x in list {
+        if x == item { return true }
+    }
+    false
+}
+
+priv fn find_card(cards: Vec<domain.Card>, id: str) -> Option<domain.Card> {
+    for c in cards {
+        if c.id == id { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn selected(s: State) -> Option<domain.Card> {
+    let .Some(id) = s.card_id else { return .None }
+    let .Some(u) = s.update else { return .None }
+    find_card(u.cards, id)
+}
+
+priv fn selected_action(s: State) -> Option<domain.Action> {
+    let .Some(card) = selected(s) else { return .None }
+    if card.actions.is_empty() { return .None }
+    let ix = std.num.min(s.action_ix, card.actions.len() - 1)
+    .Some(card.actions[ix].clone())
+}
+
+priv fn show_card(mut s: State, move id: Option<str>) {
+    if s.card_id == id { return }
+    flush(mut s)
+    s.card_id = move id
+    s.action_ix = 0
+    s.show_original = false
+    s.show_traces = false
+    s.intent = .None
+    if s.focus is .Draft(_) { s.focus = .Nav }
+    hide_stale(mut s)
+    s.report_shown = false
+}
+
+priv fn card_index(s: State, u: api.Update) -> u64 {
+    for i in 0..u.cards.len() {
+        if s.card_id == .Some(u.cards[i].id.clone()) { return i }
+    }
+    0
+}
+
+priv fn step_card(mut s: State, forward: bool) {
+    let .Some(u) = s.update else { return }
+    let n = u.cards.len()
+    if n == 0 { return }
+    let at = card_index(s, u)
+    let next = if forward { (at + 1) % n } else { (at + n - 1) % n }
+    let id = u.cards[next].id.clone()
+    show_card(mut s, .Some(id))
+}
+
+priv fn select_action(mut s: State, ix: u64) {
+    let .Some(card) = selected(s) else { return }
+    if ix >= card.actions.len() || ix == s.action_ix { return }
+    flush(mut s)
+    s.action_ix = ix
+    s.intent = .None
+    if s.focus is .Draft(_) { s.focus = .Nav }
+}
+
+priv fn show_screen(mut s: State, screen: Screen) {
+    if s.screen == screen { return }
+    flush(mut s)
+    s.screen = screen
+    s.intent = .None
+    s.focus = if screen == .Search { .Search } else { .Nav }
+    if screen == .Search && s.search.text.len > 0 {
+        s.outbox.push(.SearchHistory(s.search.text.clone()))
+    }
+}
+
+/// Waits for edits to be saved, since each save changes the revision the reply is asked for at.
+priv fn start_reply(mut s: State) {
+    let .Some(card) = selected(s) else { return }
+    if !card.can_reply() || s.replying is .Some(_) { return }
+    for d in s.drafts {
+        if d.card_id == card.id && (d.sent is .Some(_) || is_dirty(d)) {
+            retry_failed(mut s, card.id)
+            flush(mut s)
+            s.flash = .Some("Saving your edits. Press Reply again.")
+            return
+        }
+    }
+    s.intent = .None
+    s.replying = .Some(card.id.clone())
+    s.outbox.push(.DraftReply { card_id: card.id.clone(), revision: card.revision })
+}
+
+/// Select the draft that Reply asked for once it arrives.
+priv fn show_reply(mut s: State, notice: Option<api.Notice>) {
+    let .Some(id) = s.replying else { return }
+    let .Some(u) = s.update else { return }
+    let .Some(card) = find_card(u.cards, id) else {
+        s.replying = .None
+        return
+    }
+    for i in 0..card.actions.len() {
+        if card.actions[i].id == card.own_reply_id() {
+            s.replying = .None
+            if s.card_id == .Some(card.id.clone()) { select_action(mut s, i) }
+            return
+        }
+    }
+    if notice is .Some(n) && n.card_id == .Some(card.id.clone()) { s.replying = .None }
+}
+
+priv fn edit_draft(mut s: State, action_id: str) {
+    let .Some(card) = selected(s) else { return }
+    for i in 0..card.actions.len() {
+        if card.actions[i].id == action_id {
+            if is_locked(card, card.actions[i]) { return }
+            s.action_ix = i
+            s.screen = .Home
+            s.focus = .Draft(action_id.clone())
+            disarm(mut s)
+            touch_draft(mut s, card, card.actions[i])
+        }
+    }
+}
+
+/// Carry out an act from a button, a key or the palette.
+priv fn run(mut s: State, act: Act, settings: bool, mut effect: Effect) {
+    match act {
+        .SetupCopilot(action) => s.copilot_setup = .Some(action),
+        .Send(command) => send(mut s, command),
+        .Approve { card_id, print, revision, force } => approve(mut s, card_id, print, revision, force),
+        .Arm { force } => arm(mut s, force),
+        .Disarm => { s.intent = .None },
+        .Refine { action_id, instruction } => refine(mut s, action_id, instruction),
+        .Reply => start_reply(mut s),
+        .Toggle(id) => {
+            toggle(mut s, id)
+            bump(mut s, mut effect)
+        },
+        .EditDraft(id) => edit_draft(mut s, id),
+        .SelectAction(ix) => select_action(mut s, ix),
+        .StepCard(forward) => step_card(mut s, forward),
+        .StepAction(forward) => {
+            if selected(s) is .Some(card) && !card.actions.is_empty() {
+                let n = card.actions.len()
+                let at = std.num.min(s.action_ix, n - 1)
+                select_action(mut s, if forward { (at + 1) % n } else { (at + n - 1) % n })
+            }
+        },
+        .Snooze(minutes) => {
+            if selected(s) is .Some(card) {
+                send(mut s, .SnoozeCard { card_id: card.id.clone(), minutes })
+            }
+        },
+        .Dismiss => {
+            if selected(s) is .Some(card) {
+                send(mut s, .DismissCard { card_id: card.id.clone() })
+            }
+        },
+        .Mute(kind) => {
+            if selected(s) is .Some(card) {
+                s.flash = .Some(match kind {
+                    .Conversation => "Muting this thread",
+                    .Sender => "Muting ${card.sender_name}",
+                })
+                send(mut s, .MuteCardSource { card_id: card.id.clone(), kind })
+            }
+        },
+        .Original => { s.show_original = !s.show_original },
+        .Traces => { s.show_traces = !s.show_traces },
+        .Show(screen) => show_screen(mut s, screen),
+        .Find(query) => {
+            flush(mut s)
+            s.screen = .Search
+            s.focus = .Search
+            s.intent = .None
+            s.search = editor_with(query, false)
+            s.hit_ix = 0
+            s.outbox.push(.SearchHistory(query.clone()))
+        },
+        .OpenPalette => open_palette(mut s, settings),
+        .ClosePalette => { s.palette = .None },
+        .Run(ix) => run_item(mut s, ix, mut effect),
+        .DismissNotice => { s.notice_shown = false },
+        .DismissRefusal => { s.refused_note = .None },
+        .DismissReport => { s.report_shown = false },
+        .CancelStale => {
+            hide_stale(mut s)
+            s.intent = .None
+        },
+        .Copy(text) => { s.copy_wanted = .Some(CopyRequest { text: text.clone(), settings }) },
+        .Hit(key) => open_hit(mut s, key),
+        .Back => back(mut s, settings),
+        .OpenSettings(tab) => open_settings(mut s, tab),
+        .CloseSettings => close_settings(mut s),
+        .ShowTab(tab) => show_tab(mut s, tab),
+        .FocusControl(ix) => focus_control(mut s, ix),
+        .FocusSetting { tab, key } => {
+            open_settings(mut s, tab)
+            let controls = tab_controls(s, tab)
+            for i in 0..controls.len() {
+                if controls[i].key == key { key_focus(mut s, i); break }
+            }
+        },
+        .Activate(key) => activate(mut s, key),
+        .Choose { key, value } => choose(mut s, key, value),
+        .Slide { key, value } => slide(mut s, key, value),
+        .SaveSettings => save_settings(mut s),
+        .SaveStyle => save_style(mut s),
+        .AuditType(kind) => audit_type(mut s, kind),
+        .Hide => {
+            flush(mut s)
+            s.intent = .None
+            s.focus_wanted = false
+            s.outbox.push(.HideOverlay)
+        },
+        .Open => open_panel(mut s),
+    }
+}
+
+priv fn send(mut s: State, command: api.Command) {
+    if destructive_key(command).len > 0 {
+        after_saves(mut s, command)
+        return
+    }
+    s.outbox.push(command.clone())
+}
+
+priv fn bump(mut s: State, mut effect: Effect) {
+    s.generation += 1
+    effect.timer = .Some(s.generation)
+}
+
+/// A hit's identity, stable while results change around it.
+priv fn hit_key(h: domain.SearchHit) -> str {
+    let kind = match h.kind { .Card => "c", .Message => "m", .Audit => "a" }
+    let source = match h.source {
+        .Some(.Teams) => "t",
+        .Some(_) => "o",
+        .None => "",
+    }
+    "$kind|$source|${h.conversation_id ?? ""}|${h.id}"
+}
+
+priv fn open_hit(mut s: State, key: str) {
+    let .Some(u) = s.update else { return }
+    // Results for an earlier query are not what the user is looking at.
+    if u.search_query.trim() != s.search.text.trim() { return }
+    let hits = ordered_hits(u)
+    let found: Option<u64> = .None
+    for i in 0..hits.len() {
+        if hit_key(hits[i]) == key { found = .Some(i) }
+    }
+    let .Some(ix) = found else { return }
+    s.hit_ix = ix
+    let hit = hits[ix].clone()
+    let .Some(card_id) = hit.card_id else { return }
+    if find_card(u.cards, card_id) is .Some(_) {
+        show_screen(mut s, .Home)
+        show_card(mut s, .Some(card_id.clone()))
+    } else if history_card(u, card_id) is .Some(card) && card.status == .Expired {
+        s.outbox.push(.ReopenCard { card_id: card_id.clone(), revision: card.revision })
+        s.flash = .Some("Reopening")
+        show_screen(mut s, .Home)
+    }
+}
+
+priv fn history_card(u: api.Update, id: str) -> Option<api.HistoryCard> {
+    for c in u.history_cards {
+        if c.card_id == id {
+            return .Some(api.HistoryCard { card_id: c.card_id.clone(), revision: c.revision, status: c.status })
+        }
+    }
+    .None
+}
+
+/// Hits grouped by kind: Cards, then Messages, then the audit log.
+priv fn ordered_hits(u: api.Update) -> Vec<domain.SearchHit> {
+    let out: Vec<domain.SearchHit> = []
+    let kinds: [domain.HitKind; 3] = [.Card, .Message, .Audit]
+    for kind in kinds {
+        for h in u.search_hits {
+            if h.kind == kind { out.push(h.clone()) }
+        }
+    }
+    out
+}
+
+/// Escape: step out one level.
+priv fn back(mut s: State, settings: bool) {
+    if s.palette is .Some(_) {
+        s.palette = .None
+        return
+    }
+    if settings {
+        close_settings(mut s)
+        return
+    }
+    if s.focus is .Draft(_) {
+        s.focus = .Nav
+        flush(mut s)
+    } else if s.intent is .Some(_) {
+        s.intent = .None
+    } else if s.screen != .Home {
+        show_screen(mut s, .Home)
+    } else if s.report_shown {
+        s.report_shown = false
+    } else if s.notice_shown {
+        s.notice_shown = false
+    } else {
+        flush(mut s)
+        s.focus_wanted = false
+        s.outbox.push(.HideOverlay)
+    }
+}

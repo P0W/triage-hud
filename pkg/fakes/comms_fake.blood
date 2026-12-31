@@ -1,0 +1,165 @@
+namespace fakes;
+
+// Every fake takes a `Shared<Mutex<..State>>`, so a test keeps a handle to script it and to see
+// what it was asked:
+//
+//     let shell = std.sync.Shared.new_mutex(fakes.ShellState {})
+//     provide { fakes.Shell.Fake(shell.share()) } { .. }
+//     assert shell.with_mutex(|mut s: fakes.ShellState| -> u64 { s.wakes }) > 0
+//     std.sync.Shared.release_mutex(move shell)
+
+/// What the fake Work IQ returns and what it was asked.
+pub struct WorkIqState {
+    pub outlook: Vec<domain.Message> = []
+    pub teams: Vec<domain.Message> = []
+    /// Messages in Teams chats the user has not read.
+    pub unread_teams: Vec<domain.Message> = []
+    pub outlook_failure: Option<domain.AppError> = .None
+    pub teams_failure: Option<domain.AppError> = .None
+    pub context: Vec<str> = []
+    pub replied_at: Option<std.time.Timestamp> = .None
+    pub org: Vec<domain.OrgMember> = []
+    pub org_incomplete: bool = false
+    /// When set, every fallible call fails with it.
+    pub failure: Option<domain.AppError> = .None
+    pub health: domain.McpServerHealth = domain.McpServerHealth { server_key: "workiq", configured: true, connected: true, endpoint_redacted: .None, error: .None }
+    pub profile: domain.UserSettings = domain.UserSettings {}
+    /// The small print passed with each reply or draft.
+    pub captions: Vec<str> = []
+    pub calls: Vec<str> = []
+}
+
+pub struct AdoState {
+    pub facts: Vec<domain.WorkItemFacts> = []
+    pub failure: Option<domain.AppError> = .None
+    pub health: domain.McpServerHealth = domain.McpServerHealth { server_key: "ado", configured: true, connected: true, endpoint_redacted: .None, error: .None }
+    pub calls: Vec<str> = []
+}
+
+priv fn record(state: view std.sync.Shared<std.sync.Mutex<WorkIqState>>, call: str) -> () fails { domain.AppError } {
+    let failure = state.with_mutex(|mut s: WorkIqState| -> Option<domain.AppError> {
+        s.calls.push(call.clone())
+        s.failure.clone()
+    })
+    if failure is .Some(e) { fail e.clone() }
+}
+
+priv fn record_ado(state: view std.sync.Shared<std.sync.Mutex<AdoState>>, call: str) -> () fails { domain.AppError } {
+    let failure = state.with_mutex(|mut s: AdoState| -> Option<domain.AppError> {
+        s.calls.push(call.clone())
+        s.failure.clone()
+    })
+    if failure is .Some(e) { fail e.clone() }
+}
+
+priv fn newer(messages: Vec<domain.Message>, since: std.time.Timestamp, max: u64) -> Vec<domain.Message> {
+    let out: Vec<domain.Message> = []
+    for m in messages {
+        if out.len() < max && m.received_at.ns > since.ns { out.push(m.clone()) }
+    }
+    out
+}
+
+pub layer WorkIq.Fake(move state: std.sync.Shared<std.sync.Mutex<WorkIqState>>): ports.WorkIq {
+    fn configure(settings: domain.Settings) -> () fails { domain.AppError } { record(state, "configure")? }
+    fn poll_outlook(since: std.time.Timestamp, max_items: u64, include_read: bool) -> Vec<domain.Message> fails { domain.AppError } {
+        record(state, "poll_outlook")?
+        let failure = state.with_mutex(|mut s: WorkIqState| -> Option<domain.AppError> { s.outlook_failure.clone() })
+        if failure is .Some(e) { fail e.clone() }
+        state.with_mutex(|mut s: WorkIqState| -> Vec<domain.Message> { newer(s.outlook, since, max_items) })
+    }
+    fn poll_teams(since: std.time.Timestamp, unread_since: std.time.Timestamp, max_items: u64) -> Vec<domain.Message> fails { domain.AppError } {
+        record(state, "poll_teams")?
+        let failure = state.with_mutex(|mut s: WorkIqState| -> Option<domain.AppError> { s.teams_failure.clone() })
+        if failure is .Some(e) { fail e.clone() }
+        // Like the real Teams client, walk all pages regardless of the page size.
+        state.with_mutex(|mut s: WorkIqState| -> Vec<domain.Message> {
+            let out = newer(s.teams, since, s.teams.len())
+            for m in newer(s.unread_teams, unread_since, s.unread_teams.len()) { out.push(m.clone()) }
+            out
+        })
+    }
+    fn thread_context(source: domain.Source, conversation_id: str, limit: u64) -> Vec<str> fails { domain.AppError } {
+        record(state, "thread_context $conversation_id $limit")?
+        state.with_mutex(|mut s: WorkIqState| -> Vec<str> {
+            let from = if s.context.len() > limit { s.context.len() - limit } else { 0 }
+            s.context[from..s.context.len()].to_vec()
+        })
+    }
+    fn check_stale(source: domain.Source, conversation_id: str, user_email: str, since: std.time.Timestamp) -> domain.StaleCheck fails { domain.AppError } {
+        record(state, "check_stale $conversation_id")?
+        let replied = state.with_mutex(|mut s: WorkIqState| -> Option<std.time.Timestamp> { s.replied_at })
+        domain.StaleCheck {
+            is_stale: replied is .Some(t) && t.ns > since.ns,
+            check_error: .None,
+            latest_user_reply_snippet: .None,
+            replied_at: replied,
+        }
+    }
+    fn org_hierarchy(leader_email: str, leader_name: str) -> domain.OrgHierarchy fails { domain.AppError } {
+        record(state, "org_hierarchy $leader_email")?
+        state.with_mutex(|mut s: WorkIqState| -> domain.OrgHierarchy {
+            domain.OrgHierarchy { members: s.org.clone(), complete: !s.org_incomplete }
+        })
+    }
+    fn profile() -> domain.UserSettings fails { domain.AppError } {
+        record(state, "profile")?
+        state.with_mutex(|mut s: WorkIqState| -> domain.UserSettings { s.profile.clone() })
+    }
+    fn send_outlook_reply(message_id: str, reply_all: bool, body: str, caption: str) -> str fails { domain.AppError } {
+        state.with_mutex(|mut s: WorkIqState| { s.captions.push(caption.clone()) })
+        record(state, "send_outlook_reply $message_id $body")?
+        "sent-$message_id"
+    }
+    fn send_teams_reply(chat_id: str, message_id: str, thread_root_id: Option<str>, body: str, caption: str) -> str fails { domain.AppError } {
+        state.with_mutex(|mut s: WorkIqState| { s.captions.push(caption.clone()) })
+        record(state, "send_teams_reply $chat_id/${thread_root_id ?? message_id}/$message_id $body")?
+        "sent-$chat_id"
+    }
+    fn draft_outlook_reply(message_id: str, reply_all: bool, body: str, caption: str) -> str fails { domain.AppError } {
+        state.with_mutex(|mut s: WorkIqState| { s.captions.push(caption.clone()) })
+        record(state, "draft_outlook_reply $message_id $body")?
+        "https://outlook.office.com/mail/drafts/$message_id"
+    }
+    fn health() -> domain.McpServerHealth {
+        state.with_mutex(|mut s: WorkIqState| -> domain.McpServerHealth { s.health.clone() })
+    }
+    fn probe() -> domain.McpServerHealth {
+        state.with_mutex(|mut s: WorkIqState| -> domain.McpServerHealth {
+            s.calls.push("probe")
+            s.health.clone()
+        })
+    }
+    fn read_attachment() -> Option<domain.McpAttachment> { .None }
+}
+
+pub layer Ado.Fake(move state: std.sync.Shared<std.sync.Mutex<AdoState>>): ports.Ado {
+    fn configure(settings: domain.Settings) -> () fails { domain.AppError } { record_ado(state, "configure")? }
+    fn post_pr_comment(organization: str, project: str, repo_id: str, pr_id: u64, file_path: Option<str>, line: Option<u32>, body: str) -> str fails { domain.AppError } {
+        record_ado(state, "post_pr_comment $pr_id $body")?
+        "comment-$pr_id"
+    }
+    fn post_work_item_comment(organization: str, project: str, work_item_id: u64, body: str) -> str fails { domain.AppError } {
+        record_ado(state, "post_work_item_comment $work_item_id $body")?
+        "comment-$work_item_id"
+    }
+    fn work_item_facts(work_item_id: u64, within: std.time.Duration) -> domain.WorkItemFacts fails { domain.AppError } {
+        record_ado(state, "work_item_facts $work_item_id")?
+        state.with_mutex(|mut s: AdoState| -> domain.WorkItemFacts {
+            for f in s.facts {
+                if f.work_item_id == work_item_id { return f.clone() }
+            }
+            domain.WorkItemFacts { work_item_id, area_path: .None, assigned_to_email: .None }
+        })
+    }
+    fn health() -> domain.McpServerHealth {
+        state.with_mutex(|mut s: AdoState| -> domain.McpServerHealth { s.health.clone() })
+    }
+    fn probe() -> domain.McpServerHealth {
+        state.with_mutex(|mut s: AdoState| -> domain.McpServerHealth {
+            s.calls.push("probe")
+            s.health.clone()
+        })
+    }
+    fn read_attachment() -> Option<domain.McpAttachment> { .None }
+}

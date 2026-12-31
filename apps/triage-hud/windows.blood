@@ -1,0 +1,180 @@
+namespace triage_hud;
+
+/// Window identities. The quiet and the focused Panel are separate, so asking for the Panel
+/// reopens it with keyboard focus.
+@derive(Copy, Eq)
+priv enum Win { Orb, QuietPanel, Panel, Settings }
+
+priv const ORB_SIZE: f32 = 64.0
+priv const MARGIN: f32 = 20.0
+
+priv fn motion(s: face.State) -> ui.MotionPref {
+    if s.reduced_motion() { .Instant } else { .Full }
+}
+
+/// Declare one window. `standalone` windows (demo, headless render) close on request; the
+/// app's windows ask the Face, which decides.
+priv fn declare(s: face.State, w: Win, standalone: bool, mut sh: ui.app.Shell<Win, face.Msg>) {
+    let motion = motion(s)
+    let close: ui.app.ClosePolicy = if standalone { .Close } else { .Hide }
+    match w {
+        .Orb => {
+            let kind = ui.app.WindowKind.FloatingPanel {
+                size: ui.Size.new(ORB_SIZE, ORB_SIZE),
+                focus: ui.PanelFocus.NoKey,
+                close,
+                visible: s.surface() != face.Surface.Hidden,
+            }
+            sh.window_with(w, "Triage HUD Orb", ui.app.WindowSpec { kind, motion })
+        },
+        .QuietPanel | .Panel => {
+            let focus: ui.PanelFocus = if w == .Panel { .Activating } else { .NoKey }
+            let kind = ui.app.WindowKind.FloatingPanel { size: s.panel_size(), focus, close }
+            sh.window_with(w, "Triage HUD", ui.app.WindowSpec { kind, motion })
+            if !standalone { sh.on_close(face.Msg.Do { act: .Hide, settings: false }) }
+            if !standalone { sh.on_change(|info| if info.focused { face.Msg.Retry } else { face.Msg.FocusLost }) }
+        },
+        .Settings => {
+            let kind = ui.app.WindowKind.Standard {
+                initial_size: ui.Size.new(760.0, 640.0),
+                min: .Some(ui.Size.new(680.0, 520.0)),
+            }
+            sh.window_with(w, "Triage HUD Settings", ui.app.WindowSpec { kind, motion })
+            if !standalone { sh.on_close(face.Msg.Do { act: .CloseSettings, settings: true }) }
+            if !standalone { sh.on_change(|info| if info.focused { face.Msg.Retry } else { face.Msg.FocusLost }) }
+        },
+    }
+}
+
+/// The Orb or Panel window that mirrors the current view.
+priv fn surface_window(s: face.State) -> Win {
+    match s.surface() {
+        .Hidden | .Orb => .Orb,
+        .QuietPanel => .QuietPanel,
+        .Panel => .Panel,
+    }
+}
+
+priv fn shell(s: face.State, standalone: bool, mut sh: ui.app.Shell<Win, face.Msg>) {
+    declare(s, surface_window(s), standalone, mut sh)
+    if s.settings_open { declare(s, .Settings, standalone, mut sh) }
+    // Commands the Engine has not accepted yet are retried.
+    if !s.outbox.is_empty() { sh.every("retry", std.time.millis(50), face.Msg.Retry) }
+}
+
+/// True when the only windows asked for could not be opened; prints what to do about it.
+priv fn no_window(runner: ui.app.Runner<Win, face.Msg>) -> bool needs { std.sys.Stdio } {
+    if runner.open_error_count() == 0 || runner.open_count() > 0 { return false }
+    let remedy = match std.os.target() {
+        .Windows => "Update the graphics driver, or set BLOOD_UI_FORCE_WARP=1 to draw in software.",
+        .Linux => "Run it from a desktop session and install a Vulkan driver, such as the mesa-vulkan-drivers package.",
+        _ => "Update the graphics driver.",
+    }
+    std.sys.Stdio.eprintln("Triage HUD could not open a window. $remedy")
+    true
+}
+
+priv fn headless_render() -> bool needs { std.sys.Env } {
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        if a == "--headless-render" { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn draw(w: Win, s: face.State, mut v: ui.View<face.Msg>) {
+    match w {
+        .Orb => face.draw_orb(s, mut v),
+        .QuietPanel | .Panel => face.draw_panel(s, mut v),
+        .Settings => face.draw_settings(s, mut v),
+    }
+}
+
+/// Where the pointer was when the Panel appeared, and the work area of that display.
+@derive(Copy)
+priv struct Anchor {
+    pointer: (f32, f32)
+    work: [f32; 4]
+}
+
+priv fn near_pointer(s: face.State) -> bool {
+    match s.update {
+        .Some(u) => u.settings.overlay.position_mode == .CursorClamped,
+        .None => false,
+    }
+}
+
+priv fn pointer_anchor(mut runner: ui.app.Runner<Win, face.Msg>, id: Win) -> Option<Anchor>
+    needs { ui.WindowHost, native.Pointer }
+{
+    let xy: [i32; 2] = [0, 0]
+    if native.Pointer.read(mut xy) != 1 { return .None }
+    let anchor: Option<Anchor> = .None
+    let _ = runner.with_window(id, |mut w| {
+        if w.display_at_pointer() is .Some(display) && display.top_left_origin() && display.scale > 0.0 {
+            let frame = std.simd.f32x4.to_array(display.frame)
+            let pointer = face.logical_pointer((xy[0u64], xy[1u64]), (frame[0u64], frame[1u64]), display.scale,
+                std.os.target() == .Windows)
+            anchor = .Some(Anchor { pointer, work: std.simd.f32x4.to_array(display.visible) })
+        }
+    })
+    anchor
+}
+
+/// Put the Orb or Panel beside the anchor, or in the bottom-right corner of its display.
+priv fn place(mut runner: ui.app.Runner<Win, face.Msg>, id: Win, size: ui.Size, anchor: Option<Anchor>) -> bool
+    needs { ui.WindowHost }
+{
+    let placed = false
+    let _ = runner.with_window(id, |mut w| {
+        if anchor is .Some(a) {
+            let (x, y) = face.beside_pointer(a.pointer, a.work, size, MARGIN)
+            placed = w.set_panel_origin(x, y)
+        } else if w.window_display() is .Some(display) {
+            let area = std.simd.f32x4.to_array(display.visible)
+            let y = if display.top_left_origin() { area[1u64] + area[3u64] - size.h - MARGIN } else { area[1u64] + MARGIN }
+            placed = w.set_panel_origin(area[0u64] + area[2u64] - size.w - MARGIN, y)
+        }
+    })
+    placed
+}
+
+/// Keep interactive clipboard requests on the window thread, including in demos.
+priv fn clipboard(mut runner: ui.app.Runner<Win, face.Msg>, mut state: face.State, window: Win) needs { ui.WindowHost } {
+    if state.copy_wanted is .Some(request) {
+        let id = if request.settings { Win.Settings } else { window }
+        let written = false
+        let open = runner.with_window(id, |mut w| { written = w.clipboard_write(request.text) })
+        if face.copied(mut state, open && written) is .Some(msg) {
+            let _ = runner.send(mut state, id, msg, face.update)
+        }
+        runner.invalidate_all()
+    }
+    if state.paste_wanted {
+        let id = if state.paste_settings { Win.Settings } else { window }
+        let text = ""
+        let _ = runner.with_window(id, |mut w| {
+            if w.clipboard_read() is .Some(t) { text = t.clone() }
+        })
+        if face.paste(mut state, text) is .Some(msg) {
+            let _ = runner.send(mut state, id, msg, face.update)
+        }
+    }
+}
+
+priv fn software_rendering() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD_UI_FORCE_WARP") is .Some(v) && v == "1" { return true }
+    match std.os.target() {
+        .Linux => !has_render_node(),
+        _ => false,
+    }
+}
+
+priv fn has_render_node() -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists("/dev/dri/renderD128")? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn utc_offset() -> i64 needs { std.sys.Clock } {
+    try { std.sys.Clock.zone_offset(std.sys.Clock.wall())? } catch { std.sys.IoError { .. } => 0 }
+}

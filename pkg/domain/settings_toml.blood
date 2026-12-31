@@ -1,0 +1,324 @@
+namespace domain;
+
+priv fn bad(key: str, want: str) -> AppError {
+    AppError.Config("Invalid config.toml: $key must be $want")
+}
+
+priv fn table_at(v: toml.Value, key: str) -> toml.Value fails { AppError } {
+    match v.get(key) {
+        .None => toml.Value.Table { entries: [] },
+        .Some(t) => {
+            if t is toml.Value.Table { .. } { t.clone() } else { fail bad(key, "a table") }
+        },
+    }
+}
+
+priv fn str_at(t: toml.Value, key: str, path: str, default: str) -> str fails { AppError } {
+    match t.get(key) {
+        .None => default.clone(),
+        .Some(v) => match v {
+            .Str { v: s } => s.clone(),
+            _ => fail bad(path, "a string"),
+        },
+    }
+}
+
+priv fn bool_at(t: toml.Value, key: str, path: str, default: bool) -> bool fails { AppError } {
+    match t.get(key) {
+        .None => default,
+        .Some(v) => match v {
+            .Bool { v: b } => b,
+            _ => fail bad(path, "true or false"),
+        },
+    }
+}
+
+priv fn u64_at(t: toml.Value, key: str, path: str, default: u64) -> u64 fails { AppError } {
+    match t.get(key) {
+        .None => default,
+        .Some(v) => match v {
+            .Int { v: n } => {
+                if n < 0 { fail bad(path, "a non-negative integer") }
+                n.to_u64()
+            },
+            _ => fail bad(path, "a non-negative integer"),
+        },
+    }
+}
+
+priv fn u32_at(t: toml.Value, key: str, path: str, default: u32) -> u32 fails { AppError } {
+    let n = u64_at(t, key, path, default.to_u64())?
+    if n > 0xFFFF_FFFF { fail bad(path, "a smaller integer") }
+    n.to_u32()
+}
+
+priv fn strs_at(t: toml.Value, key: str, path: str, default: Vec<str>) -> Vec<str> fails { AppError } {
+    match t.get(key) {
+        .None => default.clone(),
+        .Some(v) => match v {
+            .Array { items } => {
+                let out: Vec<str> = []
+                for item in items {
+                    match item {
+                        .Str { v: s } => out.push(s.clone()),
+                        _ => fail bad(path, "a list of strings"),
+                    }
+                }
+                out
+            },
+            _ => fail bad(path, "a list of strings"),
+        },
+    }
+}
+
+priv fn user_at(root: toml.Value) -> UserSettings fails { AppError } {
+    let t = table_at(root, "user")?
+    let d = UserSettings {}
+    UserSettings {
+        display_name: str_at(t, "display_name", "user.display_name", d.display_name)?,
+        email: str_at(t, "email", "user.email", d.email)?,
+        aliases: strs_at(t, "aliases", "user.aliases", d.aliases)?,
+    }
+}
+
+priv fn mcp_at(root: toml.Value) -> McpSettings fails { AppError } {
+    let t = table_at(root, "mcp")?
+    let d = McpSettings {}
+    let overrides: Vec<NameValue> = []
+    let o = table_at(t, "tool_overrides")?
+    if o is toml.Value.Table { entries } {
+        for e in entries {
+            match e.value {
+                .Str { v: s } => overrides.push(NameValue { name: e.key.clone(), value: s.clone() }),
+                _ => fail bad("mcp.tool_overrides.${e.key}", "a string"),
+            }
+        }
+    }
+    McpSettings {
+        ghcp_mcp_config_path: str_at(t, "ghcp_mcp_config_path", "mcp.ghcp_mcp_config_path", d.ghcp_mcp_config_path)?,
+        workiq_server_key: str_at(t, "workiq_server_key", "mcp.workiq_server_key", d.workiq_server_key)?,
+        ado_server_key: str_at(t, "ado_server_key", "mcp.ado_server_key", d.ado_server_key)?,
+        request_timeout_secs: u64_at(t, "request_timeout_secs", "mcp.request_timeout_secs", d.request_timeout_secs)?,
+        max_retries: u32_at(t, "max_retries", "mcp.max_retries", d.max_retries)?,
+        tool_overrides: overrides,
+    }
+}
+
+priv fn ado_scope_at(root: toml.Value) -> AdoScopeSettings fails { AppError } {
+    let t = table_at(root, "ado_scope")?
+    let d = AdoScopeSettings {}
+    let policy_name = str_at(t, "out_of_scope_bug_policy", "ado_scope.out_of_scope_bug_policy", d.out_of_scope_bug_policy.name())?
+    let policy = match policy_name {
+        "skip" => OutOfScopeBugPolicy.Skip,
+        "polite_redirect" => OutOfScopeBugPolicy.PoliteRedirect,
+        _ => fail bad("ado_scope.out_of_scope_bug_policy", "\"skip\" or \"polite_redirect\""),
+    }
+    AdoScopeSettings {
+        enabled: bool_at(t, "enabled", "ado_scope.enabled", d.enabled)?,
+        organization: str_at(t, "organization", "ado_scope.organization", d.organization)?,
+        projects: strs_at(t, "projects", "ado_scope.projects", d.projects)?,
+        area_paths: strs_at(t, "area_paths", "ado_scope.area_paths", d.area_paths)?,
+        default_repos: strs_at(t, "default_repos", "ado_scope.default_repos", d.default_repos)?,
+        org_leader_name: str_at(t, "org_leader_name", "ado_scope.org_leader_name", d.org_leader_name)?,
+        org_leader_email: str_at(t, "org_leader_email", "ado_scope.org_leader_email", d.org_leader_email)?,
+        out_of_scope_bug_policy: policy,
+        org_hierarchy_cache_hours: u64_at(t, "org_hierarchy_cache_hours", "ado_scope.org_hierarchy_cache_hours", d.org_hierarchy_cache_hours)?,
+    }
+}
+
+priv fn models_at(root: toml.Value) -> ModelSettings fails { AppError } {
+    let t = table_at(root, "models")?
+    let d = ModelSettings {}
+    ModelSettings {
+        triage_model: str_at(t, "triage_model", "models.triage_model", d.triage_model)?,
+        planner_model: str_at(t, "planner_model", "models.planner_model", d.planner_model)?,
+        specialist_model: str_at(t, "specialist_model", "models.specialist_model", d.specialist_model)?,
+        synthesizer_model: str_at(t, "synthesizer_model", "models.synthesizer_model", d.synthesizer_model)?,
+        verifier_model: str_at(t, "verifier_model", "models.verifier_model", d.verifier_model)?,
+        refine_model: str_at(t, "refine_model", "models.refine_model", d.refine_model)?,
+    }
+}
+
+priv fn agents_at(root: toml.Value) -> AgentSettings fails { AppError } {
+    let t = table_at(root, "agents")?
+    let d = AgentSettings {}
+    AgentSettings {
+        max_concurrent_investigations: u64_at(t, "max_concurrent_investigations", "agents.max_concurrent_investigations", d.max_concurrent_investigations)?,
+        max_parallel_subagents: u64_at(t, "max_parallel_subagents", "agents.max_parallel_subagents", d.max_parallel_subagents)?,
+        max_specialist_tool_turns: u32_at(t, "max_specialist_tool_turns", "agents.max_specialist_tool_turns", d.max_specialist_tool_turns)?,
+        specialist_timeout_secs: u64_at(t, "specialist_timeout_secs", "agents.specialist_timeout_secs", d.specialist_timeout_secs)?,
+        max_verification_rounds: u32_at(t, "max_verification_rounds", "agents.max_verification_rounds", d.max_verification_rounds)?,
+        strict_citation_verification: bool_at(t, "strict_citation_verification", "agents.strict_citation_verification", d.strict_citation_verification)?,
+        local_checks: bool_at(t, "local_checks", "agents.local_checks", d.local_checks)?,
+    }
+}
+
+priv fn polling_at(root: toml.Value) -> PollingSettings fails { AppError } {
+    let t = table_at(root, "polling")?
+    let d = PollingSettings {}
+    let default_names: Vec<str> = []
+    for s in d.enabled_sources { default_names.push(s.name()) }
+    let sources: Vec<Source> = []
+    for name in strs_at(t, "enabled_sources", "polling.enabled_sources", default_names)? {
+        match Source.from_name(name) {
+            .Some(s) => sources.push(s),
+            .None => fail bad("polling.enabled_sources", "a list of \"teams\" and \"outlook\""),
+        }
+    }
+    PollingSettings {
+        interval_secs: u64_at(t, "interval_secs", "polling.interval_secs", d.interval_secs)?,
+        teams_debounce_secs: u64_at(t, "teams_debounce_secs", "polling.teams_debounce_secs", d.teams_debounce_secs)?,
+        teams_debounce_max_wait_secs: u64_at(t, "teams_debounce_max_wait_secs", "polling.teams_debounce_max_wait_secs", d.teams_debounce_max_wait_secs)?,
+        wake_lookback_minutes: u64_at(t, "wake_lookback_minutes", "polling.wake_lookback_minutes", d.wake_lookback_minutes)?,
+        max_items_per_poll: u64_at(t, "max_items_per_poll", "polling.max_items_per_poll", d.max_items_per_poll)?,
+        include_read_mail: bool_at(t, "include_read_mail", "polling.include_read_mail", d.include_read_mail)?,
+        enabled_sources: sources,
+    }
+}
+
+priv fn filter_at(root: toml.Value) -> FilterSettings fails { AppError } {
+    let t = table_at(root, "filter")?
+    let d = FilterSettings {}
+    FilterSettings {
+        outlook_direct_to_max_recipients: u64_at(t, "outlook_direct_to_max_recipients", "filter.outlook_direct_to_max_recipients", d.outlook_direct_to_max_recipients)?,
+        triage_thread_context_messages: u64_at(t, "triage_thread_context_messages", "filter.triage_thread_context_messages", d.triage_thread_context_messages)?,
+        ignored_sender_patterns: strs_at(t, "ignored_sender_patterns", "filter.ignored_sender_patterns", d.ignored_sender_patterns)?,
+        vip_emails: strs_at(t, "vip_emails", "filter.vip_emails", d.vip_emails)?,
+    }
+}
+
+priv fn overlay_at(root: toml.Value) -> OverlaySettings fails { AppError } {
+    let t = table_at(root, "overlay")?
+    let d = OverlaySettings {}
+    let position_name = str_at(t, "position_mode", "overlay.position_mode", d.position_mode.name())?
+    let position = match position_name {
+        "bottom_right" => PositionMode.BottomRight,
+        "cursor_clamped" => PositionMode.CursorClamped,
+        _ => fail bad("overlay.position_mode", "\"bottom_right\" or \"cursor_clamped\""),
+    }
+    OverlaySettings {
+        hotkey: str_at(t, "hotkey", "overlay.hotkey", d.hotkey)?,
+        position_mode: position,
+        width_px: u32_at(t, "width_px", "overlay.width_px", d.width_px)?,
+        max_height_px: u32_at(t, "max_height_px", "overlay.max_height_px", d.max_height_px)?,
+        opacity_percent: u32_at(t, "opacity_percent", "overlay.opacity_percent", d.opacity_percent)?,
+        queue_during_screen_share: bool_at(t, "queue_during_screen_share", "overlay.queue_during_screen_share", d.queue_during_screen_share)?,
+        queue_during_focus_assist: bool_at(t, "queue_during_focus_assist", "overlay.queue_during_focus_assist", d.queue_during_focus_assist)?,
+        check_stale_before_send: bool_at(t, "check_stale_before_send", "overlay.check_stale_before_send", d.check_stale_before_send)?,
+        auto_expire_hours: u64_at(t, "auto_expire_hours", "overlay.auto_expire_hours", d.auto_expire_hours)?,
+        show_orb: bool_at(t, "show_orb", "overlay.show_orb", d.show_orb)?,
+        reduced_motion: bool_at(t, "reduced_motion", "overlay.reduced_motion", d.reduced_motion)?,
+    }
+}
+
+priv fn replies_at(root: toml.Value) -> ReplySettings fails { AppError } {
+    let t = table_at(root, "replies")?
+    let d = ReplySettings {}
+    ReplySettings {
+        review_in_app: bool_at(t, "review_in_app", "replies.review_in_app", d.review_in_app)?,
+        caption: str_at(t, "caption", "replies.caption", d.caption)?,
+        teams_api_url: str_at(t, "teams_api_url", "replies.teams_api_url", d.teams_api_url)?,
+    }
+}
+
+priv fn retention_at(root: toml.Value) -> RetentionSettings fails { AppError } {
+    let t = table_at(root, "retention")?
+    let d = RetentionSettings {}
+    RetentionSettings {
+        records_days: u64_at(t, "records_days", "retention.records_days", d.records_days)?,
+        audit_days: u64_at(t, "audit_days", "retention.audit_days", d.audit_days)?,
+        logs_days: u64_at(t, "logs_days", "retention.logs_days", d.logs_days)?,
+    }
+}
+
+/// Parses and validates `config.toml`. Missing keys take their defaults and unknown keys are
+/// ignored; a wrong type or value fails, and the caller must leave the file as it is.
+pub fn Settings.from_toml(text: str) -> Settings fails { AppError } {
+    let root = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail AppError.Config("Invalid config.toml: line $line, column $col: $msg"),
+    }
+    let settings = Settings {
+        schema_version: u32_at(root, "schema_version", "schema_version", SCHEMA_VERSION)?,
+        monitor_only: bool_at(root, "monitor_only", "monitor_only", true)?,
+        user: user_at(root)?,
+        mcp: mcp_at(root)?,
+        ado_scope: ado_scope_at(root)?,
+        models: models_at(root)?,
+        agents: agents_at(root)?,
+        polling: polling_at(root)?,
+        filter: filter_at(root)?,
+        overlay: overlay_at(root)?,
+        replies: replies_at(root)?,
+        retention: retention_at(root)?,
+    }
+    settings.validate()?
+    settings
+}
+
+priv fn quoted(s: str) -> str {
+    toml.format_toml_string(s)
+}
+
+priv fn list(items: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push(quoted(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn Settings.to_toml(s: Settings) -> str {
+    let out: str = "schema_version = ${s.schema_version}\nmonitor_only = ${s.monitor_only}\n"
+    let u = s.user
+    out.push("\n[user]\ndisplay_name = ${quoted(u.display_name)}\nemail = ${quoted(u.email)}\naliases = ${list(u.aliases)}\n")
+
+    let m = s.mcp
+    out.push("\n[mcp]\nghcp_mcp_config_path = ${quoted(m.ghcp_mcp_config_path)}\nworkiq_server_key = ${quoted(m.workiq_server_key)}\n")
+    out.push("ado_server_key = ${quoted(m.ado_server_key)}\nrequest_timeout_secs = ${m.request_timeout_secs}\nmax_retries = ${m.max_retries}\n")
+    out.push("\n[mcp.tool_overrides]\n")
+    for o in m.tool_overrides {
+        out.push("${quoted(o.name)} = ${quoted(o.value)}\n")
+    }
+
+    let a = s.ado_scope
+    out.push("\n[ado_scope]\nenabled = ${a.enabled}\norganization = ${quoted(a.organization)}\nprojects = ${list(a.projects)}\n")
+    out.push("area_paths = ${list(a.area_paths)}\ndefault_repos = ${list(a.default_repos)}\n")
+    out.push("org_leader_name = ${quoted(a.org_leader_name)}\norg_leader_email = ${quoted(a.org_leader_email)}\n")
+    out.push("out_of_scope_bug_policy = ${quoted(a.out_of_scope_bug_policy.name())}\norg_hierarchy_cache_hours = ${a.org_hierarchy_cache_hours}\n")
+
+    let md = s.models
+    out.push("\n[models]\ntriage_model = ${quoted(md.triage_model)}\nplanner_model = ${quoted(md.planner_model)}\n")
+    out.push("specialist_model = ${quoted(md.specialist_model)}\nsynthesizer_model = ${quoted(md.synthesizer_model)}\n")
+    out.push("verifier_model = ${quoted(md.verifier_model)}\nrefine_model = ${quoted(md.refine_model)}\n")
+
+    let g = s.agents
+    out.push("\n[agents]\nmax_concurrent_investigations = ${g.max_concurrent_investigations}\nmax_parallel_subagents = ${g.max_parallel_subagents}\n")
+    out.push("max_specialist_tool_turns = ${g.max_specialist_tool_turns}\nspecialist_timeout_secs = ${g.specialist_timeout_secs}\n")
+    out.push("max_verification_rounds = ${g.max_verification_rounds}\nstrict_citation_verification = ${g.strict_citation_verification}\nlocal_checks = ${g.local_checks}\n")
+
+    let p = s.polling
+    let sources: Vec<str> = []
+    for src in p.enabled_sources { sources.push(src.name()) }
+    out.push("\n[polling]\ninterval_secs = ${p.interval_secs}\nteams_debounce_secs = ${p.teams_debounce_secs}\n")
+    out.push("teams_debounce_max_wait_secs = ${p.teams_debounce_max_wait_secs}\nwake_lookback_minutes = ${p.wake_lookback_minutes}\n")
+    out.push("max_items_per_poll = ${p.max_items_per_poll}\ninclude_read_mail = ${p.include_read_mail}\nenabled_sources = ${list(sources)}\n")
+
+    let f = s.filter
+    out.push("\n[filter]\noutlook_direct_to_max_recipients = ${f.outlook_direct_to_max_recipients}\ntriage_thread_context_messages = ${f.triage_thread_context_messages}\n")
+    out.push("ignored_sender_patterns = ${list(f.ignored_sender_patterns)}\nvip_emails = ${list(f.vip_emails)}\n")
+
+    let o = s.overlay
+    out.push("\n[overlay]\nhotkey = ${quoted(o.hotkey)}\nposition_mode = ${quoted(o.position_mode.name())}\nwidth_px = ${o.width_px}\n")
+    out.push("max_height_px = ${o.max_height_px}\nopacity_percent = ${o.opacity_percent}\nqueue_during_screen_share = ${o.queue_during_screen_share}\n")
+    out.push("queue_during_focus_assist = ${o.queue_during_focus_assist}\ncheck_stale_before_send = ${o.check_stale_before_send}\n")
+    out.push("auto_expire_hours = ${o.auto_expire_hours}\nshow_orb = ${o.show_orb}\nreduced_motion = ${o.reduced_motion}\n")
+
+    let y = s.replies
+    out.push("\n[replies]\nreview_in_app = ${y.review_in_app}\ncaption = ${quoted(y.caption)}\nteams_api_url = ${quoted(y.teams_api_url)}\n")
+
+    let r = s.retention
+    out.push("\n[retention]\nrecords_days = ${r.records_days}\naudit_days = ${r.audit_days}\nlogs_days = ${r.logs_days}\n")
+    out
+}

@@ -1,0 +1,50 @@
+namespace comms;
+
+priv fn allowed(kind: domain.McpServerKind, tool: str, arguments_json: str, mode: Access) -> bool {
+    try { enforce(kind, tool, arguments_json, mode)?; true } catch { e => !(e is .McpPolicyViolation { .. }) }
+}
+
+test "read-only mode allows research and blocks every write" {
+    for tool in ["fetch", "ask", "get_schema", "search_paths"] { assert allowed(.WorkIq, tool, "{}", .Read) }
+    for tool in ["repo_file", "repo_pull_request", "repo_pull_request_thread", "pipelines_build", "pipelines_build_log", "wit_work_item", "search_code"] {
+        assert allowed(.Ado, tool, "{}", .Read)
+    }
+    for tool in ["do_action", "create_entity", "update_entity", "delete_entity"] {
+        assert !allowed(.WorkIq, tool, "{\"actionUrl\":\"/me/messages/m/reply\"}", .Read)
+    }
+    // `repo_get_and_merge` looks like a read but has not been reviewed.
+    for tool in ["repo_pull_request_write", "repo_pull_request_thread_write", "wit_work_item_write", "wit_work_item_comment_write", "wiki_upsert_page", "pipelines_run_write", "repo_get_and_merge"] {
+        assert !allowed(.Ado, tool, "{}", .Read)
+    }
+}
+
+test "approved Work IQ writes are limited to replies" {
+    for url in ["/me/messages/m-1/reply", "/me/messages/m-1/replyAll", "/me/messages/m-1/createReply", "/me/messages/m-1/createReplyAll",
+        "/chats/19:a@thread.v2/messages/replyWithQuote"] {
+        assert allowed(.WorkIq, "do_action", "{\"actionUrl\":\"${url}\"}", .Write)
+    }
+    for url in ["/chats/c-1/messages/m-1/setReaction", "/chats/a/b/messages/replyWithQuote",
+        "/me/sendMail", "/me/events/ev-1/cancel", "/me/messages/m-1/forward", "/me/messages/../sendMail/reply",
+        "/me/messages/a/b/reply", "/me/messages//reply", "/me/messages/m-1%2Fforward/reply", "/me/sendMail?x=/reply",
+        "/me/sendMail#/reply", "/chats/c-1/messages", "/me/messages/m 1/reply", "me/messages/m/reply"] {
+        assert !allowed(.WorkIq, "do_action", "{\"actionUrl\":\"${url}\"}", .Write)
+    }
+    // A new chat message would not be attached to the one it answers.
+    assert !allowed(.WorkIq, "create_entity", "{\"parentUrl\":\"/chats/c-1/messages\"}", .Write)
+    // The path must be in the argument the server reads.
+    assert !allowed(.WorkIq, "do_action", "{\"path\":\"/me/messages/m/reply\",\"actionUrl\":\"/me/sendMail\"}", .Write)
+    assert !allowed(.WorkIq, "do_action", "not json", .Write)
+    for tool in ["update_entity", "delete_entity", "send_mail"] {
+        assert !allowed(.WorkIq, tool, "{\"actionUrl\":\"/me/messages/m-1/reply\"}", .Write)
+    }
+}
+
+test "approved ADO writes are limited to adding comments" {
+    assert allowed(.Ado, "repo_pull_request_thread_write", "{\"action\":\"create\"}", .Write)
+    assert allowed(.Ado, "wit_work_item_comment_write", "{\"action\":\"add\"}", .Write)
+    assert !allowed(.Ado, "repo_pull_request_thread_write", "{\"action\":\"update_status\"}", .Write)
+    assert !allowed(.Ado, "repo_pull_request_thread_write", "{}", .Write)
+    assert !allowed(.Ado, "wit_work_item_comment_write", "{\"action\":\"update\"}", .Write)
+    assert !allowed(.Ado, "repo_pull_request_write", "{\"action\":\"create\"}", .Write)
+    assert !allowed(.Ado, "wit_work_item_write", "{\"action\":\"add\"}", .Write)
+}

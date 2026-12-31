@@ -1,0 +1,948 @@
+namespace face;
+
+/// Settings window tabs.
+@derive(Copy, Eq)
+pub enum Tab { General, Monitoring, Connections, Ado, Models, Overlay, Style, Audit, Mutes }
+
+priv const TABS: [Tab; 9] = [.General, .Monitoring, .Connections, .Ado, .Models, .Overlay, .Style, .Audit, .Mutes]
+
+priv fn tab_name(t: Tab) -> str {
+    match t {
+        .General => "General",
+        .Monitoring => "Monitoring",
+        .Connections => "Connections",
+        .Ado => "Azure DevOps",
+        .Models => "Models & agents",
+        .Overlay => "Overlay",
+        .Style => "Style profile",
+        .Audit => "Audit log",
+        .Mutes => "Mutes",
+    }
+}
+
+/// The settings window's working copy.
+@derive(Eq)
+pub struct Form {
+    pub tab: Tab = .General
+    /// Index into the tab's controls.
+    pub focus: u64 = 0
+    /// The first control row shown, so keyboard focus never moves out of view.
+    pub top: u64 = 0
+    /// Holds the switches and choices; text fields are applied on save.
+    pub values: domain.Settings
+    pub texts: Vec<FieldText> = []
+    pub errors: Vec<FieldText> = []
+    pub style: Editor
+    pub dirty: bool = false
+    pub style_dirty: bool = false
+    pub audit: Editor
+    pub audit_type: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct FieldText {
+    pub key: str
+    pub editor: Editor
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Field, Area, Toggle, Choice, Slider, Button }
+
+priv struct Control {
+    kind: Kind
+    key: str = ""
+    label: str
+    hint: str = ""
+    act: Option<Act> = .None
+}
+
+priv fn is_text_control(c: Control) -> bool { c.kind == .Field || c.kind == .Area }
+
+priv fn field(mut out: Vec<Control>, key: str, label: str, hint: str) {
+    out.push(Control { kind: .Field, key: key.clone(), label: label.clone(), hint: hint.clone() })
+}
+
+priv fn area(mut out: Vec<Control>, key: str, label: str, hint: str) {
+    out.push(Control { kind: .Area, key: key.clone(), label: label.clone(), hint: hint.clone() })
+}
+
+priv fn switch(mut out: Vec<Control>, key: str, label: str, hint: str) {
+    out.push(Control { kind: .Toggle, key: key.clone(), label: label.clone(), hint: hint.clone() })
+}
+
+priv fn choice(mut out: Vec<Control>, key: str, label: str, hint: str) {
+    out.push(Control { kind: .Choice, key: key.clone(), label: label.clone(), hint: hint.clone() })
+}
+
+priv fn slider(mut out: Vec<Control>, key: str, label: str, hint: str) {
+    out.push(Control { kind: .Slider, key: key.clone(), label: label.clone(), hint: hint.clone() })
+}
+
+priv fn button(mut out: Vec<Control>, label: str, act: Act) {
+    out.push(Control { kind: .Button, label: label.clone(), act: .Some(act.clone()) })
+}
+
+/// The controls of a tab, in keyboard order; Save and Close end every tab.
+priv fn tab_controls(s: State, tab: Tab) -> Vec<Control> {
+    let out: Vec<Control> = []
+    match tab {
+        .General => {
+            field(mut out, "user.email", "Work email", "Monitoring stays off until this is set")
+            field(mut out, "user.display_name", "Display name", "")
+            area(mut out, "user.aliases", "Aliases", "Commas or new lines")
+            switch(mut out, "monitor_only", "Monitor only", "Research what people ask; send only a reply you start")
+            switch(mut out, "replies.review_in_app", "Open a draft in Teams/Outlook before sending", "Group chat threads are reviewed here")
+            field(mut out, "replies.caption", "Small print under replies", "{first_name} or {name} is you · empty adds nothing")
+            button(mut out, if s.update is .Some(u) && u.checking { "Checking…" } else { "Check now" }, .Send(api.Command.PollNow))
+        },
+        .Monitoring => {
+            field(mut out, "polling.interval_secs", "Check every (seconds)", "At least 10")
+            switch(mut out, "source.teams", "Watch Teams", "")
+            switch(mut out, "source.outlook", "Watch Outlook", "")
+            field(mut out, "polling.teams_debounce_secs", "Teams debounce (seconds)", "")
+            field(mut out, "polling.teams_debounce_max_wait_secs", "Debounce at most (seconds)", "")
+            field(mut out, "polling.wake_lookback_minutes", "Look back after sleep (minutes)", "")
+            field(mut out, "polling.max_items_per_poll", "Messages per check", "")
+            switch(mut out, "polling.include_read_mail", "Include mail I've already read", "Outlook only")
+            field(mut out, "filter.outlook_direct_to_max_recipients", "Direct email recipient limit", "")
+            field(mut out, "filter.triage_thread_context_messages", "Chat messages to read first", "More are read when the ask is unclear. 0 turns this off")
+            area(mut out, "filter.ignored_sender_patterns", "Ignored sender patterns", "One regular expression per line")
+            area(mut out, "filter.vip_emails", "VIP senders", "Commas or new lines")
+            field(mut out, "retention.records_days", "Keep records (days)", "")
+            field(mut out, "retention.audit_days", "Keep audit log (days)", "")
+            field(mut out, "retention.logs_days", "Keep logs (days)", "")
+        },
+        .Connections => {
+            let setup: Option<domain.CopilotSetup> = if s.update is .Some(u) && std.os.windows() { u.health.copilot_auth.setup } else { .None }
+            if setup is .Some(action) {
+                button(mut out, if action == .Install { "Install Copilot" } else { "Sign in to Copilot" }, .SetupCopilot(action))
+            }
+            button(mut out, "Reconnect Copilot", .Send(api.Command.ReconnectCopilot))
+            button(mut out, "Test connections", .Send(api.Command.TestMcpConnections))
+            if setup is .None { button(mut out, "Refresh health", .Send(api.Command.GetHealth)) }
+            field(mut out, "mcp.ghcp_mcp_config_path", "MCP config path", "Empty finds it automatically")
+            field(mut out, "mcp.workiq_server_key", "Work IQ server key", "")
+            field(mut out, "mcp.ado_server_key", "Azure DevOps server key", "")
+            field(mut out, "mcp.request_timeout_secs", "Request timeout (seconds)", "")
+            field(mut out, "mcp.max_retries", "Retries", "")
+            field(mut out, "replies.teams_api_url", "Teams chat service", "Needed to reply in group chats")
+            area(mut out, "mcp.tool_overrides", "Tool overrides", "One operation=tool per line")
+        },
+        .Ado => {
+            switch(mut out, "ado_scope.enabled", "Limit work to my organisation", "")
+            field(mut out, "ado_scope.organization", "Organisation", "")
+            area(mut out, "ado_scope.projects", "Projects", "Research hints · commas or new lines")
+            area(mut out, "ado_scope.area_paths", "Area paths", "Commas or new lines")
+            area(mut out, "ado_scope.default_repos", "Repositories", "Research hints · commas or new lines")
+            field(mut out, "ado_scope.org_leader_name", "Org leader name", "")
+            field(mut out, "ado_scope.org_leader_email", "Org leader email", "")
+            choice(mut out, "ado_scope.out_of_scope_bug_policy", "Out-of-scope bugs", "")
+            field(mut out, "ado_scope.org_hierarchy_cache_hours", "Cache the hierarchy (hours)", "")
+            button(mut out, "Sync organisation hierarchy", .Send(api.Command.RefreshOrgHierarchy))
+        },
+        .Models => {
+            choice(mut out, "models.triage_model", "Triage", "")
+            choice(mut out, "models.planner_model", "Planner", "")
+            choice(mut out, "models.specialist_model", "Specialists", "")
+            choice(mut out, "models.synthesizer_model", "Synthesizer", "")
+            choice(mut out, "models.verifier_model", "Verifier", "Best from a different family")
+            choice(mut out, "models.refine_model", "Refine", "")
+            field(mut out, "agents.max_concurrent_investigations", "Investigations at once", "1–16")
+            field(mut out, "agents.max_parallel_subagents", "Specialists at once", "1–8 per investigation")
+            field(mut out, "agents.max_verification_rounds", "Verification rounds", "1–4")
+            field(mut out, "agents.max_specialist_tool_turns", "Tool turns per specialist", "0 for no limit")
+            field(mut out, "agents.specialist_timeout_secs", "Give up on a silent specialist after (seconds)", "")
+            switch(mut out, "agents.strict_citation_verification", "Strict citation checking", "")
+            switch(mut out, "agents.local_checks", "Check facts with scripts on this PC", "Research can run commands with your sign-ins")
+        },
+        .Overlay => {
+            field(mut out, "overlay.hotkey", "Hotkey", "For example Alt+Shift+Space")
+            choice(mut out, "overlay.position_mode", "Position", "")
+            field(mut out, "overlay.width_px", "Width", "At least 360")
+            field(mut out, "overlay.max_height_px", "Height", "At least 240")
+            slider(mut out, "overlay.opacity_percent", "Background opacity", "Lower shows more of the desktop")
+            switch(mut out, "overlay.show_orb", "Show the Orb", "A small light when nothing needs you")
+            switch(mut out, "overlay.queue_during_screen_share", "Stay away while I present", "")
+            switch(mut out, "overlay.queue_during_focus_assist", "Stay away during focus sessions", "")
+            switch(mut out, "overlay.check_stale_before_send", "Check for my reply before sending", "")
+            field(mut out, "overlay.auto_expire_hours", "Expire cards after (hours)", "")
+            switch(mut out, "overlay.reduced_motion", "Reduce motion", "")
+        },
+        .Style => {
+            area(mut out, "style", "How you write", "Used for drafts")
+            button(mut out, "Save style", .SaveStyle)
+            button(mut out, "Reload", .Send(api.Command.GetStyle))
+        },
+        .Audit => {
+            field(mut out, "audit", "Search the log", "")
+            button(mut out, "All events", .AuditType(.None))
+            for kind in audit_types(s) {
+                button(mut out, kind, .AuditType(.Some(kind.clone())))
+            }
+        },
+        .Mutes => {
+            if s.update is .Some(u) {
+                for m in u.mutes {
+                    button(mut out, "Unmute ${m.label}", .Send(api.Command.RemoveMute(m.id)))
+                }
+            }
+        },
+    }
+    button(mut out, "Save settings", .SaveSettings)
+    button(mut out, "Close", .CloseSettings)
+    out
+}
+
+priv fn audit_types(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.form is .Some(f) && f.audit_type is .Some(t) { out.push(t.clone()) }
+    if s.update is .Some(u) {
+        for e in u.audit {
+            if !contains(out, e.event_type) && out.len() < 6 { out.push(e.event_type.clone()) }
+        }
+    }
+    out
+}
+
+priv fn lines_of(list: Vec<str>) -> str { std.text.join(list, "\n") }
+
+/// Split a list on commas and new lines, keeping commas inside `{}` for regular expressions.
+priv fn split_list(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let from: u64 = 0
+    for i in 0..value.len + 1 {
+        let b = if i < value.len { std.text.byte(value, i) } else { 10u8 }
+        if b == 123u8 { depth += 1 }
+        if b == 125u8 && depth > 0 { depth -= 1 }
+        if b == 10u8 || (b == 44u8 && depth == 0) {
+            let part = slice_of(value, from, i).trim()
+            if part.len > 0 { out.push(part.clone()) }
+            from = i + 1
+        }
+    }
+    out
+}
+
+/// The text a field shows for a setting.
+priv fn setting_text(c: domain.Settings, key: str) -> str {
+    match key {
+        "user.display_name" => c.user.display_name.clone(),
+        "user.email" => c.user.email.clone(),
+        "user.aliases" => lines_of(c.user.aliases),
+        "replies.caption" => c.replies.caption.clone(),
+        "replies.teams_api_url" => c.replies.teams_api_url.clone(),
+        "polling.interval_secs" => "${c.polling.interval_secs}",
+        "polling.teams_debounce_secs" => "${c.polling.teams_debounce_secs}",
+        "polling.teams_debounce_max_wait_secs" => "${c.polling.teams_debounce_max_wait_secs}",
+        "polling.wake_lookback_minutes" => "${c.polling.wake_lookback_minutes}",
+        "polling.max_items_per_poll" => "${c.polling.max_items_per_poll}",
+        "filter.outlook_direct_to_max_recipients" => "${c.filter.outlook_direct_to_max_recipients}",
+        "filter.triage_thread_context_messages" => "${c.filter.triage_thread_context_messages}",
+        "filter.ignored_sender_patterns" => lines_of(c.filter.ignored_sender_patterns),
+        "filter.vip_emails" => lines_of(c.filter.vip_emails),
+        "retention.records_days" => "${c.retention.records_days}",
+        "retention.audit_days" => "${c.retention.audit_days}",
+        "retention.logs_days" => "${c.retention.logs_days}",
+        "mcp.ghcp_mcp_config_path" => c.mcp.ghcp_mcp_config_path.clone(),
+        "mcp.workiq_server_key" => c.mcp.workiq_server_key.clone(),
+        "mcp.ado_server_key" => c.mcp.ado_server_key.clone(),
+        "mcp.request_timeout_secs" => "${c.mcp.request_timeout_secs}",
+        "mcp.max_retries" => "${c.mcp.max_retries}",
+        "mcp.tool_overrides" => {
+            let pairs: Vec<str> = []
+            for o in c.mcp.tool_overrides { pairs.push("${o.name}=${o.value}") }
+            lines_of(pairs)
+        },
+        "ado_scope.organization" => c.ado_scope.organization.clone(),
+        "ado_scope.projects" => lines_of(c.ado_scope.projects),
+        "ado_scope.area_paths" => lines_of(c.ado_scope.area_paths),
+        "ado_scope.default_repos" => lines_of(c.ado_scope.default_repos),
+        "ado_scope.org_leader_name" => c.ado_scope.org_leader_name.clone(),
+        "ado_scope.org_leader_email" => c.ado_scope.org_leader_email.clone(),
+        "ado_scope.org_hierarchy_cache_hours" => "${c.ado_scope.org_hierarchy_cache_hours}",
+        "agents.max_concurrent_investigations" => "${c.agents.max_concurrent_investigations}",
+        "agents.max_parallel_subagents" => "${c.agents.max_parallel_subagents}",
+        "agents.max_verification_rounds" => "${c.agents.max_verification_rounds}",
+        "agents.max_specialist_tool_turns" => "${c.agents.max_specialist_tool_turns}",
+        "agents.specialist_timeout_secs" => "${c.agents.specialist_timeout_secs}",
+        "overlay.hotkey" => c.overlay.hotkey.clone(),
+        "overlay.width_px" => "${c.overlay.width_px}",
+        "overlay.max_height_px" => "${c.overlay.max_height_px}",
+        "overlay.auto_expire_hours" => "${c.overlay.auto_expire_hours}",
+        _ => "",
+    }
+}
+
+priv fn number(value: str, lo: u64, hi: u64) -> u64 fails { std.Malformed } {
+    let n = std.text.parse_u64(value.trim()) catch {
+        std.Malformed { .. } => fail std.Malformed { at: 0 },
+        std.Overflow { .. } => fail std.Malformed { at: 0 },
+    }
+    if n < lo || n > hi { fail std.Malformed { at: 0 } }
+    n
+}
+
+priv fn pairs(value: str) -> Vec<domain.NameValue> fails { std.Malformed } {
+    let out: Vec<domain.NameValue> = []
+    for line in split_list(value) {
+        let at = std.text.find(line, "=") catch { std.NotFound { .. } => fail std.Malformed { at: 0 } }
+        out.push(domain.NameValue { name: slice_of(line, 0, at).trim().clone(), value: slice_of(line, at + 1, line.len).trim().clone() })
+    }
+    out
+}
+
+/// Put a field's text into the settings; `Malformed` when it cannot be read.
+priv fn apply_text(mut c: domain.Settings, key: str, value: str) -> () fails { std.Malformed } {
+    let big: u64 = 1000000000
+    let v = value.trim()
+    match key {
+        "user.display_name" => { c.user.display_name = v.clone() },
+        "user.email" => { c.user.email = v.clone() },
+        "user.aliases" => { c.user.aliases = split_list(value) },
+        "replies.caption" => { c.replies.caption = v.clone() },
+        "replies.teams_api_url" => { c.replies.teams_api_url = v.clone() },
+        "polling.interval_secs" => { c.polling.interval_secs = number(v, 10, big)? },
+        "polling.teams_debounce_secs" => { c.polling.teams_debounce_secs = number(v, 0, big)? },
+        "polling.teams_debounce_max_wait_secs" => { c.polling.teams_debounce_max_wait_secs = number(v, 0, big)? },
+        "polling.wake_lookback_minutes" => { c.polling.wake_lookback_minutes = number(v, 0, big)? },
+        "polling.max_items_per_poll" => { c.polling.max_items_per_poll = number(v, 1, big)? },
+        "filter.outlook_direct_to_max_recipients" => { c.filter.outlook_direct_to_max_recipients = number(v, 0, big)? },
+        "filter.triage_thread_context_messages" => { c.filter.triage_thread_context_messages = number(v, 0, big)? },
+        "filter.ignored_sender_patterns" => { c.filter.ignored_sender_patterns = split_list(value) },
+        "filter.vip_emails" => { c.filter.vip_emails = split_list(value) },
+        "retention.records_days" => { c.retention.records_days = number(v, 1, big)? },
+        "retention.audit_days" => { c.retention.audit_days = number(v, 1, big)? },
+        "retention.logs_days" => { c.retention.logs_days = number(v, 1, big)? },
+        "mcp.ghcp_mcp_config_path" => { c.mcp.ghcp_mcp_config_path = v.clone() },
+        "mcp.workiq_server_key" => { c.mcp.workiq_server_key = v.clone() },
+        "mcp.ado_server_key" => { c.mcp.ado_server_key = v.clone() },
+        "mcp.request_timeout_secs" => { c.mcp.request_timeout_secs = number(v, 1, big)? },
+        "mcp.max_retries" => { c.mcp.max_retries = number(v, 0, 100)?.to_u32() },
+        "mcp.tool_overrides" => { c.mcp.tool_overrides = pairs(value)? },
+        "ado_scope.organization" => { c.ado_scope.organization = v.clone() },
+        "ado_scope.projects" => { c.ado_scope.projects = split_list(value) },
+        "ado_scope.area_paths" => { c.ado_scope.area_paths = split_list(value) },
+        "ado_scope.default_repos" => { c.ado_scope.default_repos = split_list(value) },
+        "ado_scope.org_leader_name" => { c.ado_scope.org_leader_name = v.clone() },
+        "ado_scope.org_leader_email" => { c.ado_scope.org_leader_email = v.clone() },
+        "ado_scope.org_hierarchy_cache_hours" => { c.ado_scope.org_hierarchy_cache_hours = number(v, 0, big)? },
+        "agents.max_concurrent_investigations" => { c.agents.max_concurrent_investigations = number(v, 1, 16)? },
+        "agents.max_parallel_subagents" => { c.agents.max_parallel_subagents = number(v, 1, 8)? },
+        "agents.max_verification_rounds" => { c.agents.max_verification_rounds = number(v, 1, 4)?.to_u32() },
+        "agents.max_specialist_tool_turns" => { c.agents.max_specialist_tool_turns = number(v, 0, 1000)?.to_u32() },
+        "agents.specialist_timeout_secs" => { c.agents.specialist_timeout_secs = number(v, 1, big)? },
+        "overlay.hotkey" => { c.overlay.hotkey = v.clone() },
+        "overlay.width_px" => { c.overlay.width_px = number(v, 360, 4000)?.to_u32() },
+        "overlay.max_height_px" => { c.overlay.max_height_px = number(v, 240, 4000)?.to_u32() },
+        "overlay.auto_expire_hours" => { c.overlay.auto_expire_hours = number(v, 1, big)? },
+        _ => {},
+    }
+}
+
+priv fn switch_on(c: domain.Settings, key: str) -> bool {
+    match key {
+        "monitor_only" => c.monitor_only,
+        "replies.review_in_app" => c.replies.review_in_app,
+        "source.teams" => has_source(c, .Teams),
+        "source.outlook" => has_source(c, .Outlook),
+        "ado_scope.enabled" => c.ado_scope.enabled,
+        "agents.strict_citation_verification" => c.agents.strict_citation_verification,
+        "agents.local_checks" => c.agents.local_checks,
+        "overlay.show_orb" => c.overlay.show_orb,
+        "overlay.queue_during_screen_share" => c.overlay.queue_during_screen_share,
+        "overlay.queue_during_focus_assist" => c.overlay.queue_during_focus_assist,
+        "overlay.check_stale_before_send" => c.overlay.check_stale_before_send,
+        "polling.include_read_mail" => c.polling.include_read_mail,
+        "overlay.reduced_motion" => c.overlay.reduced_motion,
+        _ => false,
+    }
+}
+
+priv fn has_source(c: domain.Settings, source: domain.Source) -> bool {
+    for s in c.polling.enabled_sources {
+        if s == source { return true }
+    }
+    false
+}
+
+priv fn flip(mut c: domain.Settings, key: str) {
+    match key {
+        "monitor_only" => { c.monitor_only = !c.monitor_only },
+        "replies.review_in_app" => { c.replies.review_in_app = !c.replies.review_in_app },
+        "source.teams" | "source.outlook" => {
+            let which: domain.Source = if key == "source.teams" { .Teams } else { .Outlook }
+            let on = has_source(c, which)
+            let next: Vec<domain.Source> = []
+            for s in c.polling.enabled_sources {
+                if s != which { next.push(s) }
+            }
+            if !on { next.push(which) }
+            c.polling.enabled_sources = next
+        },
+        "ado_scope.enabled" => { c.ado_scope.enabled = !c.ado_scope.enabled },
+        "agents.strict_citation_verification" => { c.agents.strict_citation_verification = !c.agents.strict_citation_verification },
+        "agents.local_checks" => { c.agents.local_checks = !c.agents.local_checks },
+        "overlay.show_orb" => { c.overlay.show_orb = !c.overlay.show_orb },
+        "overlay.queue_during_screen_share" => { c.overlay.queue_during_screen_share = !c.overlay.queue_during_screen_share },
+        "overlay.queue_during_focus_assist" => { c.overlay.queue_during_focus_assist = !c.overlay.queue_during_focus_assist },
+        "polling.include_read_mail" => { c.polling.include_read_mail = !c.polling.include_read_mail },
+        "overlay.check_stale_before_send" => { c.overlay.check_stale_before_send = !c.overlay.check_stale_before_send },
+        "overlay.reduced_motion" => { c.overlay.reduced_motion = !c.overlay.reduced_motion },
+        _ => {},
+    }
+}
+
+priv fn chosen(c: domain.Settings, key: str) -> str {
+    match key {
+        "ado_scope.out_of_scope_bug_policy" => c.ado_scope.out_of_scope_bug_policy.name().clone(),
+        "overlay.position_mode" => c.overlay.position_mode.name().clone(),
+        "models.triage_model" => c.models.triage_model.clone(),
+        "models.planner_model" => c.models.planner_model.clone(),
+        "models.specialist_model" => c.models.specialist_model.clone(),
+        "models.synthesizer_model" => c.models.synthesizer_model.clone(),
+        "models.verifier_model" => c.models.verifier_model.clone(),
+        "models.refine_model" => c.models.refine_model.clone(),
+        _ => "",
+    }
+}
+
+/// The values a choice offers as (value, label).
+priv fn options(s: State, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match key {
+        "ado_scope.out_of_scope_bug_policy" => {
+            out.push(("polite_redirect", "Redirect politely"))
+            out.push(("skip", "Skip"))
+        },
+        "overlay.position_mode" => {
+            out.push(("bottom_right", "Bottom right"))
+            out.push(("cursor_clamped", "Near the pointer"))
+        },
+        // Only models Copilot offers; empty means Automatic.
+        _ => {
+            out.push(("", automatic_label(s, key)))
+            if s.update is .Some(u) {
+                for m in u.models {
+                    if offered(m, key) { out.push((m.id.clone(), model_label(m))) }
+                }
+            }
+        },
+    }
+    out
+}
+
+priv fn model_use(s: State, key: str) -> Option<api.ModelUse> {
+    let .Some(u) = s.update else { return .None }
+    for m in u.model_use {
+        if "models.${m.setting}" == key {
+            return .Some(api.ModelUse { setting: m.setting.clone(), model_id: m.model_id.clone(), name: m.name.clone(), unavailable: m.unavailable.clone() })
+        }
+    }
+    .None
+}
+
+priv fn automatic_label(s: State, key: str) -> str {
+    let current = match model_use(s, key) {
+        // The Engine's report only describes what Automatic picked while the saved choice is Automatic.
+        .Some(m) => {
+            let saved = match s.update {
+                .Some(u) => chosen(u.settings, key),
+                .None => "",
+            }
+            if saved.len == 0 || m.unavailable is .Some(_) { m.name.clone() } else { automatic_pick(s, key) }
+        },
+        .None => automatic_pick(s, key),
+    }
+    if current.len == 0 { "Automatic" } else { "Automatic (currently: $current)" }
+}
+
+priv fn automatic_pick(s: State, key: str) -> str {
+    let .Some(u) = s.update else { return "" }
+    domain.choose_model(role_of(key), "", u.models, []).name
+}
+
+priv fn role_of(key: str) -> domain.ModelRole {
+    match key {
+        "models.triage_model" => .Triage,
+        "models.planner_model" => .Planner,
+        "models.specialist_model" => .Specialist(.PrReview),
+        "models.synthesizer_model" => .Synthesizer,
+        "models.verifier_model" => .Verifier,
+        _ => .Refine,
+    }
+}
+
+/// Whether the domain selector would use this model for the role if it were picked.
+priv fn offered(m: domain.ModelInfo, key: str) -> bool {
+    domain.choose_model(role_of(key), m.id, [m.clone()], []).model_id == m.id
+}
+
+priv fn model_info(s: State, id: str) -> Option<domain.ModelInfo> {
+    let .Some(u) = s.update else { return .None }
+    for m in u.models {
+        if m.id == id { return .Some(m.clone()) }
+    }
+    .None
+}
+
+priv fn model_label(m: domain.ModelInfo) -> str {
+    if m.name.len > 0 { m.name.clone() } else { m.id.clone() }
+}
+
+/// Category and price tier, e.g. "versatile · medium price".
+priv fn model_meta(m: domain.ModelInfo) -> str {
+    let price = std.text.replace(m.price_category, "_", " ")
+    if price.len == 0 { return m.category.clone() }
+    "${m.category} · $price price"
+}
+
+priv fn set_choice(mut c: domain.Settings, key: str, value: str) {
+    match key {
+        "ado_scope.out_of_scope_bug_policy" => {
+            c.ado_scope.out_of_scope_bug_policy = if value == "skip" { .Skip } else { .PoliteRedirect }
+        },
+        "overlay.position_mode" => {
+            c.overlay.position_mode = if value == "cursor_clamped" { .CursorClamped } else { .BottomRight }
+        },
+        "models.triage_model" => { c.models.triage_model = value.clone() },
+        "models.planner_model" => { c.models.planner_model = value.clone() },
+        "models.specialist_model" => { c.models.specialist_model = value.clone() },
+        "models.synthesizer_model" => { c.models.synthesizer_model = value.clone() },
+        "models.verifier_model" => { c.models.verifier_model = value.clone() },
+        "models.refine_model" => { c.models.refine_model = value.clone() },
+        _ => {},
+    }
+}
+
+/// Percent a keyboard press moves a slider.
+priv const SLIDE_STEP: u32 = 5
+
+/// A slider's value and the least and most it allows, in percent.
+priv fn slide_range(c: domain.Settings, key: str) -> (u32, u32, u32) {
+    match key {
+        "overlay.opacity_percent" => (c.overlay.opacity_percent, domain.MIN_OPACITY_PERCENT, domain.MAX_OPACITY_PERCENT),
+        _ => (0, 0, 0),
+    }
+}
+
+priv fn slide(mut s: State, key: str, value: u32) {
+    let .Some(f) = s.form else { return }
+    let next = f.clone()
+    let (_, lo, hi) = slide_range(f.values, key)
+    match key {
+        "overlay.opacity_percent" => { next.values.overlay.opacity_percent = std.num.min(std.num.max(value, lo), hi) },
+        _ => {},
+    }
+    next.dirty = true
+    s.form = .Some(next)
+}
+
+priv fn step_slide(mut s: State, key: str, forward: bool) {
+    let .Some(f) = s.form else { return }
+    let (value, lo, _) = slide_range(f.values, key)
+    slide(mut s, key, if forward { value + SLIDE_STEP } else { std.num.max(value, lo + SLIDE_STEP) - SLIDE_STEP })
+}
+
+priv fn text_keys() -> Vec<(str, bool)> {
+    [
+        ("user.display_name", false), ("user.email", false), ("user.aliases", true),
+        ("replies.caption", false), ("replies.teams_api_url", false),
+        ("polling.interval_secs", false), ("polling.teams_debounce_secs", false),
+        ("polling.teams_debounce_max_wait_secs", false), ("polling.wake_lookback_minutes", false),
+        ("polling.max_items_per_poll", false), ("filter.outlook_direct_to_max_recipients", false),
+        ("filter.triage_thread_context_messages", false), ("filter.ignored_sender_patterns", true),
+        ("filter.vip_emails", true), ("retention.records_days", false), ("retention.audit_days", false),
+        ("retention.logs_days", false), ("mcp.ghcp_mcp_config_path", false),
+        ("mcp.workiq_server_key", false), ("mcp.ado_server_key", false),
+        ("mcp.request_timeout_secs", false), ("mcp.max_retries", false), ("mcp.tool_overrides", true),
+        ("ado_scope.organization", false), ("ado_scope.projects", true), ("ado_scope.area_paths", true),
+        ("ado_scope.default_repos", true), ("ado_scope.org_leader_name", false),
+        ("ado_scope.org_leader_email", false), ("ado_scope.org_hierarchy_cache_hours", false),
+        ("agents.max_concurrent_investigations", false), ("agents.max_parallel_subagents", false),
+        ("agents.max_verification_rounds", false), ("agents.max_specialist_tool_turns", false),
+        ("agents.specialist_timeout_secs", false), ("overlay.hotkey", false), ("overlay.width_px", false),
+        ("overlay.max_height_px", false), ("overlay.auto_expire_hours", false),
+    ]
+}
+
+priv fn new_form(s: State, tab: Tab) -> Form {
+    let settings = match s.update {
+        .Some(u) => u.settings.clone(),
+        .None => domain.Settings {},
+    }
+    let style = match s.update {
+        .Some(u) => u.style_md.clone(),
+        .None => "",
+    }
+    let texts: Vec<FieldText> = []
+    for (key, multiline) in text_keys() {
+        texts.push(FieldText { key: key.clone(), editor: editor_with(setting_text(settings, key), multiline) })
+    }
+    let form = Form { tab, values: settings, texts, style: editor_with(style, true), audit: editor_with("", false) }
+    if s.update is .Some(u) { suggest_profile(mut form, u) }
+    form
+}
+
+/// Fill in who is signed in while no work email is saved. It is only a suggestion until saved.
+priv fn suggest_profile(mut f: Form, u: api.Update) {
+    if u.settings.is_monitoring_ready() { return }
+    let .Some(user) = u.profile else { return }
+    let known = domain.Settings { user: user.clone() }
+    for i in 0..f.texts.len() {
+        let t = f.texts[i].clone()
+        if !t.key.starts_with("user.") || !t.editor.text.trim().is_empty() { continue }
+        let value = setting_text(known, t.key)
+        if value.is_empty() { continue }
+        let e = t.editor.clone()
+        set_text(mut e, value)
+        f.texts[i] = FieldText { key: t.key.clone(), editor: e }
+        f.dirty = true
+    }
+}
+
+priv fn open_settings(mut s: State, tab: Tab) {
+    flush(mut s)
+    s.intent = .None
+    s.palette = .None
+    s.settings_open = true
+    if s.form is .None { s.form = .Some(new_form(s, tab)) }
+    show_tab(mut s, tab)
+}
+
+priv fn close_settings(mut s: State) {
+    s.settings_open = false
+    s.form = .None
+    s.palette = .None
+    if s.paste_into is .Some(p) && p.settings { s.paste_into = .None }
+}
+
+priv fn show_tab(mut s: State, tab: Tab) {
+    let .Some(f) = s.form else { return }
+    s.form = .Some(Form { tab, focus: 0, top: 0, ..f.clone() })
+    match tab {
+        .Audit => query_audit(mut s),
+        .Mutes => s.outbox.push(.ListMutes),
+        .Connections => s.outbox.push(.GetHealth),
+        .Models => s.outbox.push(.ListModels),
+        _ => {},
+    }
+}
+
+priv fn step_tab(mut s: State, forward: bool) {
+    let .Some(f) = s.form else { return }
+    let at: u64 = 0
+    for i in 0..9 {
+        if TABS[i] == f.tab { at = i }
+    }
+    show_tab(mut s, TABS[if forward { (at + 1) % 9 } else { (at + 8) % 9 }])
+}
+
+priv fn query_audit(mut s: State) {
+    let .Some(f) = s.form else { return }
+    let search = f.audit.text.trim()
+    s.outbox.push(.QueryAudit(domain.AuditQuery {
+        event_type: f.audit_type.clone(),
+        search: if search.len == 0 { .None } else { .Some(search.clone()) },
+    }))
+}
+
+priv fn audit_type(mut s: State, kind: Option<str>) {
+    let .Some(f) = s.form else { return }
+    s.form = .Some(Form { audit_type: kind.clone(), ..f.clone() })
+    query_audit(mut s)
+}
+
+/// A row of controls on screen; `from..to` index the tab's controls.
+@derive(Copy, Eq)
+priv struct ControlRow {
+    from: u64
+    to: u64
+}
+
+priv fn model_choice(c: Control) -> bool { c.kind == .Choice && c.key.starts_with("models.") }
+
+priv fn narrow(c: Control) -> bool {
+    c.kind == .Field && c.key != "audit" && !c.key.starts_with("replies.") || c.kind == .Toggle || c.kind == .Slider || c.kind == .Choice && !model_choice(c)
+}
+
+/// Controls two to a row, areas and model choices on their own, buttons together. Save and
+/// Close sit in the footer.
+priv fn control_rows(controls: Vec<Control>) -> Vec<ControlRow> {
+    let n = controls.len() - 2
+    let rows: Vec<ControlRow> = []
+    let i: u64 = 0
+    while i < n {
+        let to = i + 1
+        if narrow(controls[i]) && to < n && narrow(controls[to]) {
+            to += 1
+        } else if controls[i].kind == .Button {
+            while to < n && controls[to].kind == .Button { to += 1 }
+        }
+        rows.push(ControlRow { from: i, to })
+        i = to
+    }
+    rows
+}
+
+priv fn row_of(controls: Vec<Control>, ix: u64) -> Option<u64> {
+    let rows = control_rows(controls)
+    for r in 0..rows.len() {
+        if ix >= rows[r].from && ix < rows[r].to { return .Some(r) }
+    }
+    .None
+}
+
+priv fn focus_control(mut s: State, ix: u64) {
+    let .Some(f) = s.form else { return }
+    let top = match row_of(tab_controls(s, f.tab), ix) {
+        .Some(r) => std.num.min(f.top, r),
+        .None => f.top,
+    }
+    s.form = .Some(Form { focus: ix, top, ..f.clone() })
+}
+
+/// Keyboard focus moves bring the focused row into view.
+priv fn key_focus(mut s: State, ix: u64) {
+    focus_control(mut s, ix)
+    let .Some(f) = s.form else { return }
+    let controls = tab_controls(s, f.tab)
+    if ix >= controls.len() { return }
+    let .Some(r) = row_of(controls, ix) else { return }
+    let shown = if model_choice(controls[ix]) { 3 } else { 5 }
+    if r >= f.top + shown { s.form = .Some(Form { top: r + 1 - shown, ..f.clone() }) }
+}
+
+priv fn form_editor(s: State, ix: u64) -> Option<Editor> {
+    let .Some(f) = s.form else { return .None }
+    let controls = tab_controls(s, f.tab)
+    if ix >= controls.len() { return .None }
+    field_editor(f, controls[ix].key)
+}
+
+priv fn field_editor(f: Form, key: str) -> Option<Editor> {
+    if key == "style" { return .Some(f.style.clone()) }
+    if key == "audit" { return .Some(f.audit.clone()) }
+    for t in f.texts {
+        if t.key == key { return .Some(t.editor.clone()) }
+    }
+    .None
+}
+
+priv fn set_form_editor(mut s: State, ix: u64, e: Editor, changed: bool) {
+    let .Some(f) = s.form else { return }
+    let controls = tab_controls(s, f.tab)
+    if ix >= controls.len() { return }
+    set_form_field(mut s, controls[ix].key, e, changed)
+}
+
+priv fn set_form_field(mut s: State, key: str, e: Editor, changed: bool) {
+    let .Some(f) = s.form else { return }
+    let next = f.clone()
+    if key == "style" {
+        next.style = e.clone()
+        next.style_dirty = next.style_dirty || changed
+    } else if key == "audit" {
+        next.audit = e.clone()
+    } else {
+        for i in 0..next.texts.len() {
+            if next.texts[i].key == key { next.texts[i] = FieldText { key: key.clone(), editor: e.clone() } }
+        }
+        next.dirty = next.dirty || changed
+    }
+    s.form = .Some(next)
+    if key == "audit" && changed { query_audit(mut s) }
+}
+
+priv fn activate(mut s: State, key: str) {
+    let .Some(f) = s.form else { return }
+    let next = f.clone()
+    if key == "ado_scope.out_of_scope_bug_policy" || key == "overlay.position_mode" || key.starts_with("models.") {
+        cycle_choice(mut s, key, true)
+        return
+    }
+    flip(mut next.values, key)
+    next.dirty = true
+    s.form = .Some(next)
+}
+
+priv fn cycle_choice(mut s: State, key: str, forward: bool) {
+    let .Some(f) = s.form else { return }
+    let list = options(s, key)
+    let n = list.len()
+    if n == 0 { return }
+    let current = chosen(f.values, key)
+    let at: u64 = 0
+    for i in 0..n {
+        let (value, _) = list[i]
+        if value == current { at = i }
+    }
+    let (value, _) = list[if forward { (at + 1) % n } else { (at + n - 1) % n }]
+    choose(mut s, key, value)
+}
+
+priv fn choose(mut s: State, key: str, value: str) {
+    let .Some(f) = s.form else { return }
+    let next = f.clone()
+    set_choice(mut next.values, key, value)
+    next.dirty = true
+    s.form = .Some(next)
+}
+
+/// The settings the form would save, and the fields that could not be read.
+priv fn form_settings(f: Form) -> (domain.Settings, Vec<FieldText>) {
+    let settings = f.values.clone()
+    let errors: Vec<FieldText> = []
+    for t in f.texts {
+        try { apply_text(mut settings, t.key, t.editor.text)? } catch {
+            std.Malformed { .. } => errors.push(FieldText { key: t.key.clone(), editor: editor_with(problem(t.key), false) }),
+        }
+    }
+    (settings, errors)
+}
+
+priv fn save_settings(mut s: State) {
+    let .Some(f) = s.form else { return }
+    if s.update is .Some(u) && u.settings_error is .Some(_) {
+        s.flash = .Some("Fix config.toml before saving, so it is not overwritten.")
+        return
+    }
+    let (settings, errors) = form_settings(f)
+    if !errors.is_empty() {
+        s.flash = .Some("Fix the highlighted fields: ${error_labels(s, errors)}")
+        s.form = .Some(Form { errors, ..f.clone() })
+        return
+    }
+    try { settings.validate()? } catch {
+        e => {
+            s.flash = .Some(e.message())
+            return
+        },
+    }
+    s.flash = .Some("Saving…")
+    s.form = .Some(Form { errors, ..f.clone() })
+    s.outbox.push(.SaveSettings(settings))
+}
+
+priv fn problem(key: str) -> str {
+    match key {
+        "mcp.tool_overrides" => "Write one operation=tool per line",
+        "polling.interval_secs" => "A whole number, at least 10",
+        "agents.max_concurrent_investigations" => "A number from 1 to 16",
+        "agents.max_parallel_subagents" => "A number from 1 to 8",
+        "agents.max_verification_rounds" => "A number from 1 to 4",
+        "overlay.width_px" => "A number from 360",
+        "overlay.max_height_px" => "A number from 240",
+        _ => "A whole number",
+    }
+}
+
+priv fn error_labels(s: State, errors: Vec<FieldText>) -> str {
+    let names: Vec<str> = []
+    for tab in TABS {
+        for c in tab_controls(s, tab) {
+            for e in errors {
+                if e.key == c.key { names.push("${c.label} (${tab_name(tab)})") }
+            }
+        }
+    }
+    std.text.join(names, ", ")
+}
+
+priv fn save_style(mut s: State) {
+    let .Some(f) = s.form else { return }
+    s.flash = .Some("Saving…")
+    s.outbox.push(.SaveStyle(f.style.text.clone()))
+}
+
+/// Follow a new snapshot, keeping unsaved edits until the Engine confirms a save. A save only
+/// cleans the form if nothing was changed after it was sent.
+priv fn refresh_form(mut s: State, notice: Option<api.Notice>) {
+    let .Some(f) = s.form else { return }
+    let next = f.clone()
+    if notice is .Some(n) && n.code == "SETTINGS_SAVED" && s.update is .Some(saved) {
+        let (settings, errors) = form_settings(f)
+        next.dirty = !errors.is_empty() || settings != saved.settings
+        s.flash = .Some(if next.dirty { "Saved. Newer changes are not saved yet." } else { "Configuration saved and applied." })
+    }
+    if notice is .Some(n) && n.code == "STYLE_SAVED" && s.update is .Some(saved) {
+        next.style_dirty = f.style.text != saved.style_md
+        s.flash = .Some(if next.style_dirty { "Saved. Newer changes are not saved yet." } else { "Style profile saved." })
+    }
+    let .Some(u) = s.update else { return }
+    if !next.dirty {
+        next.values = u.settings.clone()
+        for i in 0..next.texts.len() {
+            let t = next.texts[i].clone()
+            let e = t.editor.clone()
+            let value = setting_text(u.settings, t.key)
+            // Equal lists written another way stay as typed.
+            if split_list(e.text) != split_list(value) { set_text(mut e, value) }
+            next.texts[i] = FieldText { key: t.key.clone(), editor: e }
+        }
+    }
+    if !next.dirty { suggest_profile(mut next, u) }
+    if !next.style_dirty && next.style.text != u.style_md {
+        let e = next.style.clone()
+        set_text(mut e, u.style_md)
+        next.style = e
+    }
+    s.form = .Some(next)
+}
+
+priv fn settings_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, mut effect: Effect) {
+    let ctrl = command_held(mods)
+    if ctrl && char_of(key) == 115u32 {
+        save_settings(mut s)
+        return
+    }
+    if (mods.opt && key is .Left) || (ctrl && key is .PageUp) {
+        step_tab(mut s, false)
+        return
+    }
+    if (mods.opt && key is .Right) || (ctrl && key is .PageDown) {
+        step_tab(mut s, true)
+        return
+    }
+    let .Some(f) = s.form else { return }
+    let controls = tab_controls(s, f.tab)
+    let n = controls.len()
+    let at = std.num.min(f.focus, n - 1)
+    let control = controls[at].clone()
+    match key {
+        .Escape => close_settings(mut s),
+        .Tab => key_focus(mut s, if mods.shift { (at + n - 1) % n } else { (at + 1) % n }),
+        .Enter if control.kind == .Field => key_focus(mut s, (at + 1) % n),
+        .Enter if control.kind == .Area => edit(mut s, .FormField(at), .Insert("\n"), mut effect),
+        .Enter => activate_focused(mut s),
+        .Space if !is_text_control(control) => activate_focused(mut s),
+        .Up if control.kind == .Area => line_move(mut s, .FormField(at), mods.shift, false, mut effect),
+        .Down if control.kind == .Area => line_move(mut s, .FormField(at), mods.shift, true, mut effect),
+        .Up => key_focus(mut s, (at + n - 1) % n),
+        .Down => key_focus(mut s, (at + 1) % n),
+        .Left if control.kind == .Choice => cycle_choice(mut s, control.key, false),
+        .Right if control.kind == .Choice => cycle_choice(mut s, control.key, true),
+        .Left if control.kind == .Slider => step_slide(mut s, control.key, false),
+        .Right if control.kind == .Slider => step_slide(mut s, control.key, true),
+        _ => {
+            if is_text_control(control) { text_key(mut s, .FormField(at), key, mods, mut effect) }
+        },
+    }
+}
+
+priv fn activate_focused(mut s: State) {
+    let .Some(f) = s.form else { return }
+    let controls = tab_controls(s, f.tab)
+    if f.focus >= controls.len() { return }
+    let c = controls[f.focus].clone()
+    match c.kind {
+        .Toggle | .Choice => activate(mut s, c.key),
+        .Button => {
+            if c.act is .Some(a) {
+                let effect = Effect {}
+                run(mut s, a, true, mut effect)
+            }
+        },
+        .Field | .Area | .Slider => {},
+    }
+}

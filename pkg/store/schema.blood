@@ -1,0 +1,95 @@
+namespace store;
+
+priv const SCHEMA_VERSION: i64 = 1
+
+// External-content FTS5 keeps the text once; the triggers keep the index in step.
+priv const SCHEMA: str = "
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE watermarks (source TEXT PRIMARY KEY, last_item_at INTEGER NOT NULL, last_poll_at INTEGER NOT NULL);
+CREATE TABLE messages (
+    source TEXT NOT NULL, message_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+    sender_name TEXT NOT NULL, sender_email TEXT NOT NULL, subject TEXT NOT NULL, snippet TEXT NOT NULL,
+    received_at INTEGER NOT NULL, outcome TEXT NOT NULL, reason TEXT, processed_at INTEGER NOT NULL,
+    PRIMARY KEY (source, conversation_id, message_id));
+CREATE INDEX messages_processed ON messages (processed_at);
+CREATE TABLE pending (
+    source TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL,
+    received_at INTEGER NOT NULL, payload TEXT NOT NULL, attempts INTEGER NOT NULL, next_attempt_at INTEGER,
+    PRIMARY KEY (source, conversation_id, message_id));
+CREATE INDEX pending_due ON pending (received_at, source, conversation_id, message_id);
+CREATE TABLE sent (
+    kind TEXT NOT NULL, conversation_key TEXT NOT NULL, key TEXT NOT NULL, remote_id TEXT NOT NULL,
+    text TEXT NOT NULL, sent_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, conversation_key, key));
+CREATE TABLE org_sync (leader TEXT PRIMARY KEY, complete INTEGER NOT NULL, synced_at INTEGER NOT NULL);
+CREATE TABLE org_members (
+    leader TEXT NOT NULL, email TEXT NOT NULL, name TEXT NOT NULL, manager_email TEXT, depth INTEGER NOT NULL,
+    PRIMARY KEY (leader, email));
+CREATE TABLE mutes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, kind TEXT NOT NULL, target_id TEXT NOT NULL,
+    label TEXT NOT NULL, muted_at INTEGER NOT NULL, expires_at INTEGER,
+    UNIQUE (source, kind, target_id));
+CREATE TABLE cards (
+    id TEXT PRIMARY KEY, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    status TEXT NOT NULL, urgency INTEGER NOT NULL, snooze_until INTEGER, body TEXT NOT NULL,
+    claimed_revision INTEGER);
+CREATE INDEX cards_status ON cards (status);
+CREATE TABLE actions (
+    id TEXT PRIMARY KEY, card_id TEXT NOT NULL, sort_order INTEGER NOT NULL, enabled INTEGER NOT NULL,
+    target TEXT NOT NULL, initial_draft TEXT NOT NULL, current_draft TEXT NOT NULL, status TEXT NOT NULL,
+    remote_result_id TEXT, error_message TEXT, executed_at INTEGER, unticked_by_app INTEGER NOT NULL);
+CREATE INDEX actions_card ON actions (card_id, sort_order);
+CREATE TABLE traces (card_id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (card_id, seq));
+CREATE TABLE card_sources (
+    card_id TEXT NOT NULL, seq INTEGER NOT NULL, source TEXT NOT NULL, conversation_id TEXT NOT NULL,
+    message_id TEXT NOT NULL, received_at INTEGER NOT NULL, thread_root_id TEXT,
+    PRIMARY KEY (card_id, source, conversation_id, message_id));
+CREATE TABLE send_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, action_id TEXT NOT NULL, card_id TEXT NOT NULL,
+    card_revision INTEGER NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER, state TEXT NOT NULL,
+    remote_id TEXT, error TEXT);
+CREATE INDEX send_attempts_card ON send_attempts (card_id);
+CREATE INDEX send_attempts_action ON send_attempts (action_id);
+CREATE TABLE audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, card_id TEXT, action_id TEXT, event_type TEXT NOT NULL,
+    details TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE search_docs (
+    docid INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', ref TEXT NOT NULL,
+    card_id TEXT, title TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE UNIQUE INDEX search_ref ON search_docs (kind, scope, ref);
+CREATE VIRTUAL TABLE search_fts USING fts5 (title, body, content='search_docs', content_rowid='docid');
+CREATE TRIGGER search_docs_added AFTER INSERT ON search_docs BEGIN
+    INSERT INTO search_fts (rowid, title, body) VALUES (new.docid, new.title, new.body);
+END;
+CREATE TRIGGER search_docs_removed AFTER DELETE ON search_docs BEGIN
+    INSERT INTO search_fts (search_fts, rowid, title, body) VALUES ('delete', old.docid, old.title, old.body);
+END;
+"
+
+priv fn open(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { domain.AppError } {
+    let key = try { std.crypto.SipKey.random()? } catch { e => fail domain.AppError.Db("no random key: $e") }
+    let db = try { bsqlite.Database.open_rw_with_key(path, key)? } catch { e => fail db_error(e) }
+    let prepared = try { prepare_schema(mut db)? }
+    match prepared {
+        .Ok(_) => db,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+}
+
+priv fn prepare_schema(mut d: bsqlite.Database) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    d.set_busy_timeout(std.time.millis(5000i64))
+    let version = int_at(select(mut d, "PRAGMA user_version", [])?, 0, 0)
+    if version > SCHEMA_VERSION {
+        fail domain.AppError.Db("the database was made by a newer version of Triage HUD")
+    }
+    let _ = select(mut d, "PRAGMA journal_mode=WAL", [])?
+    if version == SCHEMA_VERSION { return }
+    begin(mut d)?
+    errdefer rollback(mut d)
+    script(mut d, SCHEMA)?
+    script(mut d, "PRAGMA user_version = ${SCHEMA_VERSION}")?
+    commit(mut d)?
+}

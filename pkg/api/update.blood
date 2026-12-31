@@ -1,0 +1,85 @@
+namespace api;
+
+/// A send that stopped because the user had already replied; `ExecuteActions` with
+/// `force_if_stale` sends it anyway.
+@derive(Eq)
+pub struct StaleWarning {
+    pub card_id: str
+    pub revision: u64
+    pub check: domain.StaleCheck
+}
+
+/// The outcome of a command that could not be shown any other way.
+@derive(Eq)
+pub struct Notice {
+    /// Increases with each notice, so the UI shows each one once.
+    pub seq: u64
+    pub code: str
+    pub message: str
+    /// The Card the command acted on, if any; the UI treats an in-flight save as refused only then.
+    pub card_id: Option<str>
+}
+
+/// A Card found by `SearchHistory`, so the UI can show it again or reopen it.
+@derive(Eq)
+pub struct HistoryCard {
+    pub card_id: str
+    pub revision: u64
+    pub status: domain.CardStatus
+}
+
+/// The model one role actually uses, resolved by the Engine with `domain.choose_model` from the
+/// saved settings and the Copilot model list. An empty setting means Automatic.
+@derive(Eq)
+pub struct ModelUse {
+    /// The `settings.models` field, for example `triage_model`.
+    pub setting: str
+    pub model_id: str
+    pub name: str
+    /// The configured id, when it is unavailable and Automatic was used instead.
+    pub unavailable: Option<str> = .None
+}
+
+/// The immutable state the Engine publishes after every change. Read-only for the UI.
+/// `search_hits`, `audit`, `execution_report` and `stale_warning` must stay set in later Updates
+/// until replaced, so a dropped or coalesced Update cannot lose them.
+@derive(Eq)
+pub struct Update {
+    pub revision: u64 = 0
+    pub view: domain.View = .Hidden
+    /// Open Cards, in display order.
+    pub cards: Vec<domain.Card> = []
+    pub progress: domain.InvestigationProgress = domain.InvestigationProgress {}
+    pub health: domain.DaemonHealth
+    pub settings: domain.Settings = domain.Settings {}
+    /// Set while `config.toml` cannot be read; `settings` then holds the defaults.
+    pub settings_error: Option<str>
+    pub first_run: bool = false
+    /// Who is signed in to Work IQ, to fill in Settings while the work email is blank.
+    pub profile: Option<domain.UserSettings> = .None
+    pub style_md: str = ""
+    pub handled_quietly: u64 = 0
+    pub was_hidden: bool = false
+    pub models: Vec<domain.ModelInfo> = []
+    pub model_use: Vec<ModelUse> = []
+    pub mcp_report: Option<domain.McpHealthReport>
+    pub org_sync: Option<domain.OrgSyncSummary>
+    pub last_poll: Option<domain.PollSummary>
+    pub mutes: Vec<domain.Mute> = []
+    pub audit: Vec<domain.AuditEntry> = []
+    pub search_hits: Vec<domain.SearchHit> = []
+    /// The query `search_hits` answers.
+    pub search_query: str = ""
+    pub history_cards: Vec<HistoryCard> = []
+    /// Set when the latest `QueryAudit` failed.
+    pub audit_error: Option<str> = .None
+    /// A poll is running.
+    pub checking: bool = false
+    /// Ids of Actions whose draft is being refined.
+    pub refining: Vec<str> = []
+    pub stale_warning: Option<StaleWarning>
+    pub execution_report: Option<domain.ExecutionReport>
+    /// Raised for every new `execution_report`, so one identical to the last still counts.
+    pub report_seq: u64 = 0
+    pub notice: Option<Notice>
+}

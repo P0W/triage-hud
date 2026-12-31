@@ -1,0 +1,491 @@
+namespace face;
+
+priv fn home(s: State, u: api.Update, mut v: ui.View<Msg>) {
+    let .Some(card) = selected(s) else {
+        empty_state(s, u, mut v)
+        return
+    }
+    v.scroll("card-${card.id}", ui.Box { h: .Fill, gap: 8.0 }) { v =>
+        card_body(s, u, card, mut v)
+    }
+    footer(s, u, card, mut v)
+}
+
+priv fn empty_state(s: State, u: api.Update, mut v: ui.View<Msg>) {
+    v.scroll("empty", ui.Box { h: .Fill }) { v =>
+        let title = ink(mut v, TEXT, medium(14.0))
+        let muted = ink(mut v, SOFT, font(11.5))
+        let checked = match u.health.last_poll_at {
+            .Some(t) => "Last checked at ${clock(s, t)}",
+            .None => "Not checked yet",
+        }
+        v.row("summary", ui.Box { gap: 8.0, align: .Center, h: .Fixed { pt: 32.0 } }) { v =>
+            v.text_box("title", "Nothing pending", .Fill, .Hug, title)
+            v.text("checked", checked, muted)
+        }
+        v.row("buttons", ui.Box { gap: 6.0, align: .Center, h: .Fixed { pt: 38.0 } }) { v =>
+            act_button(mut v, "check", if u.checking { "Checking…" } else { "Check now" }, .Plain, !u.checking, .Send(api.Command.PollNow))
+            v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
+            if u.handled_quietly > 0 {
+                let quiet = ink(mut v, OK, font(11.5))
+                v.text("quiet", "${u.handled_quietly} handled quietly today", quiet)
+            }
+        }
+        if u.last_poll is .Some(p) && !p.errors.is_empty() {
+            let bad = ink(mut v, HIGH, font(11.0))
+            v.text_box("errors", std.text.join(p.errors, " · "), .Fill, .Hug, bad)
+        }
+    }
+}
+
+priv fn source_label(card: domain.Card) -> str {
+    let teams = card.source == .Teams
+    let outlook = card.source == .Outlook
+    for r in card.sources {
+        if r.source == .Teams { teams = true } else { outlook = true }
+    }
+    if teams && outlook { "Teams + Outlook" } else if teams { "Teams" } else { "Outlook" }
+}
+
+priv fn card_body(s: State, u: api.Update, card: domain.Card, mut v: ui.View<Msg>) {
+    let hex = urgency_hex(card.urgency)
+    let frame = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x0A1220u32, 0.55)),
+        border: wash(CYAN, 0.23),
+        border_w: 1.0,
+        radius: 14.0,
+        pad: insets(12.0, 12.0),
+    })
+    v.col("card", ui.Box { style: frame, gap: 7.0 }) { v =>
+        v.row("who", ui.Box { gap: 10.0, align: .Center }) { v =>
+            v.col("avatar", ui.Box { style: accent_layer(mut v, hex, 18.0, insets(0.0, 0.0)), w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center }) { v =>
+                let style = ink(mut v, hex, strong(12.5))
+                v.text("initials", initials(card.sender_name), style)
+            }
+            v.col("names", ui.Box { w: .Fill, gap: 2.0 }) { v =>
+                let name = ink(mut v, TEXT, strong(14.0))
+                v.text_box("name", card.sender_name, .Fill, .Hug, name)
+                let context = ink(mut v, SOFT, font(11.0))
+                v.text_box("context", "${source_label(card)} · ${card.context_label}", .Fill, .Hug, context)
+            }
+            if card.verification_rounds > 0u32 {
+                match card.confidence {
+                    .Verified => chip(mut v, "confidence", "VERIFIED", OK),
+                    .NeedsReview => chip(mut v, "confidence", "NEEDS REVIEW", MEDIUM),
+                }
+            }
+            match card.urgency {
+                .High => chip(mut v, "urgency", "URGENT", HIGH),
+                .Medium => chip(mut v, "urgency", "SOON", MEDIUM),
+                .Low => {},
+            }
+            icon_button(mut v, "mute", "bell.slash", MUTED, .Mute(.Conversation))
+        }
+        let summary = ink(mut v, TEXT, medium(13.0))
+        v.text_box("summary", card.summary, .Fill, .Hug, summary)
+        if card.confidence == .NeedsReview && card.verifier_summary.len > 0 {
+            let frame = accent_layer(mut v, MEDIUM, 8.0, insets(9.0, 6.0))
+            v.col("review", ui.Box { style: frame }) { v =>
+                let text = ink(mut v, MEDIUM, font(11.5))
+                v.text_box("text", "Check this: ${card.verifier_summary}", .Fill, .Hug, text)
+            }
+        }
+        if card.out_of_scope_note is .Some(note) {
+            let text = ink(mut v, CYAN, font(11.5))
+            v.text_box("scope", "Org Scope: $note", .Fill, .Hug, text)
+        }
+        if card.status == .Executing {
+            let text = ink(mut v, VIOLET, medium(11.5))
+            v.text("executing", "Executing…", text)
+        }
+        if card.actions.is_empty() {
+            suggestions(s, card, mut v)
+        } else {
+            for i in 0..card.actions.len() {
+                action_row(s, u, card, card.actions[i], i, mut v)
+            }
+        }
+        evidence(card, panel_width(s) - 80.0, mut v)
+        if !card.actions.is_empty() { suggestions(s, card, mut v) }
+        disclosure(s, card, mut v)
+    }
+}
+
+priv fn section_label(mut v: ui.View<Msg>, key: str, text: str) {
+    let style = ink(mut v, FAINT, strong(9.5))
+    v.text(key, text, style)
+}
+
+priv fn suggestions(s: State, card: domain.Card, mut v: ui.View<Msg>) {
+    let items: [(str, Option<str>); 2] = [
+        ("SUGGESTED TASK", card.suggested_task.clone()),
+        ("SUGGESTED REPLY", card.suggested_reply.clone()),
+    ]
+    for i in 0..2 {
+        let (title, value) = items[i].clone()
+        let .Some(text) = value else { continue }
+        // A reply already offered as an Action is not repeated.
+        if reply_is_drafted(card, text) { continue }
+        let frame = layer(mut v, 0.035, 0.07, 9.0, insets(10.0, 8.0))
+        v.col_ix(i, ui.Box { style: frame, gap: 4.0 }) { v =>
+            v.row("head", ui.Box { gap: 8.0, align: .Center }) { v =>
+                let style = ink(mut v, FAINT, strong(9.5))
+                v.text_box("label", title, .Fill, .Hug, style)
+                let copied = s.flash == .Some("Copied")
+                act_button(mut v, "copy", if copied { "Copied" } else { "Copy" }, .Quiet, true, .Copy(text.clone()))
+                if i == 1 && card.can_reply() { act_button(mut v, "reply", "Reply", .Quiet, s.replying is .None, .Reply) }
+            }
+            let body = ink(mut v, SOFT, font(12.0))
+            v.text_box("text", text, .Fill, .Hug, body)
+        }
+    }
+}
+
+priv fn reply_is_drafted(card: domain.Card, text: str) -> bool {
+    for a in card.actions {
+        if a.current_draft == text || a.initial_draft == text { return true }
+    }
+    false
+}
+
+priv fn evidence(card: domain.Card, width: f32, mut v: ui.View<Msg>) {
+    if card.evidence.is_empty() { return }
+    // Rows do not wrap, so chips are laid out line by line.
+    let rows: Vec<Vec<u64>> = []
+    let current: Vec<u64> = []
+    let used: f32 = 0.0
+    let f = medium(11.0)
+    for i in 0..card.evidence.len() {
+        let w = std.f32.min(v.measure_text(card.evidence[i].label, f) + 36.0, width)
+        if !current.is_empty() && used + w > width {
+            rows.push(std.mem.take(mut current))
+            used = 0.0
+        }
+        current.push(i)
+        used += w + 6.0
+    }
+    rows.push(current)
+    v.col("evidence", ui.Box { gap: 6.0 }) { v =>
+        section_label(mut v, "label", "EVIDENCE")
+        for r in 0..rows.len() {
+            v.row_ix(r, ui.Box { gap: 6.0 }) { v =>
+                for i in rows[r] {
+                    let e = card.evidence[i].clone()
+                    let style = v.style(ui.Style {
+                        bg: wash(LOW, 0.10),
+                        hover_bg: wash(LOW, 0.22),
+                        border: wash(LOW, 0.25),
+                        border_w: 1.0,
+                        radius: 11.0,
+                        pad: insets(8.0, 4.0),
+                    })
+                    v.row_ix(i, ui.Box { style, w: .Hug, gap: 5.0, align: .Center, max_w: width }) { v =>
+                        icon(mut v, "icon", "link", 11.0, LOW)
+                        let text = ink(mut v, LOW, f)
+                        v.text("label", e.label, text)
+                    }
+                    v.on_click(Msg.Do { act: .Send(api.Command.OpenUrl(e.url.clone())), settings: false })
+                }
+            }
+        }
+    }
+}
+
+priv fn disclosure(s: State, card: domain.Card, mut v: ui.View<Msg>) {
+    if card.original_snippet.len > 0 {
+        toggle_line(mut v, "original-toggle", "Original message", s.show_original, "i", .Original)
+        if s.show_original {
+            let frame = layer(mut v, 0.03, 0.06, 8.0, insets(10.0, 8.0))
+            v.col("original", ui.Box { style: frame, gap: 4.0 }) { v =>
+                let text = ink(mut v, SOFT, font(11.5))
+                v.text_box("text", card.original_snippet, .Fill, .Hug, text)
+                if original_url(s) is .Some(url) {
+                    act_button(mut v, "open", "Open original", .Quiet, true, .Send(api.Command.OpenUrl(url.clone())))
+                }
+            }
+        }
+    }
+    if card.traces.is_empty() { return }
+    let n = card.traces.len()
+    let plural = if n == 1 { "" } else { "s" }
+    let title = "Verification trace ($n parallel specialist$plural, ${card.verification_rounds} rnd)"
+    toggle_line(mut v, "trace-toggle", title, s.show_traces, "t", .Traces)
+    if !s.show_traces { return }
+    v.col("traces", ui.Box { gap: 4.0 }) { v =>
+        for i in 0..n {
+            let t = card.traces[i].clone()
+            let ok = t.status.name() == "succeeded"
+            let frame = layer(mut v, 0.03, 0.06, 8.0, insets(9.0, 6.0))
+            v.col_ix(i, ui.Box { style: frame, gap: 2.0 }) { v =>
+                v.row("head", ui.Box { gap: 6.0, align: .Center }) { v =>
+                    dot(mut v, "dot", 6.0, if ok { OK } else { HIGH })
+                    let head = ink(mut v, TEXT, medium(11.0))
+                    v.text_box("role", "R${t.round} · ${t.role.name()}", .Fill, .Hug, head)
+                    let meta = ink(mut v, MUTED, mono(10.0))
+                    v.text("meta", "${t.model} · ${t.duration_ms} ms · ${t.status.name()}", meta)
+                }
+                let body = ink(mut v, SOFT, font(11.0))
+                v.text_box("summary", t.summary, .Fill, .Hug, body)
+            }
+        }
+    }
+}
+
+priv fn toggle_line(mut v: ui.View<Msg>, key: str, label: str, open: bool, hint: str, act: Act) {
+    let style = v.style(ui.Style { hover_bg: wash(WHITE, 0.06), radius: 6.0, pad: insets(2.0, 2.0) })
+    v.row(key, ui.Box { style, gap: 6.0, align: .Center }) { v =>
+        icon(mut v, "chevron", if open { "chevron.down" } else { "chevron.right" }, 11.0, MUTED)
+        let text = ink(mut v, SOFT, medium(11.5))
+        v.text_box("label", label, .Fill, .Hug, text)
+        let shortcut_ink = ink(mut v, FAINT, mono(10.0))
+        v.text("hint", hint, shortcut_ink)
+    }
+    v.on_click(Msg.Do { act: act.clone(), settings: false })
+}
+
+priv fn status_chip(status: domain.ActionStatus) -> Option<(str, u32)> {
+    match status {
+        .Pending => .None,
+        .Sending => .Some(("SENDING", VIOLET)),
+        .Sent => .Some(("SENT", OK)),
+        .Failed => .Some(("FAILED", HIGH)),
+        .Unconfirmed => .Some(("UNCONFIRMED", MEDIUM)),
+        .Held => .Some(("HELD", MEDIUM)),
+    }
+}
+
+priv fn action_note(a: domain.Action) -> Option<(str, u32)> {
+    match a.status {
+        .Failed => .Some(((a.error_message ?? "Sending failed.").clone(), HIGH)),
+        .Unconfirmed => .Some(("It may have been posted anyway, so check before retrying.", MEDIUM)),
+        .Held => .Some(("Paused: an ADO action on this card failed, so this reply was not sent.", MEDIUM)),
+        _ => .None,
+    }
+}
+
+priv fn action_row(s: State, u: api.Update, card: domain.Card, a: domain.Action, i: u64, mut v: ui.View<Msg>) {
+    let ix = std.num.min(s.action_ix, card.actions.len() - 1)
+    let selected = i == ix
+    let (text, enabled) = effective(s, card, a)
+    let locked = is_locked(card, a)
+    let accent = urgency_hex(card.urgency)
+    let frame = v.style(ui.Style {
+        bg: wash(if selected { accent } else { WHITE }, if selected { 0.05 } else { 0.025 }),
+        border: wash(if selected { accent } else { WHITE }, if selected { 0.42 } else { 0.07 }),
+        border_w: 1.0,
+        radius: 11.0,
+        pad: insets(9.0, 8.0),
+    })
+    v.col_ix(i + 100, ui.Box { style: frame, gap: 6.0 }) { v =>
+        let (kind, place) = action_title(a.target)
+        v.row("head", ui.Box { gap: 7.0, align: .Center }) { v =>
+            checkbox(mut v, enabled, !locked, accent, .Toggle(a.id.clone()))
+            chip(mut v, "kind", kind, if enabled { LOW } else { MUTED })
+            let destination = ink(mut v, if enabled { SOFT } else { MUTED }, font(11.0))
+            v.text_box("destination", ellipsize(mut v, place, panel_width(s) - 260.0, font(11.0)), .Fill, .Hug, destination)
+            if status_chip(a.status) is .Some((label, hex)) { chip(mut v, "status", label, hex) }
+            else if a.unticked_by_app && !enabled { chip(mut v, "unticked", "UNTICKED", MEDIUM) }
+        }
+        v.on_click(Msg.Do { act: .SelectAction(i), settings: false })
+        if selected && !locked {
+            draft_editor(s, u, card, a, text, accent, mut v)
+        } else {
+            // A later Action previews two lines; the whole text shows when selected.
+            let body = ink(mut v, if enabled { SOFT } else { MUTED }, font(12.0))
+            let shown = if i < ix { ellipsize(mut v, one_line(text), editor_width(s), font(12.0)) } else { preview(mut v, text, editor_width(s), font(12.0), 2) }
+            v.text_box("preview", shown, .Fill, .Hug, body)
+            v.on_click(Msg.Do { act: .SelectAction(i), settings: false })
+        }
+        if action_note(a) is .Some((note, hex)) {
+            let style = ink(mut v, hex, font(11.0))
+            v.text_box("note", note, .Fill, .Hug, style)
+        }
+    }
+}
+
+priv fn one_line(text: str) -> str { std.text.replace(text, "\n", " ") }
+
+/// The text cut to fit `width`, with an ellipsis.
+priv fn ellipsize(mut v: ui.View<Msg>, text: str, width: f32, f: ui.Font) -> str {
+    let line = one_line(text)
+    if fit(line, 0, line.len, width, |t| v.measure_text(t, f)) >= line.len { return line }
+    let end = fit(line, 0, line.len, width - v.measure_text("…", f), |t| v.measure_text(t, f))
+    "${slice_of(line, 0, end).trim()}…"
+}
+
+priv fn preview(mut v: ui.View<Msg>, text: str, width: f32, f: ui.Font, max: u64) -> str {
+    let lines = wrap_near(text, width, 0, |t| v.measure_text(t, f))
+    if lines.len() <= max && lines[lines.len() - 1].end >= text.len { return text.clone() }
+    let last = lines[max - 1]
+    let head = slice_of(text, 0, last.start)
+    let tail = ellipsize(mut v, "${slice_of(text, last.start, text.len)}", width, f)
+    "$head$tail"
+}
+
+priv fn checkbox(mut v: ui.View<Msg>, on: bool, enabled: bool, accent: u32, act: Act) {
+    let style = v.style(ui.Style {
+        bg: wash(if on { accent } else { WHITE }, if on { 0.95 } else { 0.05 }),
+        hover_bg: wash(if on { accent } else { WHITE }, if on { 0.8 } else { 0.12 }),
+        border: wash(if on { accent } else { WHITE }, if on { 1.0 } else { 0.3 }),
+        border_w: 1.0,
+        radius: 5.0,
+        opacity: if enabled { 1.0 } else { 0.5 },
+    })
+    v.col("check", ui.Box { style, w: .Fixed { pt: 17.0 }, h: .Fixed { pt: 17.0 }, align: .Center, justify: .Center }) { v =>
+        if on { icon(mut v, "tick", "checkmark", 11.0, BASE) }
+    }
+    if enabled { v.on_click(Msg.Do { act: act.clone(), settings: false }) }
+}
+
+priv fn draft_editor(s: State, u: api.Update, card: domain.Card, a: domain.Action, text: str, accent: u32, mut v: ui.View<Msg>) {
+    let editing = s.focus == .Draft(a.id.clone())
+    let e = match draft_index(s, card.id, a.id) {
+        .Some(i) => s.drafts[i].editor.clone(),
+        .None => editor_with(text, true),
+    }
+    let look = EditorLook { accent, focused: editing, placeholder: "Write a draft…" }
+    editor_box(mut v, "editor", .DraftField(a.id.clone()), e, editor_width(s), look, s.dragging)
+    let refining = contains(u.refining, a.id)
+    v.row("tools", ui.Box { gap: 6.0, align: .Center }) { v =>
+        if refining {
+            let style = ink(mut v, VIOLET, medium(11.5))
+            v.text("refining", "Refining…", style)
+        } else {
+            act_button(mut v, "shorter", "Shorter", .Plain, true, .Refine { action_id: a.id.clone(), instruction: SHORTER })
+            act_button(mut v, "technical", "More technical", .Plain, true, .Refine { action_id: a.id.clone(), instruction: MORE_TECHNICAL })
+        }
+        act_button(mut v, "copy", if s.flash == .Some("Copied") { "Copied" } else { "Copy" }, .Quiet, true, .Copy(text.clone()))
+        v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
+        if save_state(s, card.id, a.id) is .Some(state) {
+            let style = ink(mut v, if state == "Not saved" { HIGH } else { MUTED }, font(10.5))
+            v.text("saving", state, style)
+        } else if editing {
+            let style = ink(mut v, FAINT, font(10.5))
+            v.text("done", "Esc when done", style)
+        }
+    }
+}
+
+priv fn selected_count(s: State, card: domain.Card) -> u64 {
+    let n: u64 = 0
+    for a in card.actions {
+        let (_, enabled) = effective(s, card, a)
+        if enabled && a.status != .Sent && a.status != .Sending { n += 1 }
+    }
+    n
+}
+
+/// How many of the ticked actions open as a draft in Outlook or Teams instead of being sent.
+priv fn draft_count(s: State, u: api.Update, card: domain.Card) -> u64 {
+    let n: u64 = 0
+    if !u.settings.replies.review_in_app { return n }
+    for a in card.actions {
+        let (_, enabled) = effective(s, card, a)
+        if enabled && a.status != .Sent && a.status != .Sending && a.target.opens_in_app() { n += 1 }
+    }
+    n
+}
+
+priv fn footer(s: State, u: api.Update, card: domain.Card, mut v: ui.View<Msg>) {
+    if stale_for(s, card) is .Some(check) {
+        stale_banner(s, card, check, mut v)
+    }
+    let armed = match s.intent {
+        .Some(i) => i.card_id == card.id && !i.confirmed && i.refine is .None,
+        .None => false,
+    }
+    let waiting = match s.intent {
+        .Some(i) => i.card_id == card.id && i.confirmed && i.refine is .None,
+        .None => false,
+    }
+    let count = selected_count(s, card)
+    if armed { armed_banner(s, u, card, count, mut v) }
+    v.row("footer", ui.Box { gap: 8.0, align: .Center, h: .Fixed { pt: 32.0 } }) { v =>
+        act_button(mut v, "snooze", "Snooze 15m", .Plain, true, .Snooze(15))
+        act_button(mut v, "dismiss", "Dismiss", .Plain, true, .Dismiss)
+        let hint = ink(mut v, SOFT, font(11.0))
+        let message = match s.flash {
+            .Some(f) => f.clone(),
+            .None => if s.focus is .Draft(_) { "Esc to finish editing" } else { "? for keys" },
+        }
+        v.text_box("flash", ellipsize(mut v, message, std.f32.max(panel_width(s) - 350.0, 0.0), font(11.0)), .Fill, .Hug, hint)
+        if card.actions.is_empty() { return }
+        let busy = card.status == .Executing || s.sending == .Some(card.id.clone()) || waiting
+        let label = if busy {
+            "Executing…"
+        } else if armed {
+            "Press Ctrl+↵ again"
+        } else if count > 0 && draft_count(s, u, card) == count {
+            "Open draft ($count)"
+        } else {
+            "Approve ($count)"
+        }
+        let enabled = !busy && count > 0
+        let tone: ButtonTone = if armed { .Accent(MEDIUM) } else { .Accent(urgency_hex(card.urgency)) }
+        let print = print_of(s, card)
+        let key = send_key("approve", card, print)
+        send_button(mut v, key, label, tone, enabled, .Approve { card_id: card.id.clone(), print, revision: card.revision, force: false })
+    }
+    if u.settings.monitor_only && card.actions.any({ a => a.id != card.own_reply_id() }) {
+        let note = ink(mut v, CYAN, font(10.5))
+        v.text("monitor-note", "Monitor only: just a reply you start with Reply can be sent.", note)
+    }
+}
+
+priv fn armed_banner(s: State, u: api.Update, card: domain.Card, count: u64, mut v: ui.View<Msg>) {
+    let places: Vec<str> = []
+    for a in card.actions {
+        let (_, enabled) = effective(s, card, a)
+        if !enabled || a.status == .Sent || a.status == .Sending { continue }
+        let (kind, place) = action_title(a.target)
+        let draft = if u.settings.replies.review_in_app && a.target.opens_in_app() { " (opens a draft)" } else { "" }
+        places.push("$kind → $place$draft")
+    }
+    let force = match s.intent {
+        .Some(i) => i.force,
+        .None => false,
+    }
+    let what = if force {
+        "send anyway:"
+    } else if draft_count(s, u, card) == count {
+        "open a draft of"
+    } else {
+        "send"
+    }
+    let plural = if count == 1 { "" } else { "s" }
+    let frame = accent_layer(mut v, MEDIUM, 10.0, insets(10.0, 8.0))
+    v.col("armed", ui.Box { style: frame, gap: 3.0 }) { v =>
+        let title = ink(mut v, MEDIUM, strong(12.0))
+        v.text_box("title", "Press Ctrl+↵ again to $what $count item$plural · Esc to cancel", .Fill, .Hug, title)
+        let width = panel_width(s) - 60.0
+        for i in 0..places.len() {
+            let style = ink(mut v, SOFT, font(11.0))
+            v.row_ix(i, ui.Box {}) { v => v.text_box("place", ellipsize(mut v, places[i], width, font(11.0)), .Fill, .Hug, style) }
+        }
+    }
+}
+
+priv fn stale_banner(s: State, card: domain.Card, check: domain.StaleCheck, mut v: ui.View<Msg>) {
+    let frame = accent_layer(mut v, MEDIUM, 10.0, insets(10.0, 8.0))
+    v.col("stale", ui.Box { style: frame, gap: 5.0 }) { v =>
+        let title = ink(mut v, MEDIUM, strong(12.0))
+        let detail = ink(mut v, SOFT, font(11.0))
+        let width = panel_width(s) - 60.0
+        if check.check_error is .Some(error) {
+            v.text_box("title", "Couldn't check whether you already replied", .Fill, .Hug, title)
+            v.text_box("detail", ellipsize(mut v, error, width, font(11.0)), .Fill, .Hug, detail)
+        } else {
+            v.text_box("title", "You already replied manually to this thread", .Fill, .Hug, title)
+            if check.latest_user_reply_snippet is .Some(snippet) {
+                v.text_box("detail", ellipsize(mut v, "“$snippet”", width, font(11.0)), .Fill, .Hug, detail)
+            }
+        }
+        v.row("buttons", ui.Box { gap: 8.0 }) { v =>
+            let print = print_of(s, card)
+            let shown = "$print|${check.check_error ?? ""}|${check.latest_user_reply_snippet ?? ""}"
+            let key = send_key("send", card, shown)
+            send_button(mut v, key, "Send Anyway", .Accent(MEDIUM), true, .Approve { card_id: card.id.clone(), print, revision: card.revision, force: true })
+            act_button(mut v, "cancel", "Cancel", .Plain, true, .CancelStale)
+        }
+    }
+}

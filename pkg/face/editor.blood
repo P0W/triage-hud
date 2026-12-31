@@ -1,0 +1,310 @@
+namespace face;
+
+/// A text editor's state; positions are byte offsets on character boundaries.
+///
+/// The `ui` library's `editor` node does not accept typing, so the Face keeps its own.
+@derive(Eq)
+pub struct Editor {
+    pub text: str = ""
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+    pub multiline: bool = false
+    /// Text an input method is still composing, shown at the caret.
+    pub composing: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum Motion { Left, Right, WordLeft, WordRight, LineStart, LineEnd, Start, End }
+
+priv enum Edit {
+    Insert(str)
+    Backspace { word: bool }
+    Delete { word: bool }
+    Go { to: Motion, select: bool }
+    Place { at: u64, select: bool }
+    SelectAll
+    SelectWord { at: u64 }
+}
+
+priv fn editor_with(text: str, multiline: bool) -> Editor {
+    Editor { text: text.clone(), caret: text.len, anchor: text.len, multiline }
+}
+
+/// Replace the text, keeping the caret as close to where it was as possible.
+priv fn set_text(mut e: Editor, text: str) {
+    e.text = text.clone()
+    e.caret = e.text.floor_char_boundary(e.caret)
+    e.anchor = e.text.floor_char_boundary(e.anchor)
+}
+
+priv fn selection(e: Editor) -> (u64, u64) {
+    if e.anchor <= e.caret { (e.anchor, e.caret) } else { (e.caret, e.anchor) }
+}
+
+priv fn selected_text(e: Editor) -> Option<str> {
+    let (a, b) = selection(e)
+    if a == b { return .None }
+    .Some(slice_of(e.text, a, b))
+}
+
+priv fn slice_of(s: str, a: u64, b: u64) -> str {
+    let out: str = ""
+    std.text.push(mut out, s[a..b])
+    out
+}
+
+priv fn previous_boundary(s: str, at: u64) -> u64 {
+    if at == 0 { 0 } else { s.floor_char_boundary(at - 1) }
+}
+
+priv fn next_boundary(s: str, at: u64) -> u64 {
+    if at >= s.len { return s.len }
+    let p = at + 1
+    while p < s.len && !s.is_char_boundary(p) { p += 1 }
+    p
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+priv fn word_left(s: str, at: u64) -> u64 {
+    let p = at
+    while p > 0 && !is_word_byte(std.text.byte(s, p - 1)) { p -= 1 }
+    while p > 0 && is_word_byte(std.text.byte(s, p - 1)) { p -= 1 }
+    p
+}
+
+priv fn word_right(s: str, at: u64) -> u64 {
+    let p = at
+    while p < s.len && !is_word_byte(std.text.byte(s, p)) { p += 1 }
+    while p < s.len && is_word_byte(std.text.byte(s, p)) { p += 1 }
+    p
+}
+
+priv fn line_start(s: str, at: u64) -> u64 {
+    let p = at
+    while p > 0 && std.text.byte(s, p - 1) != 10 { p -= 1 }
+    p
+}
+
+priv fn line_end(s: str, at: u64) -> u64 {
+    let p = at
+    while p < s.len && std.text.byte(s, p) != 10 { p += 1 }
+    p
+}
+
+priv fn replace_range(mut e: Editor, a: u64, b: u64, with: str) {
+    let out: str = slice_of(e.text, 0, a)
+    std.text.push(mut out, with)
+    std.text.push(mut out, slice_of(e.text, b, e.text.len))
+    e.text = out
+    e.caret = a + with.len
+    e.anchor = e.caret
+}
+
+priv fn move_to(mut e: Editor, at: u64, select: bool) {
+    e.caret = e.text.floor_char_boundary(at)
+    if !select { e.anchor = e.caret }
+}
+
+/// Apply one edit; true when the text changed.
+priv fn apply(mut e: Editor, edit: Edit) -> bool {
+    let before = e.text.clone()
+    let (a, b) = selection(e)
+    match edit {
+        .Insert(s) => {
+            let text = std.text.replace(std.text.replace(s, "\r\n", "\n"), "\r", "\n")
+            let text = if e.multiline { text } else { std.text.replace(text, "\n", " ") }
+            replace_range(mut e, a, b, text)
+        },
+        .Backspace { word } => {
+            if a != b {
+                replace_range(mut e, a, b, "")
+            } else {
+                let from = if word { word_left(e.text, a) } else { previous_boundary(e.text, a) }
+                replace_range(mut e, from, a, "")
+            }
+        },
+        .Delete { word } => {
+            if a != b {
+                replace_range(mut e, a, b, "")
+            } else {
+                let to = if word { word_right(e.text, a) } else { next_boundary(e.text, a) }
+                replace_range(mut e, a, to, "")
+            }
+        },
+        .Go { to, select } => {
+            let collapsing = !select && a != b
+            let at = match to {
+                .Left => if collapsing { a } else { previous_boundary(e.text, e.caret) },
+                .Right => if collapsing { b } else { next_boundary(e.text, e.caret) },
+                .WordLeft => word_left(e.text, e.caret),
+                .WordRight => word_right(e.text, e.caret),
+                .LineStart => line_start(e.text, e.caret),
+                .LineEnd => line_end(e.text, e.caret),
+                .Start => 0,
+                .End => e.text.len,
+            }
+            move_to(mut e, at, select)
+        },
+        .Place { at, select } => move_to(mut e, at, select),
+        .SelectAll => {
+            e.anchor = 0
+            e.caret = e.text.len
+        },
+        .SelectWord { at } => {
+            let p = e.text.floor_char_boundary(at)
+            let start = p
+            while start > 0 && is_word_byte(std.text.byte(e.text, start - 1)) { start -= 1 }
+            let end = p
+            while end < e.text.len && is_word_byte(std.text.byte(e.text, end)) { end += 1 }
+            e.anchor = start
+            e.caret = end
+        },
+    }
+    e.text != before
+}
+
+/// One line as drawn: the bytes `start..end` of the text, without any newline.
+@derive(Copy, Eq)
+priv struct Line {
+    start: u64
+    end: u64
+}
+
+/// Longer paragraphs are broken here, and only this much text around the caret is laid out,
+/// so a huge paste costs no more to draw than a long draft.
+priv const BLOCK: u64 = 2000
+priv const WINDOW: u64 = 8192
+priv const WINDOW_LINES: u64 = 150
+
+/// The text's paragraphs, very long ones split at a space, without their newlines.
+priv fn blocks(text: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let start: u64 = 0
+    loop {
+        let stop = line_end(text, start)
+        while stop - start > BLOCK {
+            let cut = start + BLOCK
+            while cut > start + 1 && std.text.byte(text, cut - 1) != 32 { cut -= 1 }
+            if cut <= start + 1 { cut = text.floor_char_boundary(start + BLOCK) }
+            out.push(Line { start, end: cut })
+            start = cut
+        }
+        out.push(Line { start, end: stop })
+        if stop >= text.len { break }
+        start = stop + 1
+    }
+    out
+}
+
+priv fn wrap_block(text: str, block: Line, width: f32, measure: |str| -> f32, mut lines: Vec<Line>) {
+    let at = block.start
+    while true {
+        let end = fit(text, at, block.end, width, measure)
+        lines.push(Line { start: at, end })
+        if end >= block.end { break }
+        at = end
+    }
+}
+
+/// Split text into drawn lines no wider than `width`, breaking at spaces where possible.
+priv fn wrap(text: str, width: f32, measure: |str| -> f32) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    for block in blocks(text) { wrap_block(text, block, width, measure, mut lines) }
+    lines
+}
+
+/// The drawn lines around `caret`: all of them unless the text is very long.
+priv fn wrap_near(text: str, width: f32, caret: u64, measure: |str| -> f32) -> Vec<Line> {
+    let all = blocks(text)
+    let at: u64 = 0
+    for i in 0..all.len() {
+        if all[i].start <= caret { at = i }
+    }
+    // Aligned, so the first line stays put while the caret moves nearby.
+    let from = (caret / 2048) * 2048
+    let from = if from < 2048 { 0 } else { from - 2048 }
+    let lines: Vec<Line> = []
+    for i in 0..all.len() {
+        let block = all[i]
+        if block.end < from || i + WINDOW_LINES < at { continue }
+        if i > at && (block.start > from + WINDOW || i > at + WINDOW_LINES) { break }
+        wrap_block(text, block, width, measure, mut lines)
+    }
+    lines
+}
+
+/// A single-line field shows the part around the caret; only a huge paste is longer.
+priv fn single_line(text: str, caret: u64) -> Line {
+    if text.len <= BLOCK { return Line { start: 0, end: text.len } }
+    let from = (caret / 1000) * 1000
+    let from = if from < 1000 { 0 } else { from - 1000 }
+    let start = text.floor_char_boundary(from)
+    Line { start, end: text.floor_char_boundary(std.num.min(start + 3 * BLOCK / 2, text.len)) }
+}
+
+/// The furthest end of a line starting at `at`: whole words first, then characters.
+priv fn fit(text: str, at: u64, stop: u64, width: f32, measure: |str| -> f32) -> u64 {
+    if at >= stop { return stop }
+    // Only measure around the line's length, never the whole rest of the text.
+    let fits = at
+    let over = at
+    let step: u64 = 32
+    loop {
+        over = text.floor_char_boundary(std.num.min(at + step, stop))
+        if measure(slice_of(text, at, over)) > width { break }
+        if over == stop { return stop }
+        fits = over
+        step *= 2
+    }
+    while next_boundary(text, fits) < over {
+        let mid = text.floor_char_boundary(fits + (over - fits) / 2)
+        let mid = if mid <= fits { next_boundary(text, fits) } else { mid }
+        if measure(slice_of(text, at, mid)) <= width { fits = mid } else { over = mid }
+    }
+    let word_end = fits
+    while word_end > at && !(std.text.byte(text, word_end) == 32 && std.text.byte(text, word_end - 1) != 32) {
+        word_end -= 1
+    }
+    let best = word_end
+    while best < stop && std.text.byte(text, best) == 32 { best += 1 }
+    if best > at { return best }
+    std.num.max(fits, next_boundary(text, at))
+}
+
+priv fn line_of(lines: Vec<Line>, caret: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..lines.len() {
+        if lines[i].start <= caret { n = i }
+    }
+    n
+}
+
+/// Where the caret lands one drawn line up or down, keeping its column.
+priv fn vertical(text: str, lines: Vec<Line>, caret: u64, down: bool) -> u64 {
+    if lines.is_empty() { return caret }
+    let at = line_of(lines, caret)
+    if !down && at == 0 { return 0 }
+    if down && at + 1 >= lines.len() { return text.len }
+    let column: u64 = 0
+    let p = lines[at].start
+    while p < caret {
+        p = next_boundary(text, p)
+        column += 1
+    }
+    let next = if down { at + 1 } else { at - 1 }
+    let target = lines[next]
+    let q = target.start
+    let moved: u64 = 0
+    while moved < column && q < target.end {
+        q = next_boundary(text, q)
+        moved += 1
+    }
+    // The end of a soft-wrapped line is the start of the next one.
+    if q == target.end && next + 1 < lines.len() && lines[next + 1].start == q && q > target.start {
+        q = previous_boundary(text, q)
+    }
+    q
+}

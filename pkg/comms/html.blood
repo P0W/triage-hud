@@ -1,0 +1,159 @@
+namespace comms;
+
+// Plain text from the HTML bodies of mail and chat messages.
+
+priv fn push_code_point(mut out: std.bytes.Bytes, code: u64) {
+    if code < 0x80 {
+        out.push_byte(code.to_u8())
+    } else if code < 0x800 {
+        out.push_byte((0xC0 | (code >> 6)).to_u8())
+        out.push_byte((0x80 | (code & 0x3F)).to_u8())
+    } else if code < 0x10000 {
+        out.push_byte((0xE0 | (code >> 12)).to_u8())
+        out.push_byte((0x80 | ((code >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (code & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (code >> 18)).to_u8())
+        out.push_byte((0x80 | ((code >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((code >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (code & 0x3F)).to_u8())
+    }
+}
+
+priv fn numeric_entity(digits: str) -> Option<u64> {
+    let hex = digits.starts_with("x") || digits.starts_with("X")
+    let start: u64 = if hex { 1 } else { 0 }
+    if digits.len() <= start || digits.len() > 8 { return .None }
+    let code: u64 = 0
+    for i in start..digits.len() {
+        let b = digits.byte(i)
+        let digit: u8 = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if hex && b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else if hex && b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else {
+            return .None
+        }
+        code = code * (if hex { 16 } else { 10 }) + digit.to_u64()
+    }
+    if code == 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) { return .None }
+    .Some(code)
+}
+
+/// The code point of an entity name such as `amp` or `#39`; the ones mail and Teams produce.
+priv fn entity(name: str) -> Option<u64> {
+    if name.starts_with("#") { return numeric_entity(name[1..name.len()].clone()) }
+    let code: Option<u64> = match name {
+        "amp" => .Some(38),
+        "lt" => .Some(60),
+        "gt" => .Some(62),
+        "quot" => .Some(34),
+        "apos" => .Some(39),
+        "nbsp" => .Some(32),
+        "copy" => .Some(169),
+        "reg" => .Some(174),
+        "trade" => .Some(8482),
+        "middot" => .Some(183),
+        "bull" => .Some(8226),
+        "ndash" => .Some(8211),
+        "mdash" => .Some(8212),
+        "lsquo" => .Some(8216),
+        "rsquo" => .Some(8217),
+        "ldquo" => .Some(8220),
+        "rdquo" => .Some(8221),
+        "hellip" => .Some(8230),
+        "euro" => .Some(8364),
+        "pound" => .Some(163),
+        "times" => .Some(215),
+        "deg" => .Some(176),
+        _ => .None,
+    }
+    code
+}
+
+priv fn decode_entities(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '&' {
+            let end = i + 1
+            while end < text.len() && end - i <= 10 && text.byte(end) != ';' { end += 1 }
+            if end < text.len() && text.byte(end) == ';' {
+                let name = std.bytes.Bytes.new()
+                name.push_bytes(std.bytes.of_str(text)[i + 1..end])
+                if entity(name.into_str_lossy()) is .Some(code) {
+                    push_code_point(mut out, code)
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn escape_html(text: str) -> str {
+    let out = std.text.replace(text, "&", "&amp;")
+    out = std.text.replace(out, "<", "&lt;")
+    out = std.text.replace(out, ">", "&gt;")
+    std.text.replace(out, "\"", "&quot;")
+}
+
+/// The plain-text `body` as a chat message, with `caption` in small italics at the right, below a line.
+/// Teams ignores `text-align` in a style but follows the `align` attribute.
+fn reply_html(body: str, caption: str) -> str {
+    let out: str = "<p>"
+    let lines = std.text.replace(escape_html(body.trim().clone()), "\r\n", "\n").split("\n")
+    for i in 0..lines.len() {
+        if i > 0 { out.push("<br>") }
+        out.push(code_spans(lines[i]))
+    }
+    out.push("</p>")
+    if !caption.is_empty() { out.push("<hr><p align=\"right\"><span style=\"font-size:small\"><em>${small_icon(escape_html(caption))}</em></span></p>") }
+    out
+}
+
+/// `line` with text between backticks shown as code. Unpaired backticks and "```" stay as typed.
+priv fn code_spans(line: str) -> str {
+    let parts = line.split("`")
+    if parts.len() % 2 == 0 || line.contains("``") { return line.clone() }
+    let out: str = ""
+    for i in 0..parts.len() { out.push(if i % 2 == 1 { "<code>${parts[i]}</code>" } else { parts[i].clone() }) }
+    out
+}
+
+/// `text` with the emoji or symbol it starts with, if any, set smaller than the words.
+priv fn small_icon(text: str) -> str {
+    if text.is_empty() || (text.byte(0) != 0xF0 && text.byte(0) != 0xE2) { return text.clone() }
+    let end = text.find(" ") ?? text.len()
+    "<span style=\"font-size:x-small\">${text[0..end]}</span>${text[end..text.len()]}"
+}
+
+/// Tags removed, entities decoded and whitespace collapsed.
+fn strip_basic_html(input: str) -> str {
+    let kept = std.bytes.Bytes.new()
+    let in_tag = false
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if b == '<' {
+            in_tag = true
+        } else if b == '>' {
+            in_tag = false
+            kept.push_byte(' ')
+        } else if !in_tag {
+            kept.push_byte(b)
+        }
+    }
+    // Decoded last, so an escaped "<" in the message is not mistaken for a tag.
+    let decoded = std.text.replace(decode_entities(kept.into_str_lossy()), "\u{a0}", " ")
+    let out = ""
+    for word in decoded.split_whitespace() {
+        if out.len() > 0 { out.push(" ") }
+        out.push(word)
+    }
+    out
+}

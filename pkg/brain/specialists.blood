@@ -1,0 +1,132 @@
+namespace brain;
+
+struct Catalog {
+    workiq: Option<domain.McpAttachment>
+    ado: Option<domain.McpAttachment>
+    scope: domain.ScopeContext
+}
+
+fn discover(context: Context) -> Catalog needs { ports.WorkIq, ports.Ado } {
+    let config = context.settings.ado_scope
+    let emails: Vec<str> = []
+    for member in context.org_members { emails.push(member.email.clone()) }
+    Catalog {
+        workiq: ports.WorkIq.read_attachment(), ado: ports.Ado.read_attachment(),
+        scope: domain.ScopeContext {
+            enabled: config.enabled, area_paths: config.area_paths.clone(),
+            org_leader_email: config.org_leader_email.clone(), org_leader_name: config.org_leader_name.clone(),
+            org_member_emails: emails, hierarchy_complete: context.hierarchy_complete,
+        },
+    }
+}
+
+fn research(task: domain.SpecialistTask, request: domain.CompletionRequest) -> domain.SpecialistReport
+    needs { ports.Copilot, std.sys.Clock }
+{
+    let started = std.sys.Clock.now()
+    let response = try { ports.Copilot.complete(request)? } catch {
+        e => return domain.SpecialistReport {
+            task_id: task.task_id.clone(), role: task.role, status: failure_status(e), model: "",
+            open_questions: [e.message()], duration_ms: (std.sys.Clock.now() - started) / 1000000,
+        },
+    }
+    let report = domain.SpecialistReport {
+        task_id: task.task_id.clone(), role: task.role, status: .Succeeded, model: response.model.clone(),
+        duration_ms: response.duration_ms, tools_called: response.tools_called.clone(),
+    }
+    // Copilot's host tool looks up each id through Ado.work_item_facts. The model's
+    // own scopeVerdicts (and its tool arguments about area and assignee) are not facts.
+    if task.role == .WorkItemScope { report.scope_verdicts = response.scope_verdicts.clone() }
+    let text = readable(request, response.text)
+    let findings = try { parse_specialist(text)? } catch {
+        e => {
+            report.status = .Failed
+            report.findings.push(domain.truncate_chars(response.text, 500))
+            report.open_questions.push("Specialist JSON parse error: ${e.message()}")
+            return report
+        },
+    }
+    report.findings = findings.findings.clone()
+    report.evidence = findings.evidence.clone()
+    report.open_questions = findings.open_questions.clone()
+    report
+}
+
+/// The reply, or when it isn't the JSON asked for, one attempt at putting the same report into it.
+fn readable(request: domain.CompletionRequest, reply: str) -> str needs { ports.Copilot } {
+    if (try parse_specialist(reply)) is .Ok(_) || reply.trim().is_empty() { return reply.clone() }
+    // When this fails too, the caller reports why the first reply could not be read.
+    match try ports.Copilot.complete(specialist_repair_request(request, reply)) {
+        .Ok(response) => response.text.clone(),
+        .Err(_) => reply.clone(),
+    }
+}
+
+fn mark(live: view std.sync.Shared<std.sync.Mutex<domain.InvestigationView>>, index: u64, state: domain.SpecialistState)
+    needs { ports.Progress }
+{
+    live.with_mutex(|mut v: domain.InvestigationView| {
+        v.specialists[index].state = state
+        ports.Progress.update(v)
+    })
+}
+
+fn specialist_trace(report: domain.SpecialistReport, id: str, round: u32) -> domain.Trace needs { std.sys.Clock } {
+    let summary = if report.status != .Succeeded {
+        join_with(report.open_questions, " | ")
+    } else if report.findings.is_empty() {
+        "No findings returned."
+    } else { join_with(report.findings, " | ") }
+    domain.Trace {
+        id: id.clone(), round, role: .Specialist(report.role), model: report.model.clone(),
+        status: report.status, tools_called: report.tools_called.clone(), summary,
+        duration_ms: report.duration_ms, created_at: std.sys.Clock.wall(),
+    }
+}
+
+fn run_specialists(
+    planned: Vec<domain.SpecialistTask>, batch: domain.Batch, settings: domain.Settings, catalog: Catalog,
+    mut progress: domain.InvestigationView, mut reports: Vec<domain.SpecialistReport>, mut traces: Vec<domain.Trace>,
+) needs { ports.Copilot, ports.Progress, std.sys.Clock, std.tasks.Tasks } {
+    let tasks: Vec<domain.SpecialistTask> = planned.filter({ t => t.role != .LocalCheck || settings.agents.local_checks })
+    progress.specialists = []
+    let requests: Vec<domain.CompletionRequest> = []
+    for task in tasks {
+        progress.specialists.push(domain.SpecialistProgress { role: task.role, state: .Waiting })
+        requests.push(specialist_request(settings, batch, task, catalog.workiq, catalog.ado, catalog.scope))
+    }
+    ports.Progress.update(progress)
+    let live = std.sync.Shared.new_mutex(progress.clone())
+    let limit = std.num.max(1u64, settings.agents.max_parallel_subagents)
+    let results = std.tasks.for_n_bounded(tasks.len(), limit, |i: u64| -> domain.SpecialistReport {
+        mark(live, i, .Running)
+        let report = research(tasks[i], requests[i])
+        mark(live, i, match report.status { .Succeeded => .Succeeded, .Failed => .Failed, .TimedOut => .TimedOut })
+        report
+    })
+    progress = live.with_mutex(|mut v: domain.InvestigationView| -> domain.InvestigationView { v.clone() })
+    std.sync.Shared.release_mutex(move live)
+    for report in results {
+        traces.push(specialist_trace(report, "${progress.investigation_id}-specialist-${reports.len()}", progress.round))
+        reports.push(report.clone())
+    }
+}
+
+fn skip_out_of_scope(config: domain.AdoScopeSettings, triage: domain.TriageDecision, reports: Vec<domain.SpecialistReport>) -> bool {
+    if !config.enabled || config.out_of_scope_bug_policy != .Skip { return false }
+    if reports.any({ r => r.role != .ThreadContext && r.role != .WorkItemScope }) { return false }
+    let outside: Vec<u64> = []
+    for r in reports {
+        if r.role != .WorkItemScope { continue }
+        if r.scope_verdicts.is_empty() { return false }
+        for verdict in r.scope_verdicts {
+            if verdict.in_scope { return false }
+            outside.push(verdict.work_item_id)
+        }
+    }
+    // A missing call for even one referenced item leaves its scope unknown.
+    for id in triage.extracted_refs.work_item_ids {
+        if !outside.contains(id) { return false }
+    }
+    !outside.is_empty()
+}

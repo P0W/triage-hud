@@ -1,0 +1,124 @@
+name: Windows
+
+on:
+  # Changes to documents alone skip the build. Tags always build: GitHub applies no path filter to them.
+  pull_request:
+    paths-ignore: ["**/*.md", "docs/**"]
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**/*.md", "docs/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  # The commit of tag v0.0.28, so the installer cannot change under us.
+  BLOOD_COMMIT: c3b7430d145ebedb7248e0b92a86780d14c8c211
+  LLVM_VERSION: "21.1.8"
+  LLVM_ARCHIVE: clang+llvm-21.1.8-x86_64-pc-windows-msvc
+  LLVM_SHA256: 749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47
+
+jobs:
+  # The jobs up to packaging compile for minutes and share nothing, so they run side by side.
+  lint:
+    name: Lint and dead code
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup-blood
+
+      - name: Lint
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
+          blood pkg fetch
+          # Fails on warnings and on definitions nothing uses; advice is only listed.
+          blood lint --dead --frozen
+
+  test:
+    name: Test
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup-blood
+
+      - name: Test
+        shell: pwsh
+        env:
+          # Filling the 50,000-record search test takes a while beside the other packages.
+          BLOOD_TEST_TIMEOUT_MS: "180000"
+        run: |
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
+          blood pkg fetch
+          $packages = Get-ChildItem pkg -Directory | ForEach-Object { "pkg/$($_.Name)" }
+          blood test @packages apps/triage-hud --frozen --all-errors --format=compact
+
+  package:
+    name: Package ${{ matrix.architecture }}
+    strategy:
+      matrix:
+        architecture: [x64, arm64]
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup-blood
+
+      - name: Package
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -OutputDirectory dist -Architecture ${{ matrix.architecture }}
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: TriageHUD-windows-${{ matrix.architecture }}
+          path: dist/TriageHUD-windows-${{ matrix.architecture }}.zip*
+          if-no-files-found: error
+
+  start-arm64:
+    name: Start on ARM64
+    needs: package
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: TriageHUD-windows-arm64
+          path: package
+      - shell: pwsh
+        run: |
+          Expand-Archive package\TriageHUD-windows-arm64.zip app
+          ./scripts/smoke-windows.ps1 -Executable 'app\TriageHUD.exe'
+
+  release:
+    name: Publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, test, package, start-arm64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "Triage HUD $TAG" --generate-notes --verify-tag

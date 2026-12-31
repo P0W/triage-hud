@@ -1,0 +1,136 @@
+namespace comms;
+
+// Turning Graph mail and Teams chat items into Messages.
+
+fn parse_time(text: str) -> Option<std.time.Timestamp> {
+    try { .Some(std.time.parse_rfc3339(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn participants(item: std.json.Value, field: str) -> Vec<domain.Participant> {
+    let out: Vec<domain.Participant> = []
+    for entry in list_at(item, field) {
+        out.push(domain.Participant {
+            name: text_at(entry, "emailAddress/name") ?? "",
+            email: text_at(entry, "emailAddress/address") ?? "",
+        })
+    }
+    out
+}
+
+priv fn has_auto_header(item: std.json.Value) -> bool {
+    for header in list_at(item, "internetMessageHeaders") {
+        let name = std.text.ascii_lower_str(text_at(header, "name") ?? "")
+        let value = std.text.ascii_lower_str(text_at(header, "value") ?? "")
+        if (name == "auto-submitted" && value != "no") || name == "list-unsubscribe" { return true }
+    }
+    false
+}
+
+/// `missing_time` stamps an item without a readable arrival time.
+fn parse_outlook_items(data: std.json.Value, missing_time: std.time.Timestamp) -> Vec<domain.Message> {
+    let out: Vec<domain.Message> = []
+    for item in list_at(data, "value") {
+        let .Some(message_id) = text_at(item, "id") else { continue }
+        let body = text_at(item, "body/content") ?? text_at(item, "bodyPreview") ?? ""
+        out.push(domain.Message {
+            source: .Outlook,
+            message_id: message_id.clone(),
+            conversation_id: text_at(item, "conversationId") ?? message_id.clone(),
+            thread_root_id: .None,
+            sender: domain.Participant {
+                name: text_at(item, "from/emailAddress/name") ?? "Unknown",
+                email: text_at(item, "from/emailAddress/address") ?? "",
+            },
+            reply_to: participants(item, "replyTo"),
+            to_recipients: participants(item, "toRecipients"),
+            cc_recipients: participants(item, "ccRecipients"),
+            has_auto_submitted_header: has_auto_header(item),
+            subject_or_channel: text_at(item, "subject") ?? "(No subject)",
+            body_plain: strip_basic_html(body),
+            received_at: parse_time(text_at(item, "receivedDateTime") ?? "") ?? missing_time,
+            web_url: text_at(item, "webLink"),
+        })
+    }
+    out
+}
+
+/// Teams user ids to lowercase emails. Messages carry only ids and display names.
+fn member_emails(members: std.json.Value) -> Vec<domain.NameValue> {
+    let out: Vec<domain.NameValue> = []
+    for m in list_at(members, "value") {
+        let .Some(id) = text_at(m, "userId") else { continue }
+        let .Some(email) = text_at(m, "email") else { continue }
+        out.push(domain.NameValue { name: id.clone(), value: std.text.ascii_lower_str(email.trim().clone()) })
+    }
+    out
+}
+
+fn email_of(emails: Vec<domain.NameValue>, id: str) -> Option<str> {
+    for e in emails {
+        if e.name == id { return .Some(e.value.clone()) }
+    }
+    .None
+}
+
+priv fn chat_participant(user: std.json.Value, emails: Vec<domain.NameValue>) -> domain.Participant {
+    let email: str = match text_at(user, "id") {
+        .Some(id) => email_of(emails, id) ?? "",
+        .None => "",
+    }
+    domain.Participant { name: text_at(user, "displayName") ?? "Unknown", email }
+}
+
+/// Only ordinary messages that still exist; not joins, renames or calls.
+fn is_chat_message(item: std.json.Value) -> bool {
+    text_at(item, "messageType") == .Some("message") && !present(item, "deletedDateTime")
+}
+
+fn parse_chat_messages(chat: std.json.Value, messages: std.json.Value, emails: Vec<domain.NameValue>, since: std.time.Timestamp) -> Vec<domain.Message> {
+    let chat_id = text_at(chat, "id") ?? ""
+    let one_on_one = text_at(chat, "chatType") == .Some("oneOnOne")
+    let topic = text_at(chat, "topic") ?? ""
+    let label = if topic.trim().len() > 0 { topic.clone() } else if one_on_one { "1:1 DM" } else { "Teams Chat" }
+    let out: Vec<domain.Message> = []
+    for item in list_at(messages, "value") {
+        let .Some(message_id) = text_at(item, "id") else { continue }
+        if !is_chat_message(item) { continue }
+        // Edits and reactions bump lastModifiedDateTime, which resurfaces old messages.
+        let .Some(created) = parse_time(text_at(item, "createdDateTime") ?? "") else { continue }
+        if created.ns <= since.ns { continue }
+
+        let from_bot = !present(item, "from/user")
+        let sender: domain.Participant = if from_bot {
+            domain.Participant { name: text_at(item, "from/application/displayName") ?? "Unknown", email: "" }
+        } else {
+            chat_participant(json_at(item, "from/user") ?? item.clone(), emails)
+        }
+
+        let mentions: Vec<domain.Participant> = []
+        let channel_wide = false
+        for m in list_at(item, "mentions") {
+            let text = std.text.ascii_lower_str(text_at(m, "mentionText") ?? "")
+            if present(m, "mentioned/conversation") || text == "everyone" || text == "channel" || text == "team" {
+                channel_wide = true
+            } else if present(m, "mentioned/user") && json_at(m, "mentioned/user") is .Some(user) {
+                mentions.push(chat_participant(user, emails))
+            }
+        }
+
+        out.push(domain.Message {
+            source: .Teams,
+            message_id: message_id.clone(),
+            conversation_id: chat_id.clone(),
+            thread_root_id: text_at(item, "replyToId"),
+            sender,
+            mentions,
+            is_direct_one_on_one: one_on_one,
+            is_channel_wide_mention: channel_wide,
+            is_from_bot: from_bot,
+            subject_or_channel: label.clone(),
+            body_plain: strip_basic_html(text_at(item, "body/content") ?? ""),
+            received_at: created,
+            web_url: text_at(item, "webUrl"),
+        })
+    }
+    out
+}

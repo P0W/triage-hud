@@ -1,0 +1,86 @@
+namespace domain;
+
+/// The one failure type crossing service seams.
+@derive(Eq)
+pub enum AppError {
+    Config(str)
+    Db(str)
+    Io(str)
+    Serde(str)
+    Http(str)
+    McpAuthExpired { server: str, detail: str }
+    McpTransient { server: str, detail: str }
+    /// The request was sent but never answered, so the server may or may not have acted on it.
+    McpUnconfirmed { server: str, detail: str }
+    McpPolicyViolation { tool: str, context: str }
+    McpToolError { server: str, detail: str }
+    CopilotAuthRequired(str)
+    CopilotRuntime(str)
+    CopilotSchema(str)
+    CardNotFound(str)
+    CardBusy
+    /// The Card changed after the user saw the revision being approved.
+    StaleRevision { card_id: str, expected: u64, actual: u64 }
+    MonitorOnly
+    ActionNotFound(str)
+    SecurityViolation(str)
+    Platform(str)
+}
+
+pub fn AppError.message(e: AppError) -> str {
+    match e {
+        .Config(m) => "Configuration error: $m",
+        .Db(m) => "Database error: $m",
+        .Io(m) => "IO error: $m",
+        .Serde(m) => "Serialization error: $m",
+        .Http(m) => "HTTP error: $m",
+        .McpAuthExpired { server, detail } => "MCP server '$server' authentication expired or missing: $detail",
+        .McpTransient { server, detail } => "MCP server '$server' transient failure: $detail",
+        .McpUnconfirmed { server, detail } => "MCP server '$server' did not confirm the request: $detail",
+        .McpPolicyViolation { tool, context } => "MCP policy violation: tool '$tool' is not allowed in $context",
+        .McpToolError { server, detail } => "MCP server '$server' tool error: $detail",
+        .CopilotAuthRequired(m) => "Copilot authentication required: $m",
+        .CopilotRuntime(m) => "Copilot runtime error: $m",
+        .CopilotSchema(m) => "Copilot structured output parse error: $m",
+        .CardNotFound(m) => "Card not found: $m",
+        .CardBusy => "This card is being sent or has already been handled",
+        .StaleRevision { .. } => "This card changed since you saw it, so nothing was sent",
+        .MonitorOnly => "Triage HUD is set to monitor only, so nothing was sent",
+        .ActionNotFound(m) => "Action not found: $m",
+        .SecurityViolation(m) => "Security validation failed: $m",
+        .Platform(m) => "Platform error: $m",
+    }
+}
+
+pub fn AppError.code(e: AppError) -> str {
+    match e {
+        .Config(_) => "CONFIG_ERROR",
+        .Db(_) => "DB_ERROR",
+        .Io(_) => "IO_ERROR",
+        .Serde(_) => "SERDE_ERROR",
+        .Http(_) => "HTTP_ERROR",
+        .McpAuthExpired { .. } => "MCP_AUTH_EXPIRED",
+        .McpTransient { .. } => "MCP_TRANSIENT",
+        .McpUnconfirmed { .. } => "MCP_UNCONFIRMED",
+        .McpPolicyViolation { .. } => "MCP_POLICY_VIOLATION",
+        .McpToolError { .. } => "MCP_TOOL_ERROR",
+        .CopilotAuthRequired(_) => "COPILOT_AUTH_REQUIRED",
+        .CopilotRuntime(_) => "COPILOT_RUNTIME_ERROR",
+        .CopilotSchema(_) => "COPILOT_SCHEMA_ERROR",
+        .CardNotFound(_) => "CARD_NOT_FOUND",
+        .CardBusy => "CARD_BUSY",
+        .StaleRevision { .. } => "STALE_REVISION",
+        .MonitorOnly => "MONITOR_ONLY",
+        .ActionNotFound(_) => "ACTION_NOT_FOUND",
+        .SecurityViolation(_) => "SECURITY_VIOLATION",
+        .Platform(_) => "PLATFORM_ERROR",
+    }
+}
+
+/// A service was unreachable or signed out, so the work itself is not at fault.
+pub fn AppError.is_outage(e: AppError) -> bool {
+    match e {
+        .McpAuthExpired { .. } | .McpTransient { .. } | .CopilotAuthRequired(_) | .CopilotRuntime(_) => true,
+        _ => false,
+    }
+}

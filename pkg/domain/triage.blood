@@ -1,0 +1,80 @@
+namespace domain;
+
+/// Ordered low < medium < high.
+@derive(Copy, Eq, Ord)
+pub enum Urgency { Low, Medium, High }
+
+pub fn Urgency.name(u: Urgency) -> str {
+    match u { .Low => "low", .Medium => "medium", .High => "high" }
+}
+
+@derive(Copy, Eq)
+pub enum Confidence { Verified, NeedsReview }
+
+pub fn Confidence.name(c: Confidence) -> str {
+    match c { .Verified => "verified", .NeedsReview => "needs_review" }
+}
+
+pub fn Confidence.from_name(s: str) -> Confidence {
+    match s { "verified" => .Verified, _ => .NeedsReview }
+}
+
+@derive(Copy, Eq)
+pub enum AdoIntent {
+    CodeSearch
+    PrReview
+    PipelineFailure
+    WorkItemLookup
+    /// The answer depends on how something stands now, such as access or an approval.
+    StateCheck
+    GeneralCommsOnly
+}
+
+pub fn AdoIntent.name(i: AdoIntent) -> str {
+    match i {
+        .CodeSearch => "code_search",
+        .PrReview => "pr_review",
+        .PipelineFailure => "pipeline_failure",
+        .WorkItemLookup => "work_item_lookup",
+        .StateCheck => "state_check",
+        .GeneralCommsOnly => "general_comms_only",
+    }
+}
+
+pub fn AdoIntent.from_name(s: str) -> Option<AdoIntent> {
+    match s {
+        "code_search" => .Some(AdoIntent.CodeSearch),
+        "pr_review" => .Some(AdoIntent.PrReview),
+        "pipeline_failure" => .Some(AdoIntent.PipelineFailure),
+        "work_item_lookup" => .Some(AdoIntent.WorkItemLookup),
+        "state_check" => .Some(AdoIntent.StateCheck),
+        "general_comms_only" => .Some(AdoIntent.GeneralCommsOnly),
+        _ => .None,
+    }
+}
+
+@derive(Eq)
+pub struct ExtractedRefs {
+    pub pr_ids: Vec<u64> = []
+    pub work_item_ids: Vec<u64> = []
+    pub pipeline_run_ids: Vec<u64> = []
+    pub search_terms: Vec<str> = []
+}
+
+/// The model's judgement of whether a Batch is addressed to the user and needs action.
+@derive(Eq)
+pub struct TriageDecision {
+    pub directly_addressed: bool
+    pub requires_action: bool
+    pub urgency: Urgency
+    pub ado_intents: Vec<AdoIntent> = []
+    pub extracted_refs: ExtractedRefs
+    pub reason: str
+    /// What the sender wants, in words the user can read at a glance.
+    pub ask: str = ""
+    /// A reply the user could paste, based only on the message and its thread.
+    pub suggested_reply: Option<str>
+    pub suggested_task: Option<str>
+    /// The ask refers to something said earlier than the messages Triage was given.
+    pub needs_more_context: bool = false
+}

@@ -1,0 +1,226 @@
+namespace fakes;
+
+/// An in-memory Store for tests that need only Cards, mutes, audit and pause. Tests of
+/// message, send and retention behaviour use the real Store on a temporary database.
+pub struct StoreState {
+    pub cards: Vec<domain.Card> = []
+    pub mutes: Vec<domain.Mute> = []
+    pub audit: Vec<domain.AuditEntry> = []
+    pub paused: bool = false
+    pub recovered: bool = false
+    pub recovery_error: Option<domain.AppError> = .None
+}
+
+priv fn unsupported(op: str) -> domain.AppError {
+    domain.AppError.Db("fakes.Store.Memory does not support $op; use store.Store.Sqlite")
+}
+
+priv fn index_of(cards: Vec<domain.Card>, card_id: str) -> Option<u64> {
+    for i in 0..cards.len() {
+        if cards[i].id == card_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_active(status: domain.CardStatus) -> bool {
+    match status {
+        .Queued | .Presented | .Executing | .PartiallyExecuted => true,
+        .Snoozed | .Executed | .Dismissed | .Expired => false,
+    }
+}
+
+priv fn update_card(state: view std.sync.Shared<std.sync.Mutex<StoreState>>, card_id: str, status: domain.CardStatus, now: std.time.Timestamp) -> () fails { domain.AppError } {
+    let found = state.with_mutex(|mut s: StoreState| -> bool {
+        match index_of(s.cards, card_id) {
+            .Some(i) => {
+                let card = s.cards[i].clone()
+                s.cards[i] = domain.Card { status, updated_at: now, ..card }
+                true
+            },
+            .None => false,
+        }
+    })
+    if !found { fail domain.AppError.CardNotFound(card_id.clone()) }
+}
+
+priv fn find_card(state: view std.sync.Shared<std.sync.Mutex<StoreState>>, card_id: str) -> domain.Card fails { domain.AppError } {
+    let found = state.with_mutex(|mut s: StoreState| -> Option<domain.Card> {
+        match index_of(s.cards, card_id) {
+            .Some(i) => .Some(s.cards[i].clone()),
+            .None => .None,
+        }
+    })
+    match found {
+        .Some(card) => card,
+        .None => fail domain.AppError.CardNotFound(card_id.clone()),
+    }
+}
+
+priv fn put_card(state: view std.sync.Shared<std.sync.Mutex<StoreState>>, card: domain.Card) {
+    state.with_mutex(|mut s: StoreState| -> () {
+        match index_of(s.cards, card.id) {
+            .Some(i) => { s.cards[i] = card.clone() },
+            .None => {},
+        }
+    })
+}
+
+priv fn expect_revision(card: domain.Card, revision: u64) -> () fails { domain.AppError } {
+    if card.revision != revision {
+        fail domain.AppError.StaleRevision { card_id: card.id.clone(), expected: revision, actual: card.revision }
+    }
+}
+
+/// `enabled` is `.None` for a Refine result, which changes only the text.
+priv fn edit_draft(state: view std.sync.Shared<std.sync.Mutex<StoreState>>, card_id: str, revision: u64, action_id: str, draft: str, enabled: Option<bool>, now: std.time.Timestamp) -> u64 fails { domain.AppError } {
+    let card = find_card(state, card_id)?
+    if card.status == domain.CardStatus.Executing { fail domain.AppError.CardBusy }
+    expect_revision(card, revision)?
+    for i in 0..card.actions.len() {
+        let action = card.actions[i].clone()
+        if action.id != action_id || action.status == domain.ActionStatus.Sent { continue }
+        let tick = enabled ?? action.enabled
+        if action.current_draft == draft && action.enabled == tick { return revision }
+        let unticked_by_app = action.unticked_by_app && !tick && !action.enabled
+        let actions = card.actions.clone()
+        actions[i] = domain.Action { current_draft: draft.clone(), enabled: tick, unticked_by_app, ..action }
+        put_card(state, domain.Card { actions, revision: revision + 1, updated_at: now, ..card.clone() })
+        return revision + 1
+    }
+    fail domain.AppError.ActionNotFound(action_id.clone())
+}
+
+priv fn cards_where(state: view std.sync.Shared<std.sync.Mutex<StoreState>>, keep: |domain.CardStatus| -> bool) -> Vec<domain.Card> {
+    state.with_mutex(|mut s: StoreState| -> Vec<domain.Card> {
+        let out: Vec<domain.Card> = []
+        for c in s.cards {
+            if keep(c.status) { out.push(c.clone()) }
+        }
+        out
+    })
+}
+
+pub layer Store.Memory(move state: std.sync.Shared<std.sync.Mutex<StoreState>>): ports.Store {
+    fn recover_interrupted_work(now: std.time.Timestamp) -> () fails { domain.AppError } {
+        let error = state.with_mutex(|mut s: StoreState| -> Option<domain.AppError> { s.recovery_error.clone() })
+        if error is .Some(e) { fail e.clone() }
+        state.with_mutex(|mut s: StoreState| -> () { s.recovered = true })
+    }
+    fn watermark(source: domain.Source) -> Option<domain.Watermark> fails { domain.AppError } { .None }
+    fn set_watermark(watermark: domain.Watermark) -> () fails { domain.AppError } { fail unsupported("set_watermark") }
+    fn enqueue_message(message: domain.Message, now: std.time.Timestamp) -> bool fails { domain.AppError } { fail unsupported("enqueue_message") }
+    fn finish_messages(batch: domain.Batch, outcome: domain.MessageOutcome, reason: Option<str>, now: std.time.Timestamp) -> () fails { domain.AppError } { fail unsupported("finish_messages") }
+    fn postpone_messages(batch: domain.Batch, error: domain.AppError, now: std.time.Timestamp) -> () fails { domain.AppError } { fail unsupported("postpone_messages") }
+    fn take_due_messages(now: std.time.Timestamp, max: u64) -> Vec<domain.Message> fails { domain.AppError } { [] }
+    fn count_handled_quietly(since: std.time.Timestamp) -> u64 fails { domain.AppError } { 0 }
+    fn record_sent(record: domain.SentRecord) -> () fails { domain.AppError } { fail unsupported("record_sent") }
+    fn sent_records(source: domain.Source) -> Vec<domain.SentRecord> fails { domain.AppError } { [] }
+    fn replace_org_hierarchy(leader_email: str, hierarchy: domain.OrgHierarchy, now: std.time.Timestamp) -> () fails { domain.AppError } { fail unsupported("replace_org_hierarchy") }
+    fn org_members(leader_email: str) -> domain.OrgHierarchy fails { domain.AppError } { domain.OrgHierarchy { members: [], complete: false } }
+    fn org_synced_at(leader_email: str) -> Option<std.time.Timestamp> fails { domain.AppError } { .None }
+    fn active_mutes(now: std.time.Timestamp) -> Vec<domain.Mute> fails { domain.AppError } {
+        state.with_mutex(|mut s: StoreState| -> Vec<domain.Mute> { s.mutes.clone() })
+    }
+    fn add_mute(mute: domain.Mute) -> () fails { domain.AppError } {
+        state.with_mutex(|mut s: StoreState| -> () {
+            let id = (s.mutes.len() + 1).to_i64()
+            s.mutes.push(domain.Mute { id, ..mute.clone() })
+        })
+    }
+    fn remove_mute(id: i64) -> () fails { domain.AppError } {
+        state.with_mutex(|mut s: StoreState| -> () {
+            let kept: Vec<domain.Mute> = []
+            for m in s.mutes {
+                if m.id != id { kept.push(m.clone()) }
+            }
+            s.mutes = kept
+        })
+    }
+    fn insert_card(card: domain.Card) -> () fails { domain.AppError } {
+        state.with_mutex(|mut s: StoreState| -> () { s.cards.push(card.clone()) })
+    }
+    fn card(card_id: str) -> Option<domain.Card> fails { domain.AppError } {
+        state.with_mutex(|mut s: StoreState| -> Option<domain.Card> {
+            match index_of(s.cards, card_id) {
+                .Some(i) => .Some(s.cards[i].clone()),
+                .None => .None,
+            }
+        })
+    }
+    fn active_cards() -> Vec<domain.Card> fails { domain.AppError } { cards_where(state, |status| is_active(status)) }
+    fn waiting_cards() -> Vec<domain.Card> fails { domain.AppError } {
+        cards_where(state, |status| status == domain.CardStatus.Queued || status == domain.CardStatus.Presented || status == domain.CardStatus.Snoozed)
+    }
+    fn join_card(card_id: str, repeat: domain.Card, batch: domain.Batch, now: std.time.Timestamp) -> bool fails { domain.AppError } { fail unsupported("join_card") }
+    fn set_card_status(card_id: str, status: domain.CardStatus, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        update_card(state, card_id, status, now)?
+    }
+    fn transition_card(card_id: str, from: domain.CardStatus, to: domain.CardStatus, now: std.time.Timestamp) -> bool fails { domain.AppError } {
+        let current = state.with_mutex(|mut s: StoreState| -> Option<domain.CardStatus> {
+            match index_of(s.cards, card_id) {
+                .Some(i) => .Some(s.cards[i].status),
+                .None => .None,
+            }
+        })
+        if current != .Some(from) { return false }
+        update_card(state, card_id, to, now)?
+        true
+    }
+    fn claim_card_for_execution(card_id: str, revision: u64, now: std.time.Timestamp) -> domain.CardStatus fails { domain.AppError } { fail unsupported("claim_card_for_execution") }
+    fn latest_source_message_at(card_id: str) -> std.time.Timestamp fails { domain.AppError } { fail unsupported("latest_source_message_at") }
+    fn dismiss_card(card_id: str, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        update_card(state, card_id, .Dismissed, now)?
+    }
+    fn snooze_card(card_id: str, until: std.time.Timestamp, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        update_card(state, card_id, .Snoozed, now)?
+    }
+    fn wake_due_snoozed(now: std.time.Timestamp) -> u64 fails { domain.AppError } { 0 }
+    fn expire_old_cards(max_age_hours: u64, now: std.time.Timestamp) -> u64 fails { domain.AppError } { 0 }
+    fn reopen_expired_card(card_id: str, revision: u64, now: std.time.Timestamp) -> () fails { domain.AppError } {
+        let card = find_card(state, card_id)?
+        if card.status != domain.CardStatus.Expired { fail domain.AppError.CardBusy }
+        expect_revision(card, revision)?
+        let touched = card.actions.any({ a => a.status != domain.ActionStatus.Pending })
+        let status = if touched { domain.CardStatus.PartiallyExecuted } else { domain.CardStatus.Queued }
+        put_card(state, domain.Card { status, revision: revision + 1, updated_at: now, ..card.clone() })
+    }
+    fn update_action_draft(card_id: str, revision: u64, action_id: str, draft: str, enabled: bool, now: std.time.Timestamp) -> u64 fails { domain.AppError } {
+        edit_draft(state, card_id, revision, action_id, draft, .Some(enabled), now)?
+    }
+    fn add_action(card_id: str, revision: u64, action: domain.Action, now: std.time.Timestamp) -> u64 fails { domain.AppError } {
+        let card = find_card(state, card_id)?
+        if card.status == domain.CardStatus.Executing { fail domain.AppError.CardBusy }
+        expect_revision(card, revision)?
+        let actions = card.actions.clone()
+        actions.push(action.clone())
+        put_card(state, domain.Card { actions, revision: revision + 1, updated_at: now, ..card.clone() })
+        revision + 1
+    }
+    fn apply_refined_draft(card_id: str, revision: u64, action_id: str, draft: str, now: std.time.Timestamp) -> u64 fails { domain.AppError } {
+        edit_draft(state, card_id, revision, action_id, draft, .None, now)?
+    }
+    fn append_trace(card_id: str, trace: domain.Trace) -> () fails { domain.AppError } {
+        let card = find_card(state, card_id)?
+        card.traces.push(trace.clone())
+        put_card(state, card)
+    }
+    fn set_action_status(action_id: str, status: domain.ActionStatus, remote_result_id: Option<str>, error_message: Option<str>, now: std.time.Timestamp) -> () fails { domain.AppError } { fail unsupported("set_action_status") }
+    fn record_send_attempt(attempt: domain.SendAttempt) -> () fails { domain.AppError } { fail unsupported("record_send_attempt") }
+    fn finish_send_attempt(action_id: str, state_after: domain.AttemptState, remote_id: Option<str>, error: Option<str>, now: std.time.Timestamp) -> () fails { domain.AppError } { fail unsupported("finish_send_attempt") }
+    fn send_attempts(card_id: str) -> Vec<domain.SendAttempt> fails { domain.AppError } { [] }
+    fn record_delivery(result: domain.ActionResult, sent: Option<domain.SentRecord>, audit: domain.AuditEntry, now: std.time.Timestamp) -> () fails { domain.AppError } { fail unsupported("record_delivery") }
+    fn append_audit(entry: domain.AuditEntry) -> () fails { domain.AppError } {
+        state.with_mutex(|mut s: StoreState| -> () { s.audit.push(entry.clone()) })
+    }
+    fn query_audit(query: domain.AuditQuery) -> Vec<domain.AuditEntry> fails { domain.AppError } {
+        state.with_mutex(|mut s: StoreState| -> Vec<domain.AuditEntry> { s.audit.clone() })
+    }
+    fn search_history(text: str, limit: u64) -> Vec<domain.SearchHit> fails { domain.AppError } { [] }
+    fn prune(retention: domain.RetentionSettings, wake_lookback_minutes: u64, now: std.time.Timestamp) -> () fails { domain.AppError } {}
+    fn is_paused() -> bool fails { domain.AppError } {
+        state.with_mutex(|mut s: StoreState| -> bool { s.paused })
+    }
+    fn set_paused(paused: bool) -> () fails { domain.AppError } {
+        state.with_mutex(|mut s: StoreState| -> () { s.paused = paused })
+    }
+}

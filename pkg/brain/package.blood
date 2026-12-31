@@ -1,0 +1,8 @@
+Package {
+    name: "brain"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Random, .Scheduler]
+    deps: [Dep { name: "domain" }, Dep { name: "ports" }, Dep { name: "regex", source: .Blood }]
+    test_deps: [Dep { name: "fakes" }]
+}

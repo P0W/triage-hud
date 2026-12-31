@@ -1,0 +1,79 @@
+namespace brain;
+
+/// Answers the message the Card shows, which need not be the newest one.
+fn reply_target(batch: domain.Batch, message_id: str) -> domain.Target {
+    let asked = latest(batch)
+    for m in batch.messages {
+        if m.message_id == message_id { asked = m.clone() }
+    }
+    if batch.source == .Teams {
+        return .TeamsReply {
+            chat_or_channel_id: batch.conversation_id.clone(), reply_to_message_id: .Some(asked.message_id.clone()),
+            thread_root_id: asked.thread_root_id.clone(),
+            target_label: if asked.is_direct_one_on_one { asked.sender.name.clone() } else { asked.subject_or_channel.clone() },
+            is_group: !asked.is_direct_one_on_one,
+        }
+    }
+    let to: Vec<str> = []
+    for recipient in asked.reply_to { to.push(recipient.email.clone()) }
+    if to.is_empty() { to.push(asked.sender.email.clone()) }
+    .OutlookReply {
+        message_id: asked.message_id.clone(), conversation_id: batch.conversation_id.clone(),
+        to, cc: [], subject: asked.subject_or_channel.clone(), reply_all: false,
+    }
+}
+
+fn resolve_target(choice: SynthesizedTarget, batch: domain.Batch, message_id: str, organization: str) -> domain.Target {
+    match choice {
+        .Reply => reply_target(batch, message_id),
+        .AdoPrComment { project, repo_id, pr_id, file_path, line } =>
+            .AdoPrComment { organization: organization.clone(), project: project.clone(), repo_id: repo_id.clone(), pr_id, file_path: file_path.clone(), line },
+        .AdoWorkItemComment { project, work_item_id, title } =>
+            .AdoWorkItemComment { organization: organization.clone(), project: project.clone(), work_item_id, title: title.clone() },
+    }
+}
+
+/// Monitor only keeps the researched reply as text to copy and leaves nothing to send.
+fn suggest_only(mut card: domain.Card) {
+    for action in card.actions {
+        if !action.target.is_ado() && action.current_draft.trim().len() > 0 {
+            card.suggested_reply = .Some(action.current_draft.trim().clone())
+        }
+    }
+    card.actions = []
+}
+
+fn synthesize(mut card: domain.Card, batch: domain.Batch, organization: str, reports: Vec<domain.SpecialistReport>, payload: Synthesis) {
+    card.summary = payload.summary.clone()
+    card.out_of_scope_note = payload.out_of_scope_note.clone()
+    // Triage suggested a task before anything was looked up.
+    if payload.suggested_task is .Some(task) && !task.trim().is_empty() { card.suggested_task = .Some(task.trim().clone()) }
+    for link in payload.evidence {
+        if !card.evidence.any({ e => e.url == link.url }) { card.evidence.push(link.clone()) }
+    }
+    let outside: Vec<u64> = []
+    for report in reports {
+        for verdict in report.scope_verdicts {
+            if !verdict.in_scope { outside.push(verdict.work_item_id) }
+        }
+    }
+    // Leave the first reply until last. ADO Actions retain their relative order.
+    let reply: Option<domain.Action> = .None
+    for i in 0..payload.actions.len() {
+        let proposal = payload.actions[i]
+        if proposal.target is .AdoWorkItemComment { work_item_id, .. } && outside.contains(work_item_id) { continue }
+        let action = domain.Action {
+            id: "${card.id}-action-${card.verification_rounds}-$i", sort_order: card.actions.len().to_u32(),
+            enabled: proposal.enabled, target: resolve_target(proposal.target, batch, card.message_id, organization),
+            initial_draft: proposal.draft_body.clone(), current_draft: proposal.draft_body.clone(),
+        }
+        if action.target.is_ado() {
+            card.actions.push(action)
+        } else if reply is .None {
+            reply = .Some(action)
+        }
+    }
+    if reply is .Some(action) {
+        card.actions.push(domain.Action { sort_order: card.actions.len().to_u32(), ..action.clone() })
+    }
+}

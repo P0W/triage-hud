@@ -1,0 +1,299 @@
+namespace store;
+
+priv const HOUR_NS: i64 = 3_600_000_000_000
+
+priv fn urgency_rank(u: domain.Urgency) -> i64 {
+    match u { .Low => 0, .Medium => 1, .High => 2 }
+}
+
+priv fn urgency_from_rank(rank: i64) -> domain.Urgency {
+    match rank { 0 => .Low, 2 => .High, _ => .Medium }
+}
+
+priv fn load_card(mut d: bsqlite.Database, card_id: str) -> Option<domain.Card> needs { std.sys.Fs } fails { domain.AppError } {
+    let rows = select(mut d, "SELECT revision, created_at, updated_at, status, urgency, snooze_until, body FROM cards WHERE id = ?1", [text(card_id)])?
+    if rows.len() == 0 { return .None }
+    let body: CardRow = parse(str_at(rows, 0, 6))?
+    let intents: Vec<domain.AdoIntent> = []
+    for name in body.ado_intents {
+        match domain.AdoIntent.from_name(name) {
+            .Some(i) => { intents.push(i) },
+            .None => {},
+        }
+    }
+    let evidence: Vec<domain.Evidence> = []
+    for e in body.evidence {
+        evidence.push(domain.Evidence { kind: domain.EvidenceKind.from_name(e.kind), label: e.label.clone(), url: e.url.clone(), snippet: e.snippet.clone() })
+    }
+    .Some(domain.Card {
+        id: card_id.clone(),
+        revision: int_at(rows, 0, 0).to_u64(),
+        created_at: time_at(rows, 0, 1),
+        updated_at: time_at(rows, 0, 2),
+        source: source_from(body.source),
+        conversation_id: body.conversation_id.clone(),
+        message_id: body.message_id.clone(),
+        sender_name: body.sender_name.clone(),
+        sender_email: body.sender_email.clone(),
+        context_label: body.context_label.clone(),
+        original_snippet: body.original_snippet.clone(),
+        summary: body.summary.clone(),
+        urgency: urgency_from_rank(int_at(rows, 0, 4)),
+        confidence: domain.Confidence.from_name(body.confidence),
+        verifier_summary: body.verifier_summary.clone(),
+        verification_rounds: body.verification_rounds,
+        ado_intents: intents,
+        evidence,
+        out_of_scope_note: body.out_of_scope_note.clone(),
+        suggested_reply: body.suggested_reply.clone(),
+        suggested_task: body.suggested_task.clone(),
+        status: domain.CardStatus.from_name(str_at(rows, 0, 3)),
+        snooze_until: opt_time(rows, 0, 5),
+        actions: load_actions(mut d, card_id)?,
+        traces: load_traces(mut d, card_id)?,
+        sources: load_sources(mut d, card_id)?,
+    })
+}
+
+priv fn existing_card(mut d: bsqlite.Database, card_id: str) -> domain.Card needs { std.sys.Fs } fails { domain.AppError } {
+    match load_card(mut d, card_id)? {
+        .Some(c) => c,
+        .None => fail domain.AppError.CardNotFound(card_id.clone()),
+    }
+}
+
+priv fn load_actions(mut d: bsqlite.Database, card_id: str) -> Vec<domain.Action> needs { std.sys.Fs } fails { domain.AppError } {
+    let rows = select(mut d, "SELECT id, sort_order, enabled, target, initial_draft, current_draft, status, remote_result_id, error_message, executed_at, unticked_by_app
+        FROM actions WHERE card_id = ?1 ORDER BY sort_order, rowid", [text(card_id)])?
+    let out: Vec<domain.Action> = []
+    for i in 0..rows.len() {
+        out.push(domain.Action {
+            id: str_at(rows, i, 0),
+            sort_order: int_at(rows, i, 1).to_u32(),
+            enabled: int_at(rows, i, 2) == 1,
+            target: target_from(str_at(rows, i, 3))?,
+            initial_draft: str_at(rows, i, 4),
+            current_draft: str_at(rows, i, 5),
+            status: domain.ActionStatus.from_name(str_at(rows, i, 6)),
+            remote_result_id: opt_str(rows, i, 7),
+            error_message: opt_str(rows, i, 8),
+            executed_at: opt_time(rows, i, 9),
+            unticked_by_app: int_at(rows, i, 10) == 1,
+        })
+    }
+    out
+}
+
+priv fn load_traces(mut d: bsqlite.Database, card_id: str) -> Vec<domain.Trace> needs { std.sys.Fs } fails { domain.AppError } {
+    let rows = select(mut d, "SELECT body FROM traces WHERE card_id = ?1 ORDER BY seq", [text(card_id)])?
+    let out: Vec<domain.Trace> = []
+    for i in 0..rows.len() { out.push(trace_from(str_at(rows, i, 0))?) }
+    out
+}
+
+priv fn load_sources(mut d: bsqlite.Database, card_id: str) -> Vec<domain.SourceRecord> needs { std.sys.Fs } fails { domain.AppError } {
+    let rows = select(mut d, "SELECT source, conversation_id, message_id, received_at, thread_root_id FROM card_sources WHERE card_id = ?1 ORDER BY seq", [text(card_id)])?
+    let out: Vec<domain.SourceRecord> = []
+    for i in 0..rows.len() {
+        out.push(domain.SourceRecord {
+            source: source_from(str_at(rows, i, 0)), conversation_id: str_at(rows, i, 1), message_id: str_at(rows, i, 2),
+            received_at: time_at(rows, i, 3), thread_root_id: opt_str(rows, i, 4),
+        })
+    }
+    out
+}
+
+priv fn insert_action(mut d: bsqlite.Database, card_id: str, a: domain.Action) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let _ = run(mut d, "INSERT INTO actions (id, card_id, sort_order, enabled, target, initial_draft, current_draft, status, remote_result_id, error_message, executed_at, unticked_by_app)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        [text(a.id), text(card_id), int(a.sort_order.to_i64()), flag(a.enabled), text(target_json(a.target)), text(a.initial_draft),
+         text(a.current_draft), text(a.status.name()), maybe_text(a.remote_result_id), maybe_text(a.error_message),
+         maybe_time(a.executed_at), flag(a.unticked_by_app)])?
+}
+
+priv fn insert_trace(mut d: bsqlite.Database, card_id: str, seq: u64, t: domain.Trace) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let _ = run(mut d, "INSERT INTO traces (card_id, seq, body) VALUES (?1, ?2, ?3)", [text(card_id), int(seq.to_i64()), text(trace_json(t))])?
+}
+
+priv fn insert_source(mut d: bsqlite.Database, card_id: str, seq: u64, s: domain.SourceRecord) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let _ = run(mut d, "INSERT INTO card_sources (card_id, seq, source, conversation_id, message_id, received_at, thread_root_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        [text(card_id), int(seq.to_i64()), text(s.source.name()), text(s.conversation_id), text(s.message_id), time(s.received_at), maybe_text(s.thread_root_id)])?
+}
+
+priv fn index_card(mut d: bsqlite.Database, c: domain.Card) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let body: str = ""
+    for part in [c.summary.clone(), c.original_snippet.clone(), c.context_label.clone(), c.sender_email.clone(), c.verifier_summary.clone(),
+                 c.suggested_reply.clone() ?? "", c.suggested_task.clone() ?? ""] {
+        body.push(part)
+        body.push("\n")
+    }
+    for e in c.evidence {
+        body.push(e.label)
+        body.push("\n")
+    }
+    for a in c.actions {
+        body.push(a.current_draft)
+        body.push("\n")
+    }
+    put_doc(mut d, "card", "", c.id, .Some(c.id.clone()), "${c.sender_name}: ${c.summary}", body, c.created_at)?
+}
+
+priv fn insert_card_op(mut d: bsqlite.Database, c: domain.Card) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    begin(mut d)?
+    errdefer rollback(mut d)
+    let _ = run(mut d, "INSERT INTO cards (id, revision, created_at, updated_at, status, urgency, snooze_until, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        [text(c.id), int(c.revision.to_i64()), time(c.created_at), time(c.updated_at), text(c.status.name()),
+         int(urgency_rank(c.urgency)), maybe_time(c.snooze_until), text(card_json(c))])?
+    for a in c.actions { insert_action(mut d, c.id, a)? }
+    for i in 0..c.traces.len() { insert_trace(mut d, c.id, i, c.traces[i].clone())? }
+    for i in 0..c.sources.len() {
+        let s = c.sources[i].clone()
+        insert_source(mut d, c.id, i, s)?
+        finish_source(mut d, s, c.created_at)?
+    }
+    index_card(mut d, c)?
+    commit(mut d)?
+}
+
+/// Marks a Card's Message as dealt with, whether or not it was ever queued.
+priv fn finish_source(mut d: bsqlite.Database, s: domain.SourceRecord, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let _ = run(mut d, "INSERT INTO messages (source, message_id, conversation_id, sender_name, sender_email, subject, snippet, received_at, outcome, reason, processed_at)
+        VALUES (?1, ?2, ?3, '', '', '', '', ?4, ?5, NULL, ?6)
+        ON CONFLICT (source, conversation_id, message_id) DO UPDATE SET outcome = excluded.outcome, reason = NULL, processed_at = excluded.processed_at",
+        [text(s.source.name()), text(s.message_id), text(s.conversation_id), time(s.received_at), text(domain.MessageOutcome.CardCreated.name()), time(now)])?
+    let _ = run(mut d, "DELETE FROM pending WHERE source = ?1 AND conversation_id = ?2 AND message_id = ?3",
+        [text(s.source.name()), text(s.conversation_id), text(s.message_id)])?
+}
+
+priv fn cards_where(mut d: bsqlite.Database, statuses: str) -> Vec<domain.Card> needs { std.sys.Fs } fails { domain.AppError } {
+    let ids = first_column(select(mut d, "SELECT id FROM cards WHERE status IN (${statuses}) ORDER BY urgency DESC, created_at DESC, id", [])?)
+    let out: Vec<domain.Card> = []
+    for id in ids { out.push(existing_card(mut d, id)?) }
+    out
+}
+
+priv fn card_state(mut d: bsqlite.Database, card_id: str) -> (domain.CardStatus, u64) needs { std.sys.Fs } fails { domain.AppError } {
+    let rows = select(mut d, "SELECT status, revision FROM cards WHERE id = ?1", [text(card_id)])?
+    if rows.len() == 0 { fail domain.AppError.CardNotFound(card_id.clone()) }
+    (domain.CardStatus.from_name(str_at(rows, 0, 0)), int_at(rows, 0, 1).to_u64())
+}
+
+priv fn expect_revision(card_id: str, expected: u64, actual: u64) -> () fails { domain.AppError } {
+    if actual != expected { fail domain.AppError.StaleRevision { card_id: card_id.clone(), expected, actual } }
+}
+
+priv fn bump_revision(mut d: bsqlite.Database, card_id: str, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let _ = run(mut d, "UPDATE cards SET revision = revision + 1, updated_at = ?2 WHERE id = ?1", [text(card_id), time(now)])?
+}
+
+priv fn set_status(mut d: bsqlite.Database, card_id: str, status: domain.CardStatus, snooze_until: Option<std.time.Timestamp>, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let changed = run(mut d, "UPDATE cards SET status = ?2, snooze_until = ?3, updated_at = ?4, claimed_revision = NULL WHERE id = ?1",
+        [text(card_id), text(status.name()), maybe_time(snooze_until), time(now)])?
+    if changed == 0 { fail domain.AppError.CardNotFound(card_id.clone()) }
+}
+
+priv fn transition_op(mut d: bsqlite.Database, card_id: str, from: domain.CardStatus, to: domain.CardStatus, now: std.time.Timestamp) -> bool needs { std.sys.Fs } fails { domain.AppError } {
+    run(mut d, "UPDATE cards SET status = ?3, snooze_until = NULL, updated_at = ?4, claimed_revision = NULL WHERE id = ?1 AND status = ?2",
+        [text(card_id), text(from.name()), text(to.name()), time(now)])? == 1
+}
+
+priv fn claim_op(mut d: bsqlite.Database, card_id: str, revision: u64, now: std.time.Timestamp) -> domain.CardStatus needs { std.sys.Fs } fails { domain.AppError } {
+    begin(mut d)?
+    errdefer rollback(mut d)
+    let (status, actual) = card_state(mut d, card_id)?
+    match status {
+        .Queued | .Presented | .PartiallyExecuted => {},
+        .Snoozed | .Executing | .Executed | .Dismissed | .Expired => fail domain.AppError.CardBusy,
+    }
+    expect_revision(card_id, revision, actual)?
+    set_status(mut d, card_id, .Executing, .None, now)?
+    // Kept apart from `revision`, which every delivery under this claim moves on.
+    let _ = run(mut d, "UPDATE cards SET claimed_revision = ?2 WHERE id = ?1", [text(card_id), int(revision.to_i64())])?
+    commit(mut d)?
+    status
+}
+
+/// Dismiss or snooze: never while sending or once sent.
+priv fn put_away_op(mut d: bsqlite.Database, card_id: str, to: domain.CardStatus, until: Option<std.time.Timestamp>, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    begin(mut d)?
+    errdefer rollback(mut d)
+    let (status, _) = card_state(mut d, card_id)?
+    if status == domain.CardStatus.Executing || status == domain.CardStatus.Executed { fail domain.AppError.CardBusy }
+    set_status(mut d, card_id, to, until, now)?
+    commit(mut d)?
+}
+
+priv fn wake_op(mut d: bsqlite.Database, now: std.time.Timestamp) -> u64 needs { std.sys.Fs } fails { domain.AppError } {
+    run(mut d, "UPDATE cards SET status = 'queued', snooze_until = NULL, updated_at = ?1
+        WHERE status = 'snoozed' AND snooze_until IS NOT NULL AND snooze_until <= ?1", [time(now)])?
+}
+
+priv fn expire_op(mut d: bsqlite.Database, max_age_hours: u64, now: std.time.Timestamp) -> u64 needs { std.sys.Fs } fails { domain.AppError } {
+    let cutoff = now.ns - lesser(max_age_hours, 1_000_000).to_i64() * HOUR_NS
+    run(mut d, "UPDATE cards SET status = 'expired', snooze_until = NULL, updated_at = ?1
+        WHERE status IN ('queued', 'presented', 'snoozed', 'partially_executed') AND updated_at < ?2", [time(now), int(cutoff)])?
+}
+
+priv fn reopen_op(mut d: bsqlite.Database, card_id: str, revision: u64, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    begin(mut d)?
+    errdefer rollback(mut d)
+    let (status, actual) = card_state(mut d, card_id)?
+    if status != domain.CardStatus.Expired { fail domain.AppError.CardBusy }
+    expect_revision(card_id, revision, actual)?
+    let touched = int_at(select(mut d, "SELECT COUNT(*) FROM actions WHERE card_id = ?1 AND status <> 'pending'", [text(card_id)])?, 0, 0) > 0
+    let next: domain.CardStatus = if touched { .PartiallyExecuted } else { .Queued }
+    set_status(mut d, card_id, next, .None, now)?
+    bump_revision(mut d, card_id, now)?
+    commit(mut d)?
+}
+
+/// Adds one Action to a Card the user is looking at.
+priv fn add_action_op(mut d: bsqlite.Database, card_id: str, revision: u64, action: domain.Action, now: std.time.Timestamp) -> u64 needs { std.sys.Fs } fails { domain.AppError } {
+    begin(mut d)?
+    errdefer rollback(mut d)
+    let card = existing_card(mut d, card_id)?
+    if card.status == domain.CardStatus.Executing { fail domain.AppError.CardBusy }
+    expect_revision(card_id, revision, card.revision)?
+    insert_action(mut d, card_id, action)?
+    bump_revision(mut d, card_id, now)?
+    index_card(mut d, existing_card(mut d, card_id)?)?
+    commit(mut d)?
+    revision + 1
+}
+
+/// `enabled` is `.None` for a Refine result, which changes only the text.
+priv fn edit_draft_op(mut d: bsqlite.Database, card_id: str, revision: u64, action_id: str, draft: str, enabled: Option<bool>, now: std.time.Timestamp) -> u64 needs { std.sys.Fs } fails { domain.AppError } {
+    begin(mut d)?
+    errdefer rollback(mut d)
+    let card = existing_card(mut d, card_id)?
+    if card.status == domain.CardStatus.Executing { fail domain.AppError.CardBusy }
+    expect_revision(card_id, revision, card.revision)?
+    let index: Option<u64> = .None
+    for i in 0..card.actions.len() {
+        if card.actions[i].id == action_id && card.actions[i].status != domain.ActionStatus.Sent { index = .Some(i) }
+    }
+    let i = match index {
+        .Some(i) => i,
+        .None => fail domain.AppError.ActionNotFound(action_id.clone()),
+    }
+    let action = card.actions[i].clone()
+    let tick = enabled ?? action.enabled
+    if action.current_draft == draft && action.enabled == tick {
+        commit(mut d)?
+        return revision
+    }
+    // Only the user's own untick (of an enabled Action) releases Held replies.
+    let unticked_by_app = action.unticked_by_app && !tick && !action.enabled
+    let _ = run(mut d, "UPDATE actions SET current_draft = ?2, enabled = ?3, unticked_by_app = ?4 WHERE id = ?1",
+        [text(action_id), text(draft), flag(tick), flag(unticked_by_app)])?
+    bump_revision(mut d, card_id, now)?
+    index_card(mut d, existing_card(mut d, card_id)?)?
+    commit(mut d)?
+    revision + 1
+}
+
+priv fn latest_source_op(mut d: bsqlite.Database, card_id: str) -> std.time.Timestamp needs { std.sys.Fs } fails { domain.AppError } {
+    let rows = select(mut d, "SELECT COALESCE((SELECT MAX(received_at) FROM card_sources WHERE card_id = ?1), created_at) FROM cards WHERE id = ?1", [text(card_id)])?
+    if rows.len() == 0 { fail domain.AppError.CardNotFound(card_id.clone()) }
+    time_at(rows, 0, 0)
+}

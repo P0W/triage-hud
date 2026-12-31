@@ -1,0 +1,350 @@
+namespace engine;
+
+priv fn action_session(paths: Paths) -> Session {
+    Session {
+        paths: paths.clone(), settings_error: .None, first_run: false,
+        settings: domain.Settings { monitor_only: false, replies: domain.ReplySettings { review_in_app: false } },
+        style_md: "No emoji",
+        health: domain.DaemonHealth {
+            copilot_auth: domain.CopilotAuthStatus { account_login: .None, error_hint: .None },
+            last_poll_at: .None, last_error: .None,
+        },
+    }
+}
+
+priv fn chat_action() -> domain.Action {
+    domain.Action {
+        id: "chat", initial_draft: "Done", current_draft: "Done",
+        target: .TeamsReply { chat_or_channel_id: "chat-1", reply_to_message_id: .Some("m-2"), thread_root_id: .Some("m-1"), target_label: "Sam", is_group: false },
+    }
+}
+
+priv fn comment_action() -> domain.Action {
+    domain.Action {
+        id: "pr", sort_order: 1, initial_draft: "LGTM", current_draft: "LGTM",
+        target: .AdoPrComment { organization: "org", project: "p", repo_id: "r", pr_id: 9, file_path: .None, line: .None },
+    }
+}
+
+priv fn approve(revision: u64) -> api.Command {
+    .ExecuteActions { card_id: "c", revision, force_if_stale: false }
+}
+
+priv fn action_card() -> domain.Card needs { ports.Store } fails { domain.AppError } {
+    let .Some(c) = ports.Store.card("c")? else { fail domain.AppError.CardNotFound("c") }
+    c.clone()
+}
+
+priv fn run_pending(mut s: Session)
+    needs { ports.Store, ports.WorkIq, ports.Ado, ports.Copilot, std.sys.Clock } fails { domain.AppError }
+{
+    provide { fakes.Shell.Fake(std.sync.Shared.new_mutex(fakes.ShellState {})) } { run_pending_on(mut s)? }
+}
+
+priv fn run_pending_on(mut s: Session)
+    needs { ports.Store, ports.Shell, ports.WorkIq, ports.Ado, ports.Copilot, std.sys.Clock } fails { domain.AppError }
+{
+    while !s.action_jobs.is_empty() {
+        let job = s.action_jobs.remove(0) catch { std.NotFound => fail domain.AppError.Db("missing job") }
+        let _ = finish_action_job(mut s, run_action_job(job))?
+    }
+}
+
+priv fn calls_of(work: view std.sync.Shared<std.sync.Mutex<fakes.WorkIqState>>) -> Vec<str> {
+    work.with_mutex(|mut w: fakes.WorkIqState| -> Vec<str> { w.calls.clone() })
+}
+
+test "Reply answers the message the Card shows in its thread, even in Monitor only, and only once approved" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let paths = scratch()
+        let work = std.sync.Shared.new_mutex(fakes.WorkIqState {})
+        defer std.sync.Shared.release_mutex(move work)
+        provide {
+            store.Store.Sqlite(paths.database()), fakes.WorkIq.Fake(work.share()),
+            fakes.Ado.Fake(std.sync.Shared.new_mutex(fakes.AdoState {})),
+            fakes.Copilot.Fake(std.sync.Shared.new_mutex(fakes.CopilotState {})),
+        } {
+            let s = action_session(paths)
+            s.settings = domain.Settings { user: domain.UserSettings { display_name: "Alex", email: "alex@contoso.com" } }
+            s.settings.overlay.check_stale_before_send = false
+            ports.Store.insert_card(domain.Card {
+                suggested_reply: .Some(" On it \n"),
+                message_id: "m-9",
+                sources: [
+                    domain.SourceRecord { source: .Teams, conversation_id: "chat-1", message_id: "m-10", received_at: std.time.Timestamp { ns: 30 } },
+                    domain.SourceRecord { source: .Teams, conversation_id: "chat-1", message_id: "m-9", thread_root_id: .Some("m-7"), received_at: std.time.Timestamp { ns: 20 } },
+                    domain.SourceRecord { source: .Teams, conversation_id: "chat-1", message_id: "m-1", received_at: std.time.Timestamp { ns: 1 } },
+                ],
+                ..queued_card("c")
+            })?
+            let _ = handle_sending(mut s, .DraftReply { card_id: "c", revision: 1 })?
+            let card = action_card()?
+            assert card.revision == 2 && card.actions.len() == 1 && card.actions[0].current_draft == "On it" && !card.can_reply()
+            assert s.action_jobs.is_empty() && calls_of(work).is_empty()
+            let _ = handle_sending(mut s, approve(2))?
+            run_pending(mut s)?
+            assert calls_of(work) == ["send_teams_reply chat-1/m-7/m-9 On it"]
+            assert work.with_mutex(|mut w: fakes.WorkIqState| -> Vec<str> { w.captions.clone() }) == ["🤖 Drafted for Alex"]
+            assert action_card()?.status == .Executed
+        }
+        remove(paths)?
+    }
+}
+
+test "a Teams reply without the message it answers is not sent" {
+    let work = std.sync.Shared.new_mutex(fakes.WorkIqState {})
+    defer std.sync.Shared.release_mutex(move work)
+    provide { fakes.WorkIq.Fake(work.share()), fakes.Ado.Fake(std.sync.Shared.new_mutex(fakes.AdoState {})) } {
+        let lost = domain.Action {
+            target: .TeamsReply { chat_or_channel_id: "chat-1", reply_to_message_id: .None, thread_root_id: .None, target_label: "Sam", is_group: true },
+            ..chat_action()
+        }
+        assert (try dispatch(lost, "")) is .Err(_)
+    }
+    assert calls_of(work).is_empty()
+}
+
+test "with drafts first, mail and direct chats open for the user to send while the rest is sent here" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let paths = scratch()
+        let work = std.sync.Shared.new_mutex(fakes.WorkIqState {})
+        defer std.sync.Shared.release_mutex(move work)
+        let shell = std.sync.Shared.new_mutex(fakes.ShellState {})
+        defer std.sync.Shared.release_mutex(move shell)
+        provide {
+            store.Store.Sqlite(paths.database()), fakes.WorkIq.Fake(work.share()), fakes.Shell.Fake(shell.share()),
+            fakes.Ado.Fake(std.sync.Shared.new_mutex(fakes.AdoState {})),
+            fakes.Copilot.Fake(std.sync.Shared.new_mutex(fakes.CopilotState {})),
+        } {
+            let s = action_session(paths)
+            s.settings.replies = domain.ReplySettings { caption: "By AI" }
+            let mail = domain.Action {
+                id: "mail", sort_order: 2, initial_draft: "Yes", current_draft: "Yes",
+                target: .OutlookReply { message_id: "m", conversation_id: "thread", to: [], cc: [], subject: "Re", reply_all: true },
+            }
+            let direct = domain.Action {
+                target: .TeamsReply { chat_or_channel_id: "19:a_b@unq.gbl.spaces", reply_to_message_id: .Some("5"), thread_root_id: .None, target_label: "Sam", is_group: false },
+                ..chat_action()
+            }
+            ports.Store.insert_card(domain.Card { actions: [mail.clone(), direct], ..queued_card("c") })?
+            let _ = handle_sending(mut s, approve(1))?
+            // Pressed twice before the drafts opened.
+            assert (try handle_sending(mut s, approve(1))) is .Err { error } && error.code() == "CARD_BUSY"
+            run_pending_on(mut s)?
+            assert calls_of(work) == ["draft_outlook_reply m Yes"]
+            let opened = shell.with_mutex(|mut w: fakes.ShellState| -> Vec<str> { w.opened.clone() })
+            assert opened.len() == 2 && opened[1] == "https://outlook.office.com/mail/drafts/m"
+            assert opened[0].starts_with("https://teams.microsoft.com/l/message/19%3Aa_b%40unq.gbl.spaces/5?context=")
+            assert shell.with_mutex(|mut w: fakes.ShellState| -> Vec<str> { w.clipboard.clone() }) == ["Done\n\n──────────\nBy AI"]
+            let waiting = action_card()?
+            assert waiting.status == .Queued && waiting.actions[0].status == .Pending && s.drafting.is_empty()
+            assert ports.Store.send_attempts("c")?.is_empty() && s.execution_report is .None
+
+            // A comment is sent from here first, and the Card stays open for the draft.
+            ports.Store.insert_card(domain.Card { actions: [domain.Action { id: "mail-2", ..mail.clone() }, comment_action()], ..queued_card("d") })?
+            let _ = handle_sending(mut s, .ExecuteActions { card_id: "d", revision: 1, force_if_stale: false })?
+            run_pending_on(mut s)?
+            assert ports.Store.card("d")? is .Some(d) && d.status == .PartiallyExecuted
+            assert calls_of(work).len() == 2 && s.notice is .Some(n) && n.code == "DRAFT_OPENED"
+        }
+        remove(paths)?
+    }
+}
+
+test "the signed-in user is suggested only while the work email is blank" {
+    let work = std.sync.Shared.new_mutex(fakes.WorkIqState { profile: domain.UserSettings { display_name: "Alex", email: "alex@contoso.com" } })
+    defer std.sync.Shared.release_mutex(move work)
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let paths = scratch()
+        provide {
+            store.Store.Sqlite(paths.database()), fakes.WorkIq.Fake(work.share()),
+            fakes.Ado.Fake(std.sync.Shared.new_mutex(fakes.AdoState {})),
+            fakes.Copilot.Fake(std.sync.Shared.new_mutex(fakes.CopilotState {})),
+        } {
+            let s = action_session(paths)
+            find_profile(mut s)
+            find_profile(mut s)
+            assert s.action_jobs.len() == 1
+            run_pending(mut s)?
+            assert s.profile is .Some(p) && p.email == "alex@contoso.com"
+            s.settings.user.email = "me@contoso.com"
+            find_profile(mut s)
+            assert s.action_jobs.is_empty()
+        }
+        remove(paths)?
+    }
+}
+
+test "approval sends the saved revision only, ADO first, and records ids and audit" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let paths = scratch()
+        let work = std.sync.Shared.new_mutex(fakes.WorkIqState {})
+        defer std.sync.Shared.release_mutex(move work)
+        provide {
+            store.Store.Sqlite(paths.database()), fakes.WorkIq.Fake(work.share()),
+            fakes.Ado.Fake(std.sync.Shared.new_mutex(fakes.AdoState {})),
+            fakes.Copilot.Fake(std.sync.Shared.new_mutex(fakes.CopilotState {})),
+        } {
+            let s = action_session(paths)
+            s.settings.overlay.check_stale_before_send = false
+            ports.Store.insert_card(domain.Card { actions: [chat_action(), comment_action()], ..queued_card("c") })?
+            s.settings.monitor_only = true
+            assert (try handle_sending(mut s, approve(1))) is .Err { error } && error == domain.AppError.MonitorOnly
+            s.settings.monitor_only = false
+            let _ = handle_sending(mut s, .UpdateDraft { card_id: "c", revision: 1, action_id: "chat", draft: " Done!\n", enabled: true })?
+            assert (try handle_sending(mut s, approve(1))) is .Err { error } && error.code() == "STALE_REVISION"
+            assert ports.Store.send_attempts("c")?.is_empty()
+            let _ = handle_sending(mut s, approve(2))?
+            assert (try handle_sending(mut s, approve(2))) is .Err { error } && error.code() == "CARD_BUSY"
+            let before = ports.Store.send_attempts("c")?
+            assert before.len() == 1 && before[0].action_id == "pr" && before[0].state == .Started
+            run_pending(mut s)?
+            assert s.execution_report is .Some(r) && r.card_status == .Executed && r.results[0].remote_result_id == .Some("comment-9")
+            assert action_card()?.status == .Executed
+            assert (try handle_sending(mut s, approve(2))) is .Err { error } && error.code() == "STALE_REVISION"
+            assert ports.Store.send_attempts("c")?.len() == 2
+            let sent = ports.Store.sent_records(.Teams)?
+            assert sent.len() == 1 && sent[0].conversation_key == "chat-1" && sent[0].text == " Done!\n"
+            let audit = ports.Store.query_audit(domain.AuditQuery { event_type: .Some("action_sent"), search: .None })?
+            assert audit.len() == 2 && audit[0].details_json.contains("\"editedByUser\":true")
+            assert work.with_mutex(|mut w: fakes.WorkIqState| -> Vec<str> { w.calls.clone() }) == ["send_teams_reply chat-1/m-1/m-2  Done!\n"]
+        }
+        remove(paths)?
+    }
+}
+
+test "each joined destination is checked against its own newest message before any write, and force is revision-bound" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let paths = scratch()
+        let work = std.sync.Shared.new_mutex(fakes.WorkIqState { replied_at: .Some(std.time.Timestamp { ns: 15 }) })
+        defer std.sync.Shared.release_mutex(move work)
+        provide {
+            store.Store.Sqlite(paths.database()), fakes.WorkIq.Fake(work.share()),
+            fakes.Ado.Fake(std.sync.Shared.new_mutex(fakes.AdoState {})),
+            fakes.Copilot.Fake(std.sync.Shared.new_mutex(fakes.CopilotState {})),
+        } {
+            let s = action_session(paths)
+            let mail = domain.Action {
+                id: "mail", sort_order: 2, initial_draft: "Yes", current_draft: "Yes",
+                target: .OutlookReply { message_id: "m", conversation_id: "thread", to: [], cc: [], subject: "Re", reply_all: true },
+            }
+            ports.Store.insert_card(domain.Card {
+                actions: [chat_action(), comment_action(), mail],
+                sources: [
+                    domain.SourceRecord { source: .Teams, conversation_id: "chat-1", message_id: "1", received_at: std.time.Timestamp { ns: 1 } },
+                    domain.SourceRecord { source: .Teams, conversation_id: "chat-1", message_id: "2", received_at: std.time.Timestamp { ns: 20 } },
+                    domain.SourceRecord { source: .Outlook, conversation_id: "thread", message_id: "m", received_at: std.time.Timestamp { ns: 10 } },
+                ],
+                ..queued_card("c")
+            })?
+            let _ = handle_sending(mut s, approve(1))?
+            run_pending(mut s)?
+            assert s.stale_warning is .Some(w) && w.check.is_stale && w.revision == 1
+            assert action_card()?.status == .Queued && ports.Store.send_attempts("c")?.is_empty()
+            assert ports.Store.query_audit(domain.AuditQuery { event_type: .None, search: .None })?[0].event_type == "stale_warning"
+            let force: api.Command = .ExecuteActions { card_id: "c", revision: 1, force_if_stale: true }
+            let _ = handle_sending(mut s, force)?
+            run_pending(mut s)?
+            assert s.stale_warning is .None && action_card()?.status == .Executed
+            assert (try handle_sending(mut s, force)) is .Err { error } && error.code() == "STALE_REVISION"
+            assert work.with_mutex(|mut w: fakes.WorkIqState| -> Vec<str> { w.calls.clone() }) ==
+                ["check_stale chat-1", "check_stale thread", "send_teams_reply chat-1/m-1/m-2 Done", "send_outlook_reply m Yes"]
+        }
+        remove(paths)?
+    }
+}
+
+test "unconfirmed ADO is unticked by the app and still holds replies until a deliberate user untick" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let paths = scratch()
+        let ado = std.sync.Shared.new_mutex(fakes.AdoState { failure: .Some(.McpUnconfirmed { server: "ado", detail: "offline" }) })
+        defer std.sync.Shared.release_mutex(move ado)
+        provide {
+            store.Store.Sqlite(paths.database()), fakes.Ado.Fake(ado.share()),
+            fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})),
+            fakes.Copilot.Fake(std.sync.Shared.new_mutex(fakes.CopilotState {})),
+        } {
+            let s = action_session(paths)
+            ports.Store.insert_card(domain.Card { actions: [chat_action(), comment_action()], ..queued_card("c") })?
+            let _ = handle_sending(mut s, approve(1))?
+            run_pending(mut s)?
+            let first = action_card()?
+            assert first.actions[0].status == .Held && first.actions[1].status == .Unconfirmed && first.actions[1].unticked_by_app
+            assert s.execution_report is .Some(r) && r.paused_comms_due_to_ado_failure && r.results[0].status == .Unconfirmed
+            let _ = handle_sending(mut s, approve(first.revision))?
+            run_pending(mut s)?
+            assert action_card()?.status == .PartiallyExecuted && ports.Store.send_attempts("c")?.len() == 1
+            for tick in [true, false] {
+                let _ = handle_sending(mut s, .UpdateDraft {
+                    card_id: "c", revision: action_card()?.revision, action_id: "pr", draft: "LGTM", enabled: tick,
+                })?
+            }
+            let _ = handle_sending(mut s, approve(action_card()?.revision))?
+            run_pending(mut s)?
+            assert action_card()?.status == .Executed
+            assert ado.with_mutex(|mut state: fakes.AdoState| -> u64 { state.calls.len() }) == 1
+            assert ports.Store.sent_records(.Teams)?.len() == 1
+        }
+        remove(paths)?
+    }
+}
+
+test "a crash either side of a write leaves no approval that can send it again" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        for after_write in [false, true] {
+            let paths = scratch()
+            let work = std.sync.Shared.new_mutex(fakes.WorkIqState {})
+            defer std.sync.Shared.release_mutex(move work)
+            provide {
+                store.Store.Sqlite(paths.database()), fakes.WorkIq.Fake(work.share()),
+                fakes.Ado.Fake(std.sync.Shared.new_mutex(fakes.AdoState {})),
+                fakes.Copilot.Fake(std.sync.Shared.new_mutex(fakes.CopilotState {})),
+            } {
+                let s = action_session(paths)
+                s.settings.overlay.check_stale_before_send = false
+                ports.Store.insert_card(domain.Card { actions: [chat_action()], ..queued_card("c") })?
+                let _ = handle_sending(mut s, approve(1))?
+                if after_write { let _ = run_action_job(s.action_jobs[0].clone()) }
+            }
+            provide { store.Store.Sqlite(paths.database()) } {
+                let s = action_session(paths)
+                ports.Store.recover_interrupted_work(std.sys.Clock.wall())?
+                assert action_card()?.actions[0].status == .Unconfirmed
+                assert (try handle_sending(mut s, approve(1))) is .Err { error } && error.code() == "STALE_REVISION"
+                let _ = handle_sending(mut s, approve(action_card()?.revision))?
+                assert s.action_jobs.is_empty() && ports.Store.send_attempts("c")?.len() == 1
+            }
+            assert work.with_mutex(|mut w: fakes.WorkIqState| -> bool { !w.calls.is_empty() }) == after_write
+            remove(paths)?
+        }
+    }
+}
+
+test "Refine records a trace but a late result cannot replace a newer edit or enable the action" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let paths = scratch()
+        let copilot = std.sync.Shared.new_mutex(fakes.CopilotState { replies: [
+            fakes.ScriptedReply { role: .Refine, text: "  Late " }, fakes.ScriptedReply { role: .Refine, text: "  Thanks " },
+        ] })
+        defer std.sync.Shared.release_mutex(move copilot)
+        provide {
+            store.Store.Sqlite(paths.database()), fakes.Copilot.Fake(copilot.share()),
+            fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})),
+            fakes.Ado.Fake(std.sync.Shared.new_mutex(fakes.AdoState {})),
+        } {
+            let s = action_session(paths)
+            ports.Store.insert_card(domain.Card { actions: [chat_action()], ..queued_card("c") })?
+            let _ = handle_sending(mut s, .RefineDraft { card_id: "c", action_id: "chat", revision: 1, instruction: "Shorter" })?
+            assert s.refining == ["chat"]
+            let _ = handle_sending(mut s, .UpdateDraft { card_id: "c", action_id: "chat", revision: 1, draft: "Mine", enabled: false })?
+            assert (try run_pending(mut s)) is .Err { error } && error.code() == "STALE_REVISION"
+            assert s.refining.is_empty() && action_card()?.actions[0].current_draft == "Mine"
+            let _ = handle_sending(mut s, .RefineDraft { card_id: "c", action_id: "chat", revision: 2, instruction: "Warmer" })?
+            run_pending(mut s)?
+            let c = action_card()?
+            assert c.traces.len() == 2 && c.traces[1].role == .Refine
+            assert c.actions[0].current_draft == "Thanks" && !c.actions[0].enabled
+        }
+        remove(paths)?
+    }
+}

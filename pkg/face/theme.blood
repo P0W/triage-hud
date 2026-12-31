@@ -1,0 +1,105 @@
+namespace face;
+
+priv const BASE: u32 = 0x0B0D12u32
+priv const BASE_TOP: u32 = 0x141826u32
+priv const SURFACE_HI: u32 = 0x1C2130u32
+priv const WHITE: u32 = 0xFFFFFFu32
+priv const TEXT: u32 = 0xEDEFF5u32
+priv const SOFT: u32 = 0xC3C8D6u32
+priv const MUTED: u32 = 0x8A91A6u32
+priv const FAINT: u32 = 0x5E657Au32
+
+priv const HIGH: u32 = 0xFF6B6Bu32
+priv const MEDIUM: u32 = 0xFFB454u32
+priv const LOW: u32 = 0x6EA8FEu32
+priv const OK: u32 = 0x5FD39Au32
+priv const VIOLET: u32 = 0xA78BFAu32
+priv const CYAN: u32 = 0x4FD1E0u32
+
+priv fn urgency_hex(u: domain.Urgency) -> u32 {
+    match u {
+        .High => HIGH,
+        .Medium => MEDIUM,
+        .Low => LOW,
+    }
+}
+
+priv fn solid(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// The GPU blends in linear light, so alphas are converted to look as written in sRGB.
+priv fn tint(hex: u32, alpha: f32) -> ui.Color {
+    let linear = if alpha <= 0.04045 { alpha / 12.92 } else { std.f32.pow((alpha + 0.055) / 1.055, 2.4) }
+    ui.Color.from_rgb(hex, linear)
+}
+
+priv fn paint(hex: u32) -> Option<ui.Color> { .Some(solid(hex)) }
+
+priv fn wash(hex: u32, alpha: f32) -> Option<ui.Color> { .Some(tint(hex, alpha)) }
+
+priv fn font(size: f32) -> ui.Font { ui.Font { size_pt: size } }
+
+priv fn medium(size: f32) -> ui.Font { ui.Font { size_pt: size, face: 1u8 } }
+
+priv fn strong(size: f32) -> ui.Font { ui.Font { size_pt: size, face: 2u8 } }
+
+priv fn mono(size: f32) -> ui.Font { ui.Font { size_pt: size, face: 4u8 } }
+
+priv fn ink(mut v: ui.View<Msg>, hex: u32, f: ui.Font) -> ui.StyleId {
+    v.style(ui.Style { color: paint(hex), font: f })
+}
+
+priv fn insets(x: f32, y: f32) -> ui.Insets { ui.Insets { left: x, top: y, right: x, bottom: y } }
+
+/// A translucent layer over the dark base.
+priv fn layer(mut v: ui.View<Msg>, alpha: f32, edge: f32, radius: f32, pad: ui.Insets) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: wash(WHITE, alpha),
+        border: wash(WHITE, edge),
+        border_w: 1.0,
+        radius,
+        pad,
+    })
+}
+
+/// A layer washed with an accent colour.
+priv fn accent_layer(mut v: ui.View<Msg>, hex: u32, radius: f32, pad: ui.Insets) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: wash(hex, 0.10),
+        border: wash(hex, 0.34),
+        border_w: 1.0,
+        radius,
+        pad,
+    })
+}
+
+@derive(Copy)
+priv enum ButtonTone {
+    Plain
+    Quiet
+    Accent(u32)
+    Ghost(u32)
+}
+
+priv fn button_style(mut v: ui.View<Msg>, tone: ButtonTone, enabled: bool) -> ui.StyleId {
+    let (bg, hover, pressed, color, edge) = if !enabled {
+        (tint(WHITE, 0.04), tint(WHITE, 0.04), tint(WHITE, 0.04), MUTED, tint(WHITE, 0.08))
+    } else {
+        match tone {
+            .Plain => (tint(WHITE, 0.07), tint(WHITE, 0.12), tint(WHITE, 0.16), TEXT, tint(WHITE, 0.10)),
+            .Quiet => (tint(WHITE, 0.0), tint(WHITE, 0.08), tint(WHITE, 0.12), SOFT, tint(WHITE, 0.0)),
+            .Accent(hex) => (solid(hex), tint(hex, 0.86), tint(hex, 0.72), BASE, tint(hex, 0.0)),
+            .Ghost(hex) => (tint(hex, 0.10), tint(hex, 0.18), tint(hex, 0.24), hex, tint(hex, 0.30)),
+        }
+    }
+    v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(pressed),
+        color: wash(color, 1.0),
+        border: .Some(edge),
+        border_w: 1.0,
+        radius: 8.0,
+        font: medium(12.0),
+        pad: insets(10.0, 5.0),
+    })
+}

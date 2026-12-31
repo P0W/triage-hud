@@ -1,0 +1,224 @@
+namespace face;
+
+priv fn specialist_look(state: domain.SpecialistState) -> (str, u32) {
+    match state {
+        .Waiting => ("Waiting", FAINT),
+        .Running => ("Working", VIOLET),
+        .Succeeded => ("Done", OK),
+        .Failed => ("Failed", HIGH),
+        .TimedOut => ("Timed out", MEDIUM),
+    }
+}
+
+priv fn verdict_look(v: domain.Verdict) -> (str, u32) {
+    match v {
+        .Approved => ("APPROVED", OK),
+        .NeedsRevision => ("REVISING", MEDIUM),
+        .NeedsMoreResearch => ("MORE RESEARCH", CYAN),
+    }
+}
+
+priv fn live(s: State, u: api.Update, mut v: ui.View<Msg>) {
+    let investigations = u.progress.investigations
+    v.row("live-head", ui.Box { gap: 8.0, align: .Center }) { v =>
+        let title = ink(mut v, TEXT, strong(13.0))
+        v.text("title", "Live investigations", title)
+        let count = ink(mut v, MUTED, font(11.0))
+        let n = u.progress.active_specialists()
+        v.text_box("count", "$n specialists working", .Fill, .Hug, count)
+        act_button(mut v, "back", "Back", .Quiet, true, .Show(.Home))
+    }
+    if investigations.is_empty() {
+        v.col("idle", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { v =>
+            icon(mut v, "icon", "sparkles", 28.0, FAINT)
+            let title = ink(mut v, SOFT, medium(13.0))
+            v.text("title", "No investigations running", title)
+            let muted = ink(mut v, MUTED, font(11.5))
+            v.text("hint", "New messages are investigated here as they arrive.", muted)
+        }
+        return
+    }
+    let still = s.reduced_motion()
+    let lane_w = std.f32.max(panel_width(s) - 300.0, 60.0)
+    v.scroll("live", ui.Box { h: .Fill, gap: 8.0 }) { v =>
+        for i in 0..investigations.len() {
+            investigation(investigations[i], i, lane_w, still, mut v)
+        }
+    }
+}
+
+priv fn investigation(it: domain.InvestigationView, i: u64, lane_w: f32, still: bool, mut v: ui.View<Msg>) {
+    let frame = layer(mut v, 0.045, 0.09, 13.0, insets(12.0, 11.0))
+    v.col_ix(i, ui.Box { style: frame, gap: 8.0 }) { v =>
+        let done = finished(it)
+        let total = it.specialists.len()
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { v =>
+            progress_ring(mut v, done, total, still)
+            v.col("names", ui.Box { w: .Fill, gap: 2.0 }) { v =>
+                let name = ink(mut v, TEXT, strong(12.5))
+                v.text_box("label", it.label, .Fill, .Hug, name)
+                let meta = ink(mut v, MUTED, font(11.0))
+                v.text_box("meta", "${if it.source == .Teams { "Teams" } else { "Outlook" }} · round ${it.round} · $done of $total done", .Fill, .Hug, meta)
+            }
+            if it.verdict is .Some(verdict) {
+                let (label, hex) = verdict_look(verdict)
+                chip(mut v, "verdict", label, hex)
+            }
+        }
+        for k in 0..it.specialists.len() {
+            let sp = it.specialists[k]
+            let (label, hex) = specialist_look(sp.state)
+            v.row_ix(k, ui.Box { gap: 9.0, align: .Center, h: .Fixed { pt: 20.0 } }) { v =>
+                spinner(mut v, sp.state == .Running, hex, still)
+                let role = ink(mut v, if sp.state == .Waiting { MUTED } else { SOFT }, medium(11.5))
+                v.text_box("role", role_label(sp.role.name()), .Fixed { pt: 130.0 }, .Hug, role)
+                lane(mut v, sp.state, hex, lane_w, still)
+                let state = ink(mut v, hex, font(11.0))
+                v.text_box("state", label, .Fixed { pt: 64.0 }, .Hug, state)
+            }
+        }
+    }
+}
+
+priv fn finished(it: domain.InvestigationView) -> u64 {
+    let n: u64 = 0
+    for s in it.specialists {
+        if s.state != .Waiting && s.state != .Running { n += 1 }
+    }
+    n
+}
+
+priv fn role_label(name: str) -> str {
+    let plain = std.text.replace(name, "_", " ")
+    if plain.len == 0 { return plain }
+    if plain.starts_with("pr ") { return "PR ${slice_of(plain, 3, plain.len)}" }
+    "${first_letter(plain)}${slice_of(plain, 1, plain.len)}"
+}
+
+priv fn progress_ring(mut v: ui.View<Msg>, done: u64, total: u64, still: bool) {
+    let level = if total == 0 { 0.0 } else { done.to_f32() / total.to_f32() }
+    let level = if still { level } else { v.spring("level", level, motion.SETTLE) }
+    v.canvas("ring", ui.Size { w: 30.0, h: 30.0 }) { c, _ =>
+        let center = ui.canvas.Pt.new(15.0, 15.0)
+        c.arc(center, 12.0, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 3.0, ink: tint(WHITE, 0.09) })
+        if level > 0.0 {
+            c.arc(center, 12.0, -1.5708, -1.5708 + 6.2832 * ui.clamp01(level), ui.canvas.StrokeStyle { width: 3.0, ink: solid(VIOLET) })
+        }
+    }
+}
+
+/// A turning arc while working; a still dot otherwise.
+priv fn spinner(mut v: ui.View<Msg>, running: bool, hex: u32, still: bool) {
+    v.canvas("state-dot", ui.Size { w: 14.0, h: 14.0 }) { c, _ =>
+        let center = ui.canvas.Pt.new(7.0, 7.0)
+        if running {
+            let drift: ui.canvas.Drift = if still { .Still } else { .Spin { rad_per_s: 4.0 } }
+            c.arc(center, 5.0, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 2.0, ink: tint(hex, 0.2) })
+            c.arc(center, 5.0, 0.0, 2.1, ui.canvas.StrokeStyle { width: 2.0, ink: solid(hex), drift })
+        } else {
+            disc(mut c, center, 4.0, solid(hex))
+        }
+    }
+}
+
+/// The specialist's progress lane: full when done, pulsing along while working.
+priv fn lane(mut v: ui.View<Msg>, state: domain.SpecialistState, hex: u32, width: f32, still: bool) {
+    v.col("lane", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, justify: .Center }) { v =>
+        v.canvas("track", ui.Size { w: width, h: 6.0 }) { c, _ =>
+            let a = ui.canvas.Pt.new(2.0, 3.0)
+            let b = ui.canvas.Pt.new(width - 2.0, 3.0)
+            c.line(a, b, ui.canvas.StrokeStyle { width: 3.0, ink: tint(WHITE, 0.08) })
+            match state {
+                .Waiting => {},
+                .Running => {
+                    let drift: ui.canvas.Drift = if still { .Still } else { .Slide { period_ns: 1_400_000_000 } }
+                    c.line(a, b, ui.canvas.StrokeStyle { width: 3.0, ink: solid(hex), s0: 0.0, s1: 0.45, drift })
+                },
+                _ => c.line(a, b, ui.canvas.StrokeStyle { width: 3.0, ink: tint(hex, 0.75) }),
+            }
+        }
+    }
+}
+
+priv fn hit_kind_label(k: domain.HitKind) -> str {
+    match k {
+        .Card => "CARDS",
+        .Message => "MESSAGES",
+        .Audit => "AUDIT LOG",
+    }
+}
+
+priv fn search_screen(s: State, u: api.Update, mut v: ui.View<Msg>) {
+    let look = EditorLook { accent: LOW, focused: s.focus == .Search, placeholder: "Search cards, messages and the audit log…", size: 13.0 }
+    editor_box(mut v, "search-box", .SearchField, s.search, panel_width(s) - 56.0, look, s.dragging)
+    let hits = ordered_hits(u)
+    let query = s.search.text.trim()
+    if query.len == 0 {
+        note(mut v, "Type to search your history.")
+        return
+    }
+    if u.search_query.trim() != query {
+        note(mut v, "Searching…")
+        return
+    }
+    if hits.is_empty() {
+        note(mut v, "Nothing found for “$query”.")
+        return
+    }
+    v.scroll("results", ui.Box { h: .Fill, gap: 5.0 }) { v =>
+        let group: Option<domain.HitKind> = .None
+        let first = if s.hit_ix > 3 { s.hit_ix - 3 } else { 0 }
+        if first > 0 {
+            let more = ink(mut v, FAINT, font(10.5))
+            v.text("above", "↑ $first more", more)
+        }
+        for i in first..hits.len() {
+            let h = hits[i].clone()
+            if group != .Some(h.kind) {
+                group = .Some(h.kind)
+                let style = ink(mut v, FAINT, strong(9.5))
+                v.row_ix(i + 10000, ui.Box {}) { v => v.text("group", hit_kind_label(h.kind), style) }
+            }
+            hit_row(s, u, h, i, mut v)
+        }
+    }
+}
+
+priv fn note(mut v: ui.View<Msg>, text: str) {
+    v.col("note", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+        let style = ink(mut v, MUTED, font(12.0))
+        v.text("text", text, style)
+    }
+}
+
+priv fn hit_row(s: State, u: api.Update, h: domain.SearchHit, i: u64, mut v: ui.View<Msg>) {
+    let on = i == s.hit_ix
+    let frame = v.style(ui.Style {
+        bg: wash(if on { LOW } else { WHITE }, if on { 0.12 } else { 0.03 }),
+        hover_bg: wash(WHITE, 0.08),
+        border: wash(if on { LOW } else { WHITE }, if on { 0.45 } else { 0.06 }),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: insets(10.0, 8.0),
+    })
+    let width = panel_width(s) - 60.0
+    let expired = match h.card_id {
+        .Some(id) => match history_card(u, id) {
+            .Some(c) => c.status == .Expired,
+            .None => false,
+        },
+        .None => false,
+    }
+    v.col("hit-${hit_key(h)}", ui.Box { style: frame, gap: 3.0 }) { v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { v =>
+            let title = ink(mut v, TEXT, medium(12.0))
+            v.text_box("title", ellipsize(mut v, h.title, width - 190.0, medium(12.0)), .Fill, .Hug, title)
+            if expired { chip(mut v, "expired", "EXPIRED · ↵ REOPEN", MEDIUM) }
+            let when = ink(mut v, FAINT, font(10.5))
+            v.text("when", date_time(s, h.at), when)
+        }
+        let body = ink(mut v, MUTED, font(11.0))
+        v.text_box("snippet", ellipsize(mut v, h.snippet, width, font(11.0)), .Fill, .Hug, body)
+    }
+    v.on_click(Msg.Do { act: .Hit(hit_key(h)), settings: false })
+}

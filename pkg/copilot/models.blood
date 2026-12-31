@@ -1,0 +1,158 @@
+namespace copilot;
+
+// The model list the client chooses from, and which failures mean "try another model".
+
+const LIST_MAX_AGE_NS: u64 = 3600 * 1_000_000_000
+/// How often a list that changed while it was being read is read again.
+const LIST_READS: u64 = 3
+const MODEL_FAILURE_CODES: [str; 7] = [
+    "model_not_supported", "model_not_available_for_integrator", "model_not_available",
+    "model_unavailable", "unsupported_model", "unknown_model", "model_not_found",
+]
+/// Each counts only in a message that also mentions a model.
+const MODEL_FAILURE_PHRASES: [str; 8] = [
+    "is not available", "is unavailable", "not supported", "not available for", "not enabled",
+    "unknown model", "access to this model", "model policy",
+]
+
+/// The list and the ids to pass over.
+struct Catalog {
+    models: Vec<domain.ModelInfo> = []
+    excluded: Vec<str> = []
+}
+
+fn model_info(model: std.json.Value) -> domain.ModelInfo {
+    let info = domain.ModelInfo {
+        id: text_of(model, "id"),
+        name: text_of(model, "name"),
+        vendor: optional_text(model, "vendor"),
+        category: text_of(model, "modelPickerCategory"),
+        price_category: text_of(model, "modelPickerPriceCategory"),
+        utility: is_true(model, "utility"),
+    }
+    if model.get_view("policy") is .Some(policy) { info.policy_state = text_of(policy, "state") }
+    if model.get_view("capabilities") is .Some(capabilities) {
+        if capabilities.get_view("supports") is .Some(supports) && supports.get_view("toolCalls") is .Some(calls) {
+            info.tool_calls = calls.as_bool() ?? true
+        }
+        if capabilities.get_view("limits") is .Some(limits) && limits.get_view("max_context_window_tokens") is .Some(tokens) {
+            info.context_window_tokens = tokens.as_u64() ?? 0
+        }
+    }
+    if model.get_view("warningMessages") is .Some(list) { info.warnings += list.len() }
+    if model.get_view("issues") is .Some(list) {
+        info.warnings += list.len()
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(issue) && text_of(issue, "code") == "missing_tool_calls" { info.tool_calls = false }
+        }
+    }
+    if model.get_view("warningText") is .Some(warning) && !warning.is_null() { info.warnings += 1 }
+    info
+}
+
+/// Read the list from the service.
+fn read_models(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, generation: u64) -> Vec<domain.ModelInfo>
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { Failure }
+{
+    let value = query(conn, generation, "models.list")?
+    let models: Vec<domain.ModelInfo> = []
+    if value.get_view("models") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(model) { models.push(model_info(model)) }
+        }
+    }
+    models
+}
+
+/// Keep a list read since `epoch`, unless it has been invalidated meanwhile: checked and kept
+/// under one lock, so that another account's list is never cached. A list the user asked for
+/// (`fresh`) also forgets what had failed.
+fn keep(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, epoch: u64, models: Vec<domain.ModelInfo>, fresh: bool) -> bool
+    needs { std.sys.Clock }
+{
+    conn.with_mutex(|mut c: Conn| -> bool {
+        if c.models_epoch != epoch { return false }
+        if fresh { c.excluded.clear() }
+        c.models = models.clone()
+        c.models_at = std.sys.Clock.now()
+        true
+    })
+}
+
+fn models_epoch(conn: view std.sync.Shared<std.sync.Mutex<Conn>>) -> u64 {
+    conn.with_mutex(|mut c: Conn| -> u64 { c.models_epoch })
+}
+
+/// The kept list, read again when it is missing, invalidated or an hour old. A list that cannot
+/// be read is left empty: the configured model, or none, is then sent.
+fn catalog(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, generation: u64) -> Catalog
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+{
+    let stale = conn.with_mutex(|mut c: Conn| -> bool {
+        // Nothing else may be reading, so look for a sign-in change first.
+        if c.generation == generation { pump(mut c) ?? () }
+        if c.models_at != 0 && std.sys.Clock.now() - c.models_at > LIST_MAX_AGE_NS { renew_models(mut c) }
+        c.models_at == 0
+    })
+    if stale {
+        for _ in 0..LIST_READS {
+            let epoch = models_epoch(conn)
+            let read: Option<Vec<domain.ModelInfo>> = try { .Some(read_models(conn, generation)?) } catch {
+                Failure.TimedOut => .None,
+                Failure.Lost => .None,
+                Failure.Rpc { .. } => .None,
+            }
+            let .Some(models) = read else { break }
+            if keep(conn, epoch, models, false) { break }
+        }
+    }
+    conn.with_mutex(|mut c: Conn| -> Catalog { Catalog { models: c.models.clone(), excluded: c.excluded.clone() } })
+}
+
+/// Pass over `model` and read the list again.
+fn exclude(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, model: str) {
+    conn.with_mutex(|mut c: Conn| {
+        c.excluded.push(model.clone())
+        c.models_at = 0
+    })
+}
+
+/// A refusal in words safe to show and log. The CLI's own text can carry account data, so it is
+/// only read to tell refusals apart.
+fn safe_reason(data: std.json.Value, message: str) -> str {
+    match text_of(data, "errorType") {
+        "authentication" => "Copilot rejected the sign-in",
+        "quota" => "the Copilot quota is used up",
+        "rate_limit" => "Copilot is rate limiting requests",
+        "context_limit" => "the prompt is too long for the model",
+        kind => if blames_model(data, message) {
+            "the model is not available"
+        } else if kind == "authorization" {
+            "Copilot did not allow the request"
+        } else {
+            "Copilot reported an error"
+        },
+    }
+}
+
+/// Whether an error says the model itself is unknown, forbidden or unavailable. `data` is a
+/// `session.error` payload or an error's `data`; quota, rate limits and the like are not this.
+fn blames_model(data: std.json.Value, message: str) -> bool {
+    let kind = text_of(data, "errorType")
+    if kind == "quota" || kind == "rate_limit" || kind == "context_limit" || kind == "authentication" { return false }
+    let codes = [text_of(data, "errorCode"), text_of(data, "providerErrorCode")]
+    for code in MODEL_FAILURE_CODES {
+        if codes[0] == code || codes[1] == code { return true }
+    }
+    let lower = std.text.ascii_lower_str(message)
+    if !lower.contains("model") { return false }
+    for phrase in MODEL_FAILURE_PHRASES {
+        if lower.contains(phrase) { return true }
+    }
+    let status: u64 = match data.get_view("statusCode") {
+        .Some(v) => v.as_u64() ?? 0,
+        .None => 0,
+    }
+    kind == "policy" || status == 403 || status == 404
+}

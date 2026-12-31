@@ -1,0 +1,62 @@
+namespace ports;
+
+/// Work IQ operations (Outlook, Teams, organisation). Real layer: `comms`.
+pub shareable service WorkIq {
+    /// Apply new settings (server keys, timeouts, overrides) without a restart.
+    fn configure(settings: domain.Settings) -> () fails { domain.AppError };
+    fn poll_outlook(since: std.time.Timestamp, max_items: u64, include_read: bool) -> Vec<domain.Message> fails { domain.AppError };
+    /// Messages newer than `since`, and those newer than `unread_since` in chats the user has not read.
+    fn poll_teams(since: std.time.Timestamp, unread_since: std.time.Timestamp, max_items: u64) -> Vec<domain.Message> fails { domain.AppError };
+    /// The Conversation's recent messages, oldest first, up to `limit`.
+    fn thread_context(source: domain.Source, conversation_id: str, limit: u64) -> Vec<str> fails { domain.AppError };
+    /// Whether the user has written in the Conversation since `since`.
+    fn check_stale(source: domain.Source, conversation_id: str, user_email: str, since: std.time.Timestamp) -> domain.StaleCheck fails { domain.AppError };
+    fn org_hierarchy(leader_email: str, leader_name: str) -> domain.OrgHierarchy fails { domain.AppError };
+    /// Name and email of the signed-in user.
+    fn profile() -> domain.UserSettings fails { domain.AppError };
+    /// Returns the remote id. Sent again only when it was certainly not processed. `caption` is
+    /// small print under the reply; empty adds nothing.
+    fn send_outlook_reply(message_id: str, reply_all: bool, body: str, caption: str) -> str fails { domain.AppError };
+    /// Answers `message_id` inside its thread, or quotes it in a chat without threads. Never
+    /// posts to the chat unattached.
+    fn send_teams_reply(chat_id: str, message_id: str, thread_root_id: Option<str>, body: str, caption: str) -> str fails { domain.AppError };
+    /// Leaves the reply as a draft in the user's mailbox, unsent. Returns the link that opens it.
+    fn draft_outlook_reply(message_id: str, reply_all: bool, body: str, caption: str) -> str fails { domain.AppError };
+    fn health() -> domain.McpServerHealth;
+    /// "Test connections": lists the tools now and returns the refreshed health.
+    fn probe() -> domain.McpServerHealth;
+    /// How a Copilot session may attach this server read-only, when configured.
+    fn read_attachment() -> Option<domain.McpAttachment>;
+}
+
+/// Replies inside a Teams chat's thread, which Work IQ cannot send. Real layer: `comms`.
+pub shareable service TeamsThreads {
+    /// Posts `html` in the thread of `message_id`. `.None`, with nothing sent, when the chat has
+    /// no threads. Sent at most once.
+    fn reply(service_url: str, chat_id: str, message_id: str, thread_root_id: Option<str>, html: str) -> Option<str> fails { domain.AppError };
+}
+
+/// Azure DevOps operations. Real layer: `comms`.
+pub shareable service Ado {
+    fn configure(settings: domain.Settings) -> () fails { domain.AppError };
+    /// `organization` is the one the user approved; refused if the server serves another.
+    fn post_pr_comment(organization: str, project: str, repo_id: str, pr_id: u64, file_path: Option<str>, line: Option<u32>, body: str) -> str fails { domain.AppError };
+    fn post_work_item_comment(organization: str, project: str, work_item_id: u64, body: str) -> str fails { domain.AppError };
+    /// Fails once `within` has passed, starting nothing further, lock and retry waits included.
+    fn work_item_facts(work_item_id: u64, within: std.time.Duration) -> domain.WorkItemFacts fails { domain.AppError };
+    fn health() -> domain.McpServerHealth;
+    fn probe() -> domain.McpServerHealth;
+    fn read_attachment() -> Option<domain.McpAttachment>;
+}
+
+/// The wire under `WorkIq` and `Ado`: one MCP server call over stdio or HTTP.
+/// Real layers: `comms`.
+pub shareable service McpTransport {
+    /// Tool names from `tools/list`.
+    fn list_tools(server: domain.McpServer, timeout: std.time.Duration) -> Vec<str> fails { domain.AppError };
+    /// One `tools/call`, returning the result JSON. Fails `McpUnconfirmed` when the request
+    /// was sent but never answered. `timeout` bounds each request; `within`, when given, the
+    /// whole call, so nothing is started or waited for once it has passed.
+    fn call_tool(server: domain.McpServer, tool: str, arguments_json: str, timeout: std.time.Duration, within: Option<std.time.Duration>) -> str fails { domain.AppError };
+    fn close() -> ();
+}

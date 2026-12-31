@@ -1,0 +1,45 @@
+namespace copilot;
+
+priv fn configured() -> domain.ScopeContext {
+    domain.ScopeContext {
+        area_paths: ["ExampleProject\\Platform\\Core"],
+        org_leader_email: "pat.taylor@example.com",
+        org_leader_name: "Pat Taylor",
+        org_member_emails: ["alex.morgan@example.com"],
+        hierarchy_complete: true,
+    }
+}
+
+priv fn judge(context: domain.ScopeContext, area: str, assignee: str) -> domain.WorkItemScopeVerdict {
+    evaluate_scope(context, domain.WorkItemFacts {
+        work_item_id: 7,
+        area_path: if area.len() > 0 { .Some(area.clone()) } else { .None },
+        assigned_to_email: if assignee.len() > 0 { .Some(assignee.clone()) } else { .None },
+    })
+}
+
+test "work items are in scope only under a configured area and inside the leader's org" {
+    let member = "alex.morgan@example.com"
+    assert judge(configured(), "exampleproject\\platform\\core\\Auth", " Alex.Morgan@Example.com ").in_scope
+    assert !judge(configured(), "ExampleProject\\Platform\\Core", "other.team@example.com").in_scope
+    assert !judge(configured(), "ExampleProject\\Platform\\Corelib", member).in_scope
+    let wrong_area = judge(configured(), "ExampleProject\\Other", member)
+    assert wrong_area.reason == "Work item #7 is OUT OF SCOPE: area path 'ExampleProject\\Other' does not match configured area_paths."
+    assert judge(configured(), "ExampleProject\\Other", "x@example.com").reason.contains("outside Pat Taylor's org")
+    assert judge(configured(), "ExampleProject\\Platform\\Core", "x@example.com").reason.contains("outside Pat Taylor's reporting hierarchy")
+    assert judge(domain.ScopeContext { enabled: false, ..configured() }, "ExampleProject\\Other", "x@example.com").in_scope
+}
+
+test "what is unknown never puts a work item out of scope" {
+    let inside = "ExampleProject\\Platform\\Core"
+    assert judge(configured(), "", "alex.morgan@example.com").in_scope
+    assert judge(configured(), inside, "").in_scope
+    assert !judge(configured(), "ExampleProject\\Other", "").in_scope
+    let partial = domain.ScopeContext { hierarchy_complete: false, ..configured() }
+    let verdict = judge(partial, inside, "x@example.com")
+    assert verdict.in_scope && verdict.assignee_in_org
+    assert verdict.reason.contains("treated as IN SCOPE")
+    let no_areas = domain.ScopeContext { area_paths: [], ..configured() }
+    assert judge(no_areas, "", "").in_scope
+    assert !judge(no_areas, "", "x@example.com").in_scope
+}

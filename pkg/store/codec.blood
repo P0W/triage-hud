@@ -1,0 +1,290 @@
+namespace store;
+
+// Stored JSON shapes, kept apart from the domain types so the schema changes only on purpose.
+
+@derive(std.Json)
+priv struct PersonRow {
+    name: str
+    email: str
+}
+
+@derive(std.Json)
+priv struct MessageRow {
+    source: str
+    message_id: str
+    conversation_id: str
+    thread_root_id: Option<str>
+    sender: PersonRow
+    reply_to: Vec<PersonRow>
+    to_recipients: Vec<PersonRow>
+    cc_recipients: Vec<PersonRow>
+    mentions: Vec<PersonRow>
+    is_direct_one_on_one: bool
+    is_channel_wide_mention: bool
+    is_from_bot: bool
+    has_auto_submitted_header: bool
+    subject_or_channel: str
+    body_plain: str
+    received_at: i64
+    web_url: Option<str>
+}
+
+@derive(std.Json)
+priv struct EvidenceRow {
+    kind: str
+    label: str
+    url: str
+    snippet: Option<str>
+}
+
+/// The parts of a Card that no query needs to see.
+@derive(std.Json)
+priv struct CardRow {
+    source: str
+    conversation_id: str
+    message_id: str
+    sender_name: str
+    sender_email: str
+    context_label: str
+    original_snippet: str
+    summary: str
+    confidence: str
+    verifier_summary: str
+    verification_rounds: u32
+    ado_intents: Vec<str>
+    evidence: Vec<EvidenceRow>
+    out_of_scope_note: Option<str>
+    suggested_reply: Option<str>
+    suggested_task: Option<str>
+}
+
+@derive(std.Json)
+priv struct TraceRow {
+    id: str
+    round: u32
+    role: str
+    model: str
+    status: str
+    tools_called: Vec<str>
+    summary: str
+    duration_ms: u64
+    created_at: i64
+}
+
+@derive(std.Json)
+priv struct TargetRow {
+    kind: str
+    message_id: str = ""
+    conversation_id: str = ""
+    to: Vec<str> = []
+    cc: Vec<str> = []
+    subject: str = ""
+    reply_all: bool = false
+    chat_or_channel_id: str = ""
+    reply_to_message_id: Option<str> = .None
+    thread_root_id: Option<str> = .None
+    target_label: str = ""
+    is_group: bool = false
+    organization: str = ""
+    project: str = ""
+    repo_id: str = ""
+    pr_id: u64 = 0
+    file_path: Option<str> = .None
+    line: Option<u32> = .None
+    work_item_id: u64 = 0
+    title: str = ""
+}
+
+priv fn parse<T: std.Json>(text: str) -> T fails { domain.AppError } {
+    try { std.json.decode<T>(text)? } catch { e => fail domain.AppError.Db("unreadable stored record: ${e.format_in(std.bytes.of_str(text).view_of())}") }
+}
+
+priv fn timestamp(ns: i64) -> std.time.Timestamp { std.time.Timestamp { ns } }
+
+priv fn source_from(name: str) -> domain.Source { domain.Source.from_name(name) ?? domain.Source.Teams }
+
+priv fn people_rows(people: Vec<domain.Participant>) -> Vec<PersonRow> {
+    let out: Vec<PersonRow> = []
+    for p in people { out.push(PersonRow { name: p.name.clone(), email: p.email.clone() }) }
+    out
+}
+
+priv fn people(rows: Vec<PersonRow>) -> Vec<domain.Participant> {
+    let out: Vec<domain.Participant> = []
+    for p in rows { out.push(domain.Participant { name: p.name.clone(), email: p.email.clone() }) }
+    out
+}
+
+priv fn message_json(m: domain.Message) -> str {
+    std.json.encode(MessageRow {
+        source: m.source.name(),
+        message_id: m.message_id.clone(),
+        conversation_id: m.conversation_id.clone(),
+        thread_root_id: m.thread_root_id.clone(),
+        sender: PersonRow { name: m.sender.name.clone(), email: m.sender.email.clone() },
+        reply_to: people_rows(m.reply_to),
+        to_recipients: people_rows(m.to_recipients),
+        cc_recipients: people_rows(m.cc_recipients),
+        mentions: people_rows(m.mentions),
+        is_direct_one_on_one: m.is_direct_one_on_one,
+        is_channel_wide_mention: m.is_channel_wide_mention,
+        is_from_bot: m.is_from_bot,
+        has_auto_submitted_header: m.has_auto_submitted_header,
+        subject_or_channel: m.subject_or_channel.clone(),
+        body_plain: m.body_plain.clone(),
+        received_at: m.received_at.ns,
+        web_url: m.web_url.clone(),
+    })
+}
+
+priv fn message_from(text: str) -> domain.Message fails { domain.AppError } {
+    let r: MessageRow = parse(text)?
+    let source = match domain.Source.from_name(r.source) {
+        .Some(s) => s,
+        .None => fail domain.AppError.Db("unknown message source ${r.source}"),
+    }
+    domain.Message {
+        source,
+        message_id: r.message_id.clone(),
+        conversation_id: r.conversation_id.clone(),
+        thread_root_id: r.thread_root_id.clone(),
+        sender: domain.Participant { name: r.sender.name.clone(), email: r.sender.email.clone() },
+        reply_to: people(r.reply_to),
+        to_recipients: people(r.to_recipients),
+        cc_recipients: people(r.cc_recipients),
+        mentions: people(r.mentions),
+        is_direct_one_on_one: r.is_direct_one_on_one,
+        is_channel_wide_mention: r.is_channel_wide_mention,
+        is_from_bot: r.is_from_bot,
+        has_auto_submitted_header: r.has_auto_submitted_header,
+        subject_or_channel: r.subject_or_channel.clone(),
+        body_plain: r.body_plain.clone(),
+        received_at: timestamp(r.received_at),
+        web_url: r.web_url.clone(),
+    }
+}
+
+priv fn card_json(c: domain.Card) -> str {
+    let intents: Vec<str> = []
+    for i in c.ado_intents { intents.push(i.name()) }
+    let evidence: Vec<EvidenceRow> = []
+    for e in c.evidence {
+        evidence.push(EvidenceRow { kind: e.kind.name(), label: e.label.clone(), url: e.url.clone(), snippet: e.snippet.clone() })
+    }
+    std.json.encode(CardRow {
+        source: c.source.name(),
+        conversation_id: c.conversation_id.clone(),
+        message_id: c.message_id.clone(),
+        sender_name: c.sender_name.clone(),
+        sender_email: c.sender_email.clone(),
+        context_label: c.context_label.clone(),
+        original_snippet: c.original_snippet.clone(),
+        summary: c.summary.clone(),
+        confidence: c.confidence.name(),
+        verifier_summary: c.verifier_summary.clone(),
+        verification_rounds: c.verification_rounds,
+        ado_intents: intents,
+        evidence,
+        out_of_scope_note: c.out_of_scope_note.clone(),
+        suggested_reply: c.suggested_reply.clone(),
+        suggested_task: c.suggested_task.clone(),
+    })
+}
+
+priv fn trace_json(t: domain.Trace) -> str {
+    std.json.encode(TraceRow {
+        id: t.id.clone(),
+        round: t.round,
+        role: t.role.name(),
+        model: t.model.clone(),
+        status: t.status.name(),
+        tools_called: t.tools_called.clone(),
+        summary: t.summary.clone(),
+        duration_ms: t.duration_ms,
+        created_at: t.created_at.ns,
+    })
+}
+
+priv fn model_role_from(name: str) -> domain.ModelRole {
+    match name {
+        "triage" => .Triage,
+        "same_request" => .SameRequest,
+        "planner" => .Planner,
+        "synthesizer" => .Synthesizer,
+        "verifier" => .Verifier,
+        "refine" => .Refine,
+        _ => {
+            for role in [domain.SpecialistRole.ThreadContext, .CodeSearch, .PrReview, .PipelineTriage, .WorkItemScope, .LocalCheck] {
+                if "specialist_${role.name()}" == name { return .Specialist(role) }
+            }
+            .Planner
+        },
+    }
+}
+
+priv fn trace_from(text: str) -> domain.Trace fails { domain.AppError } {
+    let r: TraceRow = parse(text)?
+    let status: domain.TraceStatus = match r.status {
+        "succeeded" => .Succeeded,
+        "timed_out" => .TimedOut,
+        _ => .Failed,
+    }
+    domain.Trace {
+        id: r.id.clone(),
+        round: r.round,
+        role: model_role_from(r.role),
+        model: r.model.clone(),
+        status,
+        tools_called: r.tools_called.clone(),
+        summary: r.summary.clone(),
+        duration_ms: r.duration_ms,
+        created_at: timestamp(r.created_at),
+    }
+}
+
+priv fn target_json(t: domain.Target) -> str {
+    let row = match t {
+        .OutlookReply { message_id, conversation_id, to, cc, subject, reply_all } => TargetRow {
+            kind: "outlook_reply",
+            message_id: message_id.clone(), conversation_id: conversation_id.clone(), to: to.clone(), cc: cc.clone(),
+            subject: subject.clone(), reply_all,
+        },
+        .TeamsReply { chat_or_channel_id, reply_to_message_id, thread_root_id, target_label, is_group } => TargetRow {
+            kind: "teams_reply",
+            chat_or_channel_id: chat_or_channel_id.clone(), reply_to_message_id: reply_to_message_id.clone(),
+            thread_root_id: thread_root_id.clone(), target_label: target_label.clone(), is_group,
+        },
+        .AdoPrComment { organization, project, repo_id, pr_id, file_path, line } => TargetRow {
+            kind: "ado_pr_comment",
+            organization: organization.clone(), project: project.clone(), repo_id: repo_id.clone(), pr_id,
+            file_path: file_path.clone(), line,
+        },
+        .AdoWorkItemComment { organization, project, work_item_id, title } => TargetRow {
+            kind: "ado_work_item_comment",
+            organization: organization.clone(), project: project.clone(), work_item_id, title: title.clone(),
+        },
+    }
+    std.json.encode(row)
+}
+
+priv fn target_from(text: str) -> domain.Target fails { domain.AppError } {
+    let r: TargetRow = parse(text)?
+    match r.kind {
+        "outlook_reply" => .OutlookReply {
+            message_id: r.message_id.clone(), conversation_id: r.conversation_id.clone(), to: r.to.clone(), cc: r.cc.clone(),
+            subject: r.subject.clone(), reply_all: r.reply_all,
+        },
+        "teams_reply" => .TeamsReply {
+            chat_or_channel_id: r.chat_or_channel_id.clone(), reply_to_message_id: r.reply_to_message_id.clone(),
+            thread_root_id: r.thread_root_id.clone(), target_label: r.target_label.clone(), is_group: r.is_group,
+        },
+        "ado_pr_comment" => .AdoPrComment {
+            organization: r.organization.clone(), project: r.project.clone(), repo_id: r.repo_id.clone(), pr_id: r.pr_id,
+            file_path: r.file_path.clone(), line: r.line,
+        },
+        "ado_work_item_comment" => .AdoWorkItemComment {
+            organization: r.organization.clone(), project: r.project.clone(), work_item_id: r.work_item_id, title: r.title.clone(),
+        },
+        _ => fail domain.AppError.Db("unreadable stored record: target ${r.kind}"),
+    }
+}

@@ -1,0 +1,67 @@
+namespace copilot;
+
+const FOLDER: str = r"C:\home\checks\5f2c"
+
+priv fn asks(kind: str, key: str, value: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("{\"kind\":\"$kind\",\"$key\":${std.json.encode(value)}}")?
+}
+
+test "only the local check may run commands" {
+    let local = granted_tools(.LocalCheck { servers: [] })
+    local.folder = FOLDER.clone()
+    let shell = asks("shell", "fullCommandText", "az account show")?
+    assert refusal(local, shell) is .None
+    assert refusal(granted_tools(.None), shell) is .Some(_)
+    assert refusal(granted_tools(.ReadOnly { servers: [] }), shell) is .Some(_)
+    assert refusal(local, asks("url", "url", "https://example.com")?) is .Some(_)
+    assert grant_problem(.Specialist(.LocalCheck), .LocalCheck { servers: [] }) is .None
+    assert grant_problem(.Specialist(.CodeSearch), .LocalCheck { servers: [] }) is .Some(_)
+    assert grant_problem(.Triage, .LocalCheck { servers: [] }) is .Some(_)
+}
+
+test "a local check writes only in its own folder, and its scripts are checked" {
+    assert local_refusal(FOLDER, asks("write", "fileName", r"C:\HOME~1\checks\5f2c\check.ps1")?) is .None
+    assert local_refusal(FOLDER, asks("write", "fileName", r"C:\repo\main.blood")?) is .Some(_)
+    assert local_refusal(FOLDER, asks("write", "fileName", r"C:\home\checks\5f2c\..\config.toml")?) is .Some(_)
+    let script = std.json.Value.parse(r#"{"kind":"write","fileName":"C:/home/checks/5f2c/a.ps1","newFileContents":"Remove-Item C:/repo -Recurse"}"#)?
+    assert local_refusal(FOLDER, script) is .Some(_)
+}
+
+test "a command naming a web address is checked like any other command" {
+    let read = std.json.Value.parse(r#"{"kind":"url","url":"https://example.com/","fullCommandText":"Invoke-RestMethod -Uri 'https://example.com/'"}"#)?
+    let change = std.json.Value.parse(r#"{"kind":"url","url":"https://example.com/","fullCommandText":"Invoke-RestMethod -Method Put -Uri 'https://example.com/'"}"#)?
+    let local = granted_tools(.LocalCheck { servers: [] })
+    local.folder = FOLDER.clone()
+    assert refusal(local, read) is .None
+    assert refusal(local, change) is .Some(_)
+    assert refusal(local, asks("url", "url", "https://example.com/")?) is .Some(_)
+    assert refusal(granted_tools(.None), read) is .Some(_)
+}
+
+test "commands that look things up run, and ones that change or send are refused" {
+    let refused: Vec<str> = []
+    let missed: Vec<str> = []
+    let reads: Vec<str> = [
+        "az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv",
+        "az devops invoke --area packaging --resource feeds --route-parameters project=OS",
+        "az pipelines runs show --id 7", "az ad user show --id sam@example.com",
+        "gh pr view 42 --json state", "gh run list --limit 5", "gh api repos/o/r/pulls/1",
+        "git -C C:/repo log --oneline -5", "git --no-pager diff HEAD~1", "git status", "git fetch origin",
+        "Invoke-RestMethod -Uri https://feeds.dev.azure.com/o/_apis/packaging/feeds -Headers @{ Authorization = 'Bearer ' + $$t }",
+        "Invoke-RestMethod -Method Post -Uri https://dev.azure.com/o/_apis/wit/wiql?api-version=7.1 -Body $$q",
+        "Get-ChildItem C:/repo -Recurse | Select-String 'add user'",
+        "python check.py", "npm view left-pad version", "winget list",
+    ]
+    for command in reads { if changes_something(command) { refused.push(command.clone()) } }
+    assert refused == []
+    let changes: Vec<str> = [
+        "git push origin main", "git --no-pager push", "gh workflow run ci.yml", "az devops invoke --area a --http-method PATCH", "git -C C:/repo reset --hard", "gh pr merge 42", "gh pr comment 42 --body hi",
+        "az devops security group membership add --group-id g --member-id m", "az role assignment create --assignee x",
+        "npm install left-pad", "winget install x", "Remove-Item C:/repo", "Start-Process https://example.com",
+        "Invoke-RestMethod -Method Put -Uri https://feeds.dev.azure.com/o/permissions -Body $$b",
+        "Invoke-RestMethod -Method Post -Uri https://graph.microsoft.com/v1.0/me/sendMail",
+        "curl -X DELETE https://example.com/1", "requests.patch(url, json=body)",
+    ]
+    for command in changes { if !changes_something(command) { missed.push(command.clone()) } }
+    assert missed == []
+}

@@ -1,0 +1,278 @@
+namespace comms;
+
+// MCP Streamable HTTP (and SSE responses) through the system `curl`.
+
+const CURL_GRACE_SECS: u64 = 5
+const MAX_RESPONSE_BYTES: u64 = 33554432
+
+struct HttpSession {
+    key: str
+    spec: domain.McpServerSpec
+    session_id: Option<str> = .None
+    initialized: bool = false
+    next_id: u64 = 1
+}
+
+priv enum HttpFault {
+    /// The server did not take the request, so sending it again is safe.
+    NotAccepted(str),
+    Unanswered(str),
+    SessionExpired,
+    Auth(str),
+    Rejected(str),
+}
+
+struct Exchange {
+    session_id: Option<str>
+    /// `.None` when no reply was asked for.
+    reply: Option<Reply>
+    /// The response body when no reply was asked for.
+    content: str = ""
+}
+
+priv fn curl_program() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        let system = "${root}\\System32\\curl.exe"
+        if try { std.sys.Fs.exists(system)? } catch { std.sys.IoError { .. } => false } { return system }
+        return "curl.exe"
+    }
+    "curl"
+}
+
+/// `-q` first stops curl reading the user's `.curlrc`; everything else arrives on stdin.
+fn curl_command(program: str) -> std.sys.Command {
+    let command = std.sys.command(program)
+    std.sys.arg(mut command, "-q")
+    std.sys.arg(mut command, "-K")
+    std.sys.arg(mut command, "-")
+    command
+}
+
+priv fn status_detail(status: u64, body: str) -> str {
+    let text = body.trim()
+    if text.len() == 0 { return "HTTP ${status}" }
+    "HTTP ${status}: ${bounded(text)}"
+}
+
+/// Sends one request: a POST of `body`, or a GET without one. With `want_id`, waits for that
+/// reply; otherwise any success will do. Nothing is sent once `budget` has passed, and waiting
+/// stops there.
+priv fn exchange(url: str, headers: Vec<domain.NameValue>, body: Option<str>, want_id: Option<u64>, timeout_secs: u64, budget: Option<u64>) -> Exchange
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { HttpFault }
+{
+    if expired(budget) { fail HttpFault.NotAccepted(OUT_OF_TIME) }
+    let options = std.sys.SpawnOptions.piped()
+    let child = try { std.sys.spawn_io(curl_command(curl_program()), options)? } catch {
+        std.sys.IoError { kind, .. } => fail HttpFault.NotAccepted("cannot run the system curl ($kind)"),
+    }
+    let config = curl_config(url, headers, body, timeout_secs)
+    let written = try {
+        child.write_all(std.bytes.of_str(config))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+
+    let output = std.bytes.Bytes.new()
+    let full = std.sys.Clock.now() + (timeout_secs + CURL_GRACE_SECS) * 1000000000
+    let until = capped(full, budget)
+    let no_answer = if until < full { OUT_OF_TIME } else { "no answer within ${timeout_secs}s" }
+    let scan = SseScan {}
+    let head: Option<HttpHead> = .None
+    let timed_out = false
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until {
+            timed_out = true
+            break
+        }
+        let slice = if until - now < 100000000 { until - now } else { 100000000 }
+        let got: Option<u64> = try { .Some(child.read_stdout_within(mut output, slice)?) } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) },
+        }
+        if got == .Some(0) || output.len() > MAX_RESPONSE_BYTES { break }
+        if got is .Some(_) && want_id is .Some(id) {
+            let text = output.clone().into_str_lossy()
+            if head is .None { head = parse_head(text) }
+            if head is .Some(h) && h.status < 300 && h.content_type.starts_with("text/event-stream") {
+                if sse_reply(mut scan, text[h.body_start..text.len()].clone(), id, false) is .Some(reply) {
+                    child.abort()
+                    return Exchange { session_id: h.session_id.clone(), reply: .Some(reply.clone()) }
+                }
+            }
+        }
+    }
+    let code: i32 = -1
+    let errors = ""
+    if timed_out || output.len() > MAX_RESPONSE_BYTES {
+        child.abort()
+    } else {
+        try {
+            let done = child.close()?
+            if done.status is .Code { code: c } { code = c.to_i32() }
+            errors = done.stderr.clone()
+        } catch { std.sys.IoError { kind, .. } => errors = "curl could not be closed: ${kind}" }
+    }
+
+    if !written && code != 0 && never_connected(code, errors) { fail HttpFault.NotAccepted(curl_detail(code, errors)) }
+    let text = output.clone().into_str_lossy()
+    let .Some(h) = parse_head(text) else {
+        if timed_out { fail HttpFault.Unanswered(no_answer) }
+        if never_connected(code, errors) { fail HttpFault.NotAccepted(curl_detail(code, errors)) }
+        fail HttpFault.Unanswered(curl_detail(code, errors))
+    }
+    let content = text[h.body_start..text.len()].clone()
+    if h.status == 401 || h.status == 403 { fail HttpFault.Auth(status_detail(h.status, content)) }
+    if h.status == 404 { fail HttpFault.SessionExpired }
+    if h.status == 429 { fail HttpFault.NotAccepted(status_detail(h.status, content)) }
+    if h.status == 408 || h.status >= 500 { fail HttpFault.Unanswered(status_detail(h.status, content)) }
+    if h.status < 200 || h.status >= 300 { fail HttpFault.Rejected(status_detail(h.status, content)) }
+
+    let .Some(id) = want_id else { return Exchange { session_id: h.session_id.clone(), reply: .None, content } }
+    if h.content_type.starts_with("text/event-stream") {
+        if sse_reply(mut scan, content, id, true) is .Some(reply) {
+            return Exchange { session_id: h.session_id.clone(), reply: .Some(reply.clone()) }
+        }
+        if timed_out { fail HttpFault.Unanswered(no_answer) }
+        fail HttpFault.Unanswered("event stream ended without a reply")
+    }
+    if timed_out { fail HttpFault.Unanswered(no_answer) }
+    if code != 0 { fail HttpFault.Unanswered(curl_detail(code, errors)) }
+    let reply = try { read_reply(content, id)? } catch { std.json.Bad { .. } => fail HttpFault.Unanswered("unreadable reply") }
+    if reply is .Unrelated { fail HttpFault.Unanswered("reply does not match the request") }
+    Exchange { session_id: h.session_id.clone(), reply: .Some(reply) }
+}
+
+priv fn curl_detail(code: i32, errors: str) -> str {
+    let message = errors.trim()
+    if message.len() == 0 { return "curl exited with code ${code}" }
+    bounded(message)
+}
+
+priv fn request_headers(configured: Vec<domain.NameValue>, session_id: Option<str>) -> Vec<domain.NameValue> {
+    let out: Vec<domain.NameValue> = [
+        domain.NameValue { name: "Content-Type", value: "application/json" },
+        domain.NameValue { name: "Accept", value: "application/json, text/event-stream" },
+    ]
+    for h in configured { out.push(h.clone()) }
+    if session_id is .Some(id) { out.push(domain.NameValue { name: "mcp-session-id", value: id.clone() }) }
+    out
+}
+
+/// Initialize, then tell the server it is done. A server without session ids is fine.
+priv fn open_session(mut session: HttpSession, url: str, headers: Vec<domain.NameValue>, timeout_secs: u64, max_retries: u32, budget: Option<u64>)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { HttpFault }
+{
+    session.session_id = .None
+    let id = session.next_id
+    session.next_id += 1
+    let hello = request_line(id, "initialize", initialize_params())
+    let answer = exchange_retrying(url, request_headers(headers, .None), hello, .Some(id), timeout_secs, false, max_retries, budget)?
+    if answer.reply is .Some(.Failed { detail, .. }) { fail HttpFault.Rejected("initialize failed: $detail") }
+    session.session_id = answer.session_id.clone()
+    session.initialized = true
+    // The server answered initialize, so a lost notification does not matter.
+    let _ = try exchange(url, request_headers(headers, session.session_id), .Some(notification_line("notifications/initialized")), .None, timeout_secs, budget)
+    // The notification may have been cut off, so the next call starts over.
+    if expired(budget) { session.initialized = false }
+}
+
+/// The wait before retry number `attempt`, if the budget leaves room for it.
+priv fn backoff(attempt: u32, budget: Option<u64>) -> bool needs { std.sys.Clock } {
+    let secs: i64 = if attempt >= 4 { 16 } else if attempt == 3 { 8 } else if attempt == 2 { 4 } else { 2 }
+    let nanos = secs * 1000000000
+    if expired(capped_after(nanos.to_u64(), budget)) { return false }
+    std.sys.Clock.sleep(std.time.Duration { ns: nanos })
+    true
+}
+
+/// `.Some` of a moment already past when `budget` ends within `nanos` from now.
+priv fn capped_after(nanos: u64, budget: Option<u64>) -> Option<u64> {
+    match budget {
+        .Some(end) => .Some(if end > nanos { end - nanos } else { 0 }),
+        .None => .None,
+    }
+}
+
+/// `exchange`, sent again while that is safe: always when the server did not take the request,
+/// and for a read also when it may have.
+priv fn exchange_retrying(url: str, headers: Vec<domain.NameValue>, body: str, want_id: Option<u64>, timeout_secs: u64, write: bool, max_retries: u32, budget: Option<u64>) -> Exchange
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { HttpFault }
+{
+    let attempt: u32 = 0
+    loop {
+        let outcome: Result<Exchange, HttpFault> = try {
+            .Ok(exchange(url, headers, .Some(body.clone()), want_id, timeout_secs, budget)?)
+        } catch {
+            fault => .Err(fault),
+        }
+        match outcome {
+            .Ok(answer) => return answer,
+            .Err(fault) => {
+                let safe = match fault {
+                    .NotAccepted(_) => true,
+                    .Unanswered(_) => !write,
+                    _ => false,
+                }
+                if !safe || attempt >= max_retries { fail fault }
+                attempt += 1
+                if !backoff(attempt, budget) { fail fault }
+            },
+        }
+    }
+}
+
+/// One request. A write is repeated only when it was certainly not processed: no connection,
+/// HTTP 429, or a session the server no longer knows.
+fn http_request(mut session: HttpSession, method: str, params: str, write: bool, timeout_secs: u64, max_retries: u32, budget: Option<u64>) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { domain.AppError }
+{
+    let server = session.key.clone()
+    let domain.McpServerSpec.Http { url, headers } = session.spec.clone() else {
+        fail transient(server, "not an HTTP server")
+    }
+    if !is_http_url(url) { fail domain.AppError.Config("MCP server '${server}' has an invalid URL") }
+    let renewed = false
+    loop {
+        let sent = false
+        let outcome: Result<Reply, HttpFault> = try {
+            if !session.initialized { open_session(mut session, url, headers, timeout_secs, max_retries, budget)? }
+            let id = session.next_id
+            session.next_id += 1
+            sent = !expired(budget)
+            let answer = exchange_retrying(url, request_headers(headers, session.session_id), request_line(id, method, params), .Some(id), timeout_secs, write, max_retries, budget)?
+            match answer.reply {
+                .Some(reply) => .Ok(reply.clone()),
+                .None => .Err(HttpFault.Unanswered("unreadable reply")),
+            }
+        } catch {
+            fault => .Err(fault),
+        }
+        match outcome {
+            .Ok(reply) => match reply {
+                .Result(result) => return result.clone(),
+                .Failed { code, detail } => fail error_from_reply(server, code, detail, write),
+                .Unrelated => fail unanswered(server, write, "unreadable reply"),
+            },
+            .Err(fault) => match fault {
+                .Auth(detail) => fail domain.AppError.McpAuthExpired { server: server.clone(), detail: detail.clone() },
+                .Rejected(detail) => fail transient(server, detail),
+                .NotAccepted(detail) => fail transient(server, detail),
+                // A failed handshake means the request itself was never sent.
+                .Unanswered(detail) => fail unanswered(server, write && sent, detail),
+                .SessionExpired => {
+                    let had_session = session.session_id is .Some(_)
+                    session.initialized = false
+                    session.session_id = .None
+                    if !had_session { fail transient(server, "HTTP 404") }
+                    if renewed { fail transient(server, "the server rejected the session") }
+                    renewed = true
+                },
+            },
+        }
+    }
+}

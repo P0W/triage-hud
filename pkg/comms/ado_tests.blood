@@ -1,0 +1,68 @@
+namespace comms;
+
+priv fn comment_outcome(organization: str, on_pr: bool) -> str needs { ports.Ado } {
+    try {
+        if on_pr {
+            ports.Ado.post_pr_comment(organization, "P", "r", 1, .None, .None, "x")?
+        } else {
+            ports.Ado.post_work_item_comment(organization, "P", 1, "x")?
+        }
+    } catch {
+        domain.AppError.Config { .. } => "config",
+        domain.AppError.McpUnconfirmed { .. } => "unconfirmed",
+        e => "other: ${e.message()}",
+    }
+}
+
+test "comments use the Azure DevOps tools' arguments" {
+    let script = new_script()
+    defer release_script(move script)
+    answer_writes(script, "{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"id\\\":77}\"}],\"isError\":false}")
+    provide { TestHost, McpTransport.Scripted(script.share()), Ado.Mcp(std.sys.EnvMap.empty()) } {
+        configure_ado("[\"-y\",\"@azure-devops/mcp\",\"Contoso\"]")?
+        assert ports.Ado.post_pr_comment("contoso", "Proj", "repo-1", 42, .Some("//src/a.rs"), .Some(7), "Looks \"good\"")? == "77"
+        assert ports.Ado.post_pr_comment("", "Proj", "repo-1", 42, .Some("  "), .Some(7), "General")? == "77"
+        assert ports.Ado.post_work_item_comment("contoso", "Proj", 9, "Done")? == "77"
+    }
+    let writes = written(script)
+    assert writes[0] == "repo_pull_request_thread_write {\"action\":\"create\",\"project\":\"Proj\",\"repositoryId\":\"repo-1\",\"pullRequestId\":42,\"content\":\"Looks \\\"good\\\"\",\"status\":\"Active\",\"filePath\":\"/src/a.rs\",\"rightFileStartLine\":7,\"rightFileStartOffset\":1,\"rightFileEndLine\":7,\"rightFileEndOffset\":1}"
+    assert !writes[1].contains("filePath")
+    assert writes[2] == "wit_work_item_comment_write {\"action\":\"add\",\"project\":\"Proj\",\"workItemId\":9,\"comment\":\"Done\"}"
+}
+
+test "a comment approved for another organization is refused before it is sent" {
+    let script = new_script()
+    defer release_script(move script)
+    provide { TestHost, McpTransport.Scripted(script.share()), Ado.Mcp(std.sys.EnvMap.empty()) } {
+        configure_ado("[\"@azure-devops/mcp\",\"fabrikam\"]")?
+        assert comment_outcome("contoso", true) == "config"
+        assert comment_outcome("contoso", false) == "config"
+    }
+    assert written(script).is_empty()
+}
+
+test "a comment without a returned id is unconfirmed" {
+    let script = new_script()
+    defer release_script(move script)
+    answer_writes(script, "{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"isError\":false}")
+    provide { TestHost, McpTransport.Scripted(script.share()), Ado.Mcp(std.sys.EnvMap.empty()) } {
+        configure_ado("[]")?
+        assert comment_outcome("contoso", false) == "unconfirmed"
+    }
+    assert written(script).len() == 1
+}
+
+test "work item facts come from the item itself" {
+    let script = new_script()
+    defer release_script(move script)
+    answer_writes(script, "{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"id\\\":12,\\\"fields\\\":{\\\"System.AreaPath\\\":\\\"Proj\\\\\\\\Core\\\",\\\"System.AssignedTo\\\":\\\"Alex M <Alex@Example.com>\\\"}}\"}]}")
+    provide { TestHost, McpTransport.Scripted(script.share()), Ado.Mcp(std.sys.EnvMap.empty()) } {
+        configure_ado("[]")?
+        let facts = ports.Ado.work_item_facts(12, std.time.seconds(5))?
+        assert facts.area_path == .Some("Proj\\Core")
+        assert facts.assigned_to_email == .Some("alex@example.com")
+        // A reply about a different item tells nothing about this one.
+        let other = ports.Ado.work_item_facts(13, std.time.seconds(5))?
+        assert other.area_path is .None && other.assigned_to_email is .None
+    }
+}

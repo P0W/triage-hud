@@ -1,0 +1,264 @@
+namespace comms;
+
+// MCP over a child process: one JSON message per line on stdin and stdout.
+
+const STARTUP_TIMEOUT_SECS: u64 = 60
+const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3
+const MAX_LINE_BYTES: u64 = 33554432
+const IO_SLICE_NS: u64 = 20000000
+const NANOS: u64 = 1000000000
+
+struct StdioConn {
+    spec: domain.McpServerSpec
+    child: std.sys.IoChild
+    input: std.bytes.Bytes
+    next_id: u64
+    timeouts: u32
+}
+
+/// At most one running server process.
+struct StdioSlot {
+    conns: Vec<StdioConn> = []
+}
+
+@derive(Copy)
+priv enum PipeFault {
+    TimedOut,
+    Stalled,
+    Closed,
+}
+
+fn kill_server(mut slot: StdioSlot) needs { std.sys.Process } {
+    while !slot.conns.is_empty() {
+        try {
+            let conn = slot.conns.pop()?
+            let StdioConn { spec: _, child, input: _, next_id: _, timeouts: _ } = conn
+            child.abort()
+        } catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn deadline_in(secs: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + secs * NANOS
+}
+
+priv fn remaining(until: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= until { 0 } else { until - now }
+}
+
+priv fn has_exited(mut conn: StdioConn) -> bool {
+    try { conn.child.try_wait()?.is_some() } catch { std.sys.IoError { .. } => true }
+}
+
+/// Reads whatever stdout has within one slice; `.Closed` at end of output.
+priv fn fill(mut conn: StdioConn, wait_ns: u64) -> () fails { PipeFault } {
+    let got: Option<u64> = try { .Some(conn.child.read_stdout_within(mut conn.input, wait_ns)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) },
+    }
+    if got == .Some(0) { fail PipeFault.Closed }
+    if conn.input.len() > MAX_LINE_BYTES { fail PipeFault.Closed }
+}
+
+priv fn take_line(mut conn: StdioConn) -> Option<str> {
+    for i in 0..conn.input.len() {
+        if conn.input.byte(i) == '\n' {
+            let line = std.bytes.Bytes.new()
+            line.push_bytes(conn.input.view_of()[0..i])
+            conn.input.consume(i + 1)
+            return .Some(line.into_str_lossy())
+        }
+    }
+    .None
+}
+
+priv fn send_line(mut conn: StdioConn, line: str, until: u64) -> () needs { std.sys.Clock } fails { PipeFault } {
+    let frame = std.bytes.Bytes.new()
+    frame.push_str(line)
+    frame.push_str("\n")
+    let sent: u64 = 0
+    while sent < frame.len() {
+        let wrote: Option<u64> = try { .Some(conn.child.write_some(frame.view_of()[sent..frame.len()])?) } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { .None } else { fail PipeFault.Closed },
+        }
+        match wrote {
+            .Some(n) => sent += n,
+            .None => {
+                if remaining(until) == 0 { fail PipeFault.Stalled }
+                // The server may be blocked writing to us, so keep reading.
+                fill(mut conn, IO_SLICE_NS)?
+            },
+        }
+    }
+}
+
+/// The reply to request `id`, skipping blank lines, logs, notifications and late replies.
+priv fn receive(mut conn: StdioConn, id: u64, until: u64) -> Reply needs { std.sys.Clock } fails { PipeFault } {
+    loop {
+        while take_line(mut conn) is .Some(line) {
+            if reply_in(line, id) is .Some(reply) { return reply }
+        }
+        let left = remaining(until)
+        if left == 0 { fail PipeFault.TimedOut }
+        try { fill(mut conn, if left < IO_SLICE_NS * 10 { left } else { IO_SLICE_NS * 10 })? } catch {
+            fault => {
+                // A last reply may arrive without its newline.
+                if reply_in(conn.input.clone().into_str_lossy(), id) is .Some(reply) { return reply }
+                fail fault
+            },
+        }
+    }
+}
+
+priv fn reply_in(line: str, id: u64) -> Option<Reply> {
+    if line.trim().len() == 0 { return .None }
+    let reply = try { read_reply(line, id)? } catch { std.json.Bad { .. } => return .None }
+    match reply {
+        .Unrelated => .None,
+        other => .Some(other),
+    }
+}
+
+priv fn start(server: domain.McpServer, timeout_secs: u64, budget: Option<u64>) -> StdioConn
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { domain.AppError }
+{
+    let domain.McpServerSpec.Stdio { command, args, env } = server.spec else {
+        fail transient(server.key, "not a stdio server")
+    }
+    let cmd = server_command(command, args, env)?
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = std.sys.Stream.Null
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        std.sys.IoError { kind, .. } => fail transient(server.key, launch_failed(redact_endpoint(server.spec), "$kind")),
+    }
+    let conn = StdioConn { spec: server.spec.clone(), child, input: std.bytes.Bytes.new(), next_id: 1, timeouts: 0 }
+    let wait_secs = if timeout_secs > STARTUP_TIMEOUT_SECS { timeout_secs } else { STARTUP_TIMEOUT_SECS }
+    let failure = handshake(mut conn, server.key, wait_secs, budget)
+    if failure is .Some(e) {
+        let StdioConn { spec: _, child: dead, input: _, next_id: _, timeouts: _ } = conn
+        dead.abort()
+        fail e.clone()
+    }
+    conn
+}
+
+priv fn handshake(mut conn: StdioConn, key: str, wait_secs: u64, budget: Option<u64>) -> Option<domain.AppError> needs { std.sys.Clock } {
+    let full = deadline_in(wait_secs)
+    let until = capped(full, budget)
+    let id = conn.next_id
+    conn.next_id += 1
+    let outcome: Option<domain.AppError> = try {
+        send_line(mut conn, request_line(id, "initialize", initialize_params()), until)?
+        match receive(mut conn, id, until)? {
+            .Failed { detail, .. } => .Some(transient(key, "initialize failed: $detail")),
+            _ => {
+                send_line(mut conn, notification_line("notifications/initialized"), until)?
+                .None
+            },
+        }
+    } catch {
+        PipeFault.TimedOut => .Some(transient(key, if until < full { OUT_OF_TIME } else { "did not start within ${wait_secs}s" })),
+        PipeFault.Stalled => .Some(transient(key, "server stopped reading requests")),
+        PipeFault.Closed => .Some(transient(key, "server exited without answering")),
+    }
+    outcome
+}
+
+const SIGN_IN_PHRASES: [str; 11] = [
+    "aadsts", "invalidauthenticationtoken", "token has expired", "token is expired", "token expired",
+    "401 unauthorized", "status code 401", "authentication failed", "az login", "vs30063", "interaction_required",
+]
+
+priv fn names_sign_in(detail: str) -> bool {
+    let lower = std.text.ascii_lower_str(detail)
+    SIGN_IN_PHRASES.any({ phrase => lower.contains(phrase) })
+}
+
+/// Whether the server says its own sign-in is no longer accepted. Only failures are read, as
+/// a successful result may quote someone's message about signing in.
+fn is_signed_out(outcome: Result<str, domain.AppError>) -> bool {
+    match outcome {
+        .Err(e) => e is .McpToolError { detail, .. } && names_sign_in(detail),
+        .Ok(result) => {
+            if !is_error_result(result) { return false }
+            let payload = tool_payload(result)
+            let results = list_at(payload, "results")
+            if results.is_empty() { return names_sign_in(result) }
+            !results.any({ r => number_at(r, "statusCode") != .Some(401) })
+        },
+    }
+}
+
+/// One request. A server whose sign-in is no longer accepted is replaced, so that it signs in
+/// afresh; a read is then asked once more, and a write is left to the user.
+fn stdio_request(mut slot: StdioSlot, server: domain.McpServer, method: str, params: str, write: bool, timeout_secs: u64, budget: Option<u64>) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { domain.AppError }
+{
+    let outcome = try ask_server(mut slot, server, method, params, write, timeout_secs, budget)
+    if is_signed_out(outcome) {
+        kill_server(mut slot)
+        if !write {
+            outcome = try ask_server(mut slot, server, method, params, write, timeout_secs, budget)
+            if is_signed_out(outcome) {
+                kill_server(mut slot)
+                fail domain.AppError.McpAuthExpired { server: server.key.clone(), detail: "it still rejects the sign-in after a restart" }
+            }
+        }
+    }
+    match outcome {
+        .Ok(result) => result.clone(),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// One request on the running server, starting it first when needed. A write is sent once.
+priv fn ask_server(mut slot: StdioSlot, server: domain.McpServer, method: str, params: str, write: bool, timeout_secs: u64, budget: Option<u64>) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { domain.AppError }
+{
+    if expired(budget) { fail transient(server.key, OUT_OF_TIME) }
+    if !slot.conns.is_empty() && (slot.conns[0].spec != server.spec || has_exited(mut slot.conns[0])) {
+        kill_server(mut slot)
+    }
+    if slot.conns.is_empty() { slot.conns.push(start(server, timeout_secs, budget)?) }
+    if expired(budget) { fail transient(server.key, OUT_OF_TIME) }
+    let id = slot.conns[0].next_id
+    slot.conns[0].next_id += 1
+    let full = deadline_in(timeout_secs)
+    let until = capped(full, budget)
+    let line = request_line(id, method, params)
+    let outcome: Result<Reply, PipeFault> = try {
+        send_line(mut slot.conns[0], line, until)?
+        .Ok(receive(mut slot.conns[0], id, until)?)
+    } catch {
+        fault => .Err(fault),
+    }
+    match outcome {
+        .Ok(reply) => {
+            slot.conns[0].timeouts = 0
+            match reply {
+                .Result(result) => result.clone(),
+                .Failed { code, detail } => fail error_from_reply(server.key, code, detail, write),
+                .Unrelated => fail unanswered(server.key, write, "unreadable reply"),
+            }
+        },
+        .Err(fault) => match fault {
+            .TimedOut => {
+                if until < full { fail unanswered(server.key, write, OUT_OF_TIME) }
+                slot.conns[0].timeouts += 1
+                if slot.conns[0].timeouts >= MAX_CONSECUTIVE_TIMEOUTS { kill_server(mut slot) }
+                fail unanswered(server.key, write, "no answer within ${timeout_secs}s")
+            },
+            .Stalled => {
+                kill_server(mut slot)
+                fail unanswered(server.key, write, if until < full { OUT_OF_TIME } else { "server stopped reading requests" })
+            },
+            .Closed => {
+                kill_server(mut slot)
+                fail unanswered(server.key, write, "server exited without answering")
+            },
+        },
+    }
+}

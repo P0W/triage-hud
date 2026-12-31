@@ -1,0 +1,10 @@
+Package {
+    name: "store"
+    version: "0.1.0"
+    caps: [.Fs, .Clock, .Random, .Stdio]
+    deps: [
+        Dep { name: "domain" }
+        Dep { name: "ports" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

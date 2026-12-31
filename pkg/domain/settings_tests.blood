@@ -1,0 +1,57 @@
+namespace domain;
+
+test "the first-run config is the defaults with ADO scoping off" {
+    let expected = Settings { ado_scope: AdoScopeSettings { enabled: false } }
+    assert Settings.from_toml(DEFAULT_CONFIG_TOML)? == expected
+}
+
+test "settings survive a write and a read, including quotes and backslashes" {
+    let s = Settings {
+        monitor_only: false,
+        user: UserSettings { display_name: "A \"B\"", email: "a@b.com", aliases: ["al"] },
+        mcp: McpSettings { tool_overrides: [NameValue { name: "workiq_fetch", value: "fetch" }] },
+        ado_scope: AdoScopeSettings { area_paths: [r"Proj\Core"], out_of_scope_bug_policy: .Skip },
+        polling: PollingSettings { include_read_mail: true, enabled_sources: [.Outlook] },
+        overlay: OverlaySettings { position_mode: .CursorClamped, opacity_percent: 30, reduced_motion: true },
+        replies: ReplySettings { review_in_app: false, caption: "By \"{name}\"", teams_api_url: "https://teams.microsoft.com/api/chatsvc/emea/v1" },
+    }
+    assert Settings.from_toml(s.to_toml())? == s
+}
+
+test "the small print names the user and can be turned off" {
+    let s = Settings { user: UserSettings { display_name: " Alex ", email: "alex@contoso.com" } }
+    for name in ["Alex", "Alex Doe", "Doe, Alex"] {
+        s.user.display_name = name.clone()
+        assert s.reply_caption() == "🤖 Drafted for Alex"
+    }
+    s.replies.caption = "By {name}"
+    assert s.reply_caption() == "By Doe, Alex"
+    s.user.display_name = ""
+    assert s.reply_caption() == "By alex@contoso.com"
+    s.replies.caption = " "
+    assert s.reply_caption() == ""
+}
+
+test "wrong types, bad values and out-of-range settings are rejected with a reason" {
+    let cases = [
+        "monitor_only = \"yes\"",
+        "[polling]\ninterval_secs = 5",
+        "[polling]\nenabled_sources = [\"slack\"]",
+        "[agents]\nmax_parallel_subagents = -1",
+        "[overlay]\nwidth_px = 100",
+        "[replies]\nteams_api_url = \"https://teams.cloud.microsoft.example.com/api/v1\"",
+        "[replies]\nteams_api_url = \"http://teams.cloud.microsoft/api/v1\"",
+        "[overlay]\nopacity_percent = 19",
+        "[overlay]\nopacity_percent = 101",
+        "not toml",
+    ]
+    for text in cases {
+        let message = try {
+            let _ = Settings.from_toml(text)?
+            ""
+        } catch {
+            e => e.message(),
+        }
+        assert message.starts_with("Configuration error: ")
+    }
+}

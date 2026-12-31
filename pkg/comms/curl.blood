@@ -1,0 +1,206 @@
+namespace comms;
+
+// The system `curl` command line and what it prints. The URL, headers, token and body go to
+// `curl` as a config file on stdin, never as arguments.
+
+/// `value` as a quoted curl config parameter.
+priv fn config_quoted(value: str) -> str {
+    let out = "\""
+    let copied: u64 = 0
+    for i in 0..value.len() {
+        let escape = match value.byte(i) {
+            '\\' => "\\\\",
+            '"' => "\\\"",
+            '\t' => "\\t",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            0x0B => "\\v",
+            _ => "",
+        }
+        if escape.len() == 0 { continue }
+        out.push(value[copied..i])
+        out.push(escape)
+        copied = i + 1
+    }
+    out.push(value[copied..value.len()])
+    out.push("\"")
+    out
+}
+
+priv fn is_header_name(name: str) -> bool {
+    if name.len() == 0 { return false }
+    for i in 0..name.len() {
+        if !is_token_byte(name.byte(i), "!#$$%&'*+-.^_`|~") { return false }
+    }
+    true
+}
+
+priv fn is_header_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < 32 && b != '\t') || b == 127 { return false }
+    }
+    true
+}
+
+/// Headers by name without case, later ones replacing earlier ones; unusable ones are left out.
+priv fn merged_headers(headers: Vec<domain.NameValue>) -> Vec<domain.NameValue> {
+    let out: Vec<domain.NameValue> = []
+    for h in headers {
+        if !is_header_name(h.name) || !is_header_value(h.value) { continue }
+        let replaced = false
+        for i in 0..out.len() {
+            if std.text.eq_ignore_ascii_case(out[i].name, h.name) {
+                out[i] = h.clone()
+                replaced = true
+            }
+        }
+        if !replaced { out.push(h.clone()) }
+    }
+    out
+}
+
+/// The config file for one POST of `body` to `url`, or a GET without one.
+fn curl_config(url: str, headers: Vec<domain.NameValue>, body: Option<str>, max_time_secs: u64) -> str {
+    let out = "silent\nshow-error\nno-buffer\ninclude\nsuppress-connect-headers\ngloboff\n"
+    out.push("proto = \"=http,https\"\n")
+    out.push("max-time = ${max_time_secs}\n")
+    out.push("url = ${config_quoted(url)}\n")
+    for h in merged_headers(headers) {
+        let line = if h.value.len() == 0 { "${h.name};" } else { "${h.name}: ${h.value}" }
+        out.push("header = ${config_quoted(line)}\n")
+    }
+    if body is .Some(text) {
+        out.push("header = \"Expect:\"\n")
+        out.push("data-raw = ${config_quoted(text)}\n")
+    }
+    out
+}
+
+/// Whether `url` can be handed to curl as an HTTP endpoint.
+fn is_http_url(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) { return false }
+    for i in 0..url.len() {
+        if url.byte(i) <= ' ' || url.byte(i) == 127 { return false }
+    }
+    url_host(url).len() > 0
+}
+
+/// Curl exit codes that mean no request reached the server.
+fn never_sent(exit_code: i32) -> bool {
+    let codes: Vec<i32> = [1, 3, 5, 6, 7, 35, 53, 54, 58, 59, 60, 66, 77, 83, 90, 91, 97]
+    for c in codes {
+        if c == exit_code { return true }
+    }
+    false
+}
+
+/// Whether curl failed before the request could reach the server. Exit 56 is also a connection
+/// lost after sending, so only a refused proxy tunnel counts.
+fn never_connected(exit_code: i32, errors: str) -> bool {
+    never_sent(exit_code)
+        || (exit_code == 56 && (errors.contains("CONNECT tunnel failed") || errors.contains("from proxy after CONNECT")))
+}
+
+struct HttpHead {
+    status: u64
+    content_type: str = ""
+    session_id: Option<str> = .None
+    body_start: u64 = 0
+}
+
+/// The end of the line starting at `from`, excluding `\r\n`, and the start of the next one.
+priv fn line_at(text: str, from: u64) -> Option<(u64, u64)> {
+    for i in from..text.len() {
+        if text.byte(i) == '\n' {
+            let end = if i > from && text.byte(i - 1) == '\r' { i - 1 } else { i }
+            return .Some((end, i + 1))
+        }
+    }
+    .None
+}
+
+/// The final response head in `curl --include` output, once it has all arrived.
+fn parse_head(output: str) -> Option<HttpHead> {
+    let at: u64 = 0
+    loop {
+        let .Some(status_line) = line_at(output, at) else { return .None }
+        let line = output[at..status_line.0].clone()
+        if !line.starts_with("HTTP/") { return .None }
+        let .Some(space) = find_in(line, " ") else { return .None }
+        let status: u64 = 0
+        let i = space + 1
+        while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' {
+            status = status * 10 + (line.byte(i) - '0').to_u64()
+            i += 1
+            if status > 999 { return .None }
+        }
+        let head = HttpHead { status }
+        at = status_line.1
+        loop {
+            let .Some(next) = line_at(output, at) else { return .None }
+            let header = output[at..next.0].clone()
+            at = next.1
+            if header.len() == 0 { break }
+            let .Some(colon) = find_in(header, ":") else { continue }
+            let name = std.text.ascii_lower_str(header[0..colon].clone())
+            let value = header[colon + 1..header.len()].trim().clone()
+            if name == "content-type" { head.content_type = std.text.ascii_lower_str(value) }
+            if name == "mcp-session-id" && value.len() > 0 { head.session_id = .Some(value.clone()) }
+        }
+        if status >= 200 {
+            head.body_start = at
+            return .Some(head)
+        }
+    }
+}
+
+/// Where event-stream parsing has reached.
+struct SseScan {
+    at: u64 = 0
+    data: str = ""
+    has_data: bool = false
+}
+
+/// The reply to `id` among the events completed since the last call. With `ended`, a final
+/// event without its blank line counts too.
+fn sse_reply(mut scan: SseScan, body: str, id: u64, ended: bool) -> Option<Reply> {
+    loop {
+        let found: Option<(u64, u64)> = line_at(body, scan.at)
+        let line = ""
+        match found {
+            .Some(next) => {
+                line = body[scan.at..next.0].clone()
+                scan.at = next.1
+            },
+            .None => {
+                if !ended || scan.at >= body.len() { break }
+                line = body[scan.at..body.len()].clone()
+                scan.at = body.len()
+            },
+        }
+        if line.len() == 0 {
+            if end_event(mut scan, id) is .Some(reply) { return .Some(reply) }
+        } else if line.starts_with("data:") {
+            let from: u64 = if line.len() > 5 && line.byte(5) == ' ' { 6 } else { 5 }
+            if scan.has_data { scan.data.push("\n") }
+            scan.data.push(line[from..line.len()])
+            scan.has_data = true
+        }
+    }
+    if ended { return end_event(mut scan, id) }
+    .None
+}
+
+priv fn end_event(mut scan: SseScan, id: u64) -> Option<Reply> {
+    if !scan.has_data { return .None }
+    let data = scan.data.clone()
+    scan.data = ""
+    scan.has_data = false
+    let reply = try { read_reply(data, id)? } catch { std.json.Bad { .. } => return .None }
+    match reply {
+        .Unrelated => .None,
+        other => .Some(other),
+    }
+}

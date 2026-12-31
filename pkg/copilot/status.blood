@@ -1,0 +1,72 @@
+namespace copilot;
+
+// Models, sign-in and the connection's lifetime.
+
+const QUERY_TIMEOUT_SECS: u64 = 30
+
+fn signed_out(hint: str) -> domain.CopilotAuthStatus {
+    domain.CopilotAuthStatus { account_login: .None, error_hint: .Some(hint.clone()) }
+}
+
+fn optional_text(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+}
+
+fn query(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, generation: u64, method: str) -> std.json.Value
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { Failure }
+{
+    let result = call(conn, generation, method, "{}", QUERY_TIMEOUT_SECS)?
+    try { std.json.Value.parse(result)? } catch {
+        std.json.Bad { .. } => fail Failure.Rpc { code: 0, message: "unreadable reply", details: "" },
+    }
+}
+
+fn map_auth_status(value: std.json.Value) -> domain.CopilotAuthStatus {
+    let authenticated = is_true(value, "isAuthenticated")
+    domain.CopilotAuthStatus {
+        authenticated,
+        setup: if authenticated { .None } else { .Some(.SignIn) },
+        account_login: optional_text(value, "login"),
+        auth_source: optional_text(value, "authType") ?? "cached_copilot_cli",
+        error_hint: if authenticated { .None } else { .Some(domain.COPILOT_SIGN_IN_HINT.clone()) },
+    }
+}
+
+pub fn auth_status_on(conn: view std.sync.Shared<std.sync.Mutex<Conn>>) -> domain.CopilotAuthStatus
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let ready = try { conn.with_mutex(|mut c: Conn| -> Option<u64> {
+        if c.launch.awaiting_install && !(std.sys.Fs.exists(c.launch.program) ?? false) { return .None }
+        .Some(ensure(mut c)?)
+    }) } catch {
+        e => return signed_out(e.message()),
+    }
+    let .Some(generation) = ready else {
+        return domain.CopilotAuthStatus {
+            account_login: .None, setup: .Some(.Install),
+            error_hint: .Some("Install GitHub Copilot CLI with Windows Package Manager, then choose Reconnect Copilot. If installation is blocked, contact IT."),
+        }
+    }
+    try { map_auth_status(query(conn, generation, "auth.getStatus")?) } catch {
+        e => signed_out("Failed checking cached Copilot login: ${e.describe()}"),
+    }
+}
+
+pub fn models_on(conn: view std.sync.Shared<std.sync.Mutex<Conn>>) -> Vec<domain.ModelInfo>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { domain.AppError }
+{
+    let generation = conn.with_mutex(|mut c: Conn| -> u64 { ensure(mut c)? })
+    for _ in 0..LIST_READS {
+        let epoch = models_epoch(conn)
+        let models: Vec<domain.ModelInfo> = try { read_models(conn, generation)? } catch {
+            e => fail domain.AppError.CopilotRuntime("Failed listing Copilot models: ${e.describe()}"),
+        }
+        if keep(conn, epoch, models, true) { return models }
+    }
+    fail domain.AppError.CopilotRuntime("Failed listing Copilot models: the sign-in kept changing")
+}

@@ -1,0 +1,127 @@
+namespace engine;
+
+/// Where the app keeps its files. The app fills this from the OS folders.
+pub struct Paths {
+    pub config_dir: str
+    pub data_dir: str
+}
+
+pub fn Paths.config_file(p: Paths) -> str { std.path.join(p.config_dir, "config.toml") }
+pub fn Paths.style_file(p: Paths) -> str { std.path.join(p.config_dir, "style.md") }
+pub fn Paths.database(p: Paths) -> str { std.path.join(p.data_dir, "state.db") }
+pub fn Paths.lock_file(p: Paths) -> str { std.path.join(p.data_dir, "instance.lock") }
+pub fn Paths.logs_dir(p: Paths) -> str { std.path.join(p.data_dir, "logs") }
+/// The Copilot CLI's home, kept apart from the user's own.
+pub fn Paths.copilot_dir(p: Paths) -> str { std.path.join(p.data_dir, "copilot") }
+
+pub enum StartError {
+    /// Another instance holds the data folder.
+    AlreadyRunning
+    Failed(domain.AppError)
+}
+
+pub fn StartError.message(e: StartError) -> str {
+    match e {
+        .AlreadyRunning => "Triage HUD is already running",
+        .Failed(err) => err.message(),
+    }
+}
+
+/// A claimed data folder. Holding `lock` keeps other instances out until it is dropped by
+/// `run` or `release`.
+pub struct Instance {
+    pub lock: std.os.Fd
+    pub paths: Paths
+    pub first_run: bool
+    pub settings: domain.Settings
+    pub log_filter: str = "info"
+    /// Why `config.toml` could not be used; the file is left as it is.
+    pub settings_error: Option<str>
+    pub style_md: str
+}
+
+pub fn Instance.release(move i: Instance) needs { std.sys.Fs } {
+    let Instance { lock, .. } = move i
+    std.sys.Fs.close_quiet(move lock)
+}
+
+priv fn io_failed(e: std.sys.IoError) -> StartError {
+    StartError.Failed(domain.AppError.Io("$e"))
+}
+
+priv fn take_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { StartError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow) catch {
+        e => fail io_failed(e),
+    }
+    let locked: Option<std.sys.IoError> = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    match locked {
+        .None => fd,
+        .Some(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            if e.kind == std.sys.IoKind.WouldBlock { fail StartError.AlreadyRunning }
+            fail io_failed(e)
+        },
+    }
+}
+
+priv fn write_if_missing(path: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew) catch {
+        e => {
+            if e.kind == std.sys.IoKind.Exists { return false }
+            fail e
+        },
+    }
+    let written = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close(move fd)?
+    if written is .Err { error } { fail error }
+    true
+}
+
+priv fn read_optional(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, .. } => .Err("$kind: $path"),
+        std.Malformed { .. } => .Err("$path is not valid UTF-8"),
+    }
+}
+
+priv fn load_settings(path: str) -> (domain.Settings, Option<str>) needs { std.sys.Fs } {
+    match read_optional(path) {
+        .Err(e) => (domain.Settings {}, .Some("Cannot read config.toml: $e")),
+        .Ok(text) => try { (domain.Settings.from_toml(text)?, Option<str>.None) } catch {
+            e => (domain.Settings {}, .Some(e.message())),
+        },
+    }
+}
+
+/// Create the folders, refuse a second instance, write the first-run settings and style guide,
+/// and read them.
+pub fn claim(paths: Paths) -> Instance needs { std.sys.Fs } fails { StartError } {
+    try {
+        std.sys.Fs.make_dir_all(paths.config_dir)?
+        std.sys.Fs.make_dir_all(paths.data_dir)?
+    } catch {
+        e => fail io_failed(e),
+    }
+    let lock = take_lock(paths.lock_file())?
+    let first_run: bool = try {
+        std.sys.Fs.make_dir_all(paths.copilot_dir())?
+        let _ = write_if_missing(paths.style_file(), domain.DEFAULT_STYLE_MD)?
+        write_if_missing(paths.config_file(), domain.DEFAULT_CONFIG_TOML)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move lock)
+            fail io_failed(e)
+        },
+    }
+    let (settings, settings_error) = load_settings(paths.config_file())
+    let style_md = match read_optional(paths.style_file()) {
+        .Ok(text) => text,
+        .Err(_) => domain.DEFAULT_STYLE_MD.clone(),
+    }
+    Instance { lock, paths: paths.clone(), first_run, settings, settings_error, style_md }
+}

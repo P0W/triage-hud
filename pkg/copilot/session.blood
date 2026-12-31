@@ -1,0 +1,658 @@
+namespace copilot;
+
+// One completion, one session: create it with exactly the granted tools, send the prompt,
+// answer its permission and tool requests, then delete it.
+
+const SCOPE_TOOL: str = "check_work_item_org_scope"
+const SCOPE_TOOL_DEFINITION: str = "{\"name\":\"check_work_item_org_scope\",\"description\":\"Deterministically checks if an ADO Bug/Task area path and assignee fall within the configured org leader hierarchy and area paths.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"workItemId\":{\"type\":\"integer\",\"description\":\"Azure DevOps work item ID\"},\"areaPath\":{\"type\":\"string\",\"description\":\"Work item System.AreaPath\"},\"assignedToEmail\":{\"type\":\"string\",\"description\":\"Assigned engineer email if present\"}},\"required\":[\"workItemId\",\"areaPath\"]},\"hasHandler\":true}"
+const CREATE_TIMEOUT_SECS: u64 = 60
+const OPTIONS_TIMEOUT_SECS: u64 = 30
+const ABORT_TIMEOUT_SECS: u64 = 5
+const DELETE_TIMEOUT_SECS: u64 = 5
+const DELETE_ATTEMPTS: u64 = 3
+/// The longest one pass over failed deletions goes on for.
+const SWEEP_NS: u64 = 10_000_000_000
+const CLEANUP_SECS: u64 = 5
+const MODEL_ATTEMPTS: u64 = 3
+/// The server the CLI attaches by itself.
+const BUILTIN_MCP_SERVERS: str = "\"disabledServers\":[\"github-mcp-server\"]"
+
+/// Kept apart from `comms`' write policy as a second check: nothing outside these names is
+/// ever offered to a model, whatever the grant says.
+const WORKIQ_READ_TOOLS: [str; 4] = ["fetch", "ask", "get_schema", "search_paths"]
+const ADO_READ_TOOLS: [str; 22] = [
+    "advsec_alerts", "core_list_project_teams", "core_list_projects", "pipelines_build",
+    "pipelines_build_log", "pipelines_definition", "pipelines_run", "repo_branch", "repo_file",
+    "repo_pull_request", "repo_pull_request_thread", "repo_repository", "repo_search_commits",
+    "search_code", "search_wiki", "search_workitem", "wiki", "wit_backlog", "wit_query",
+    "wit_work_item", "wit_work_item_attachment", "work",
+]
+
+/// An attached server and the read tools of it that survived the check.
+struct Server {
+    server: domain.McpServer
+    tools: Vec<str>
+}
+
+/// Everything one session may use.
+struct Tools {
+    servers: Vec<Server> = []
+    scope: Option<domain.ScopeContext> = .None
+    /// Shell and file tools are granted.
+    local: bool = false
+    /// Where a local check works; set once the session has an id.
+    folder: str = ""
+}
+
+/// What the session's events added up to.
+struct Turn {
+    tools_called: Vec<str> = []
+    scope_verdicts: Vec<domain.WorkItemScopeVerdict> = []
+    error: str = ""
+    /// The model the events name, if they name one.
+    model: str = ""
+    fault: Fault = .Other
+}
+
+/// What went wrong, as far as it decides whether asking again can help.
+@derive(Copy)
+enum Fault {
+    Other,
+    Model,
+    SignIn,
+    Silent,
+    Lost,
+}
+
+fn is_read_tool(kind: domain.McpServerKind, tool: str) -> bool {
+    let name = std.text.ascii_lower_str(tool.trim())
+    match kind {
+        .WorkIq => {
+            for allowed in WORKIQ_READ_TOOLS {
+                if name == allowed { return true }
+            }
+        },
+        .Ado => {
+            for allowed in ADO_READ_TOOLS {
+                if name == allowed { return true }
+            }
+        },
+    }
+    false
+}
+
+fn granted_tools(grant: domain.ToolGrant) -> Tools {
+    let attachments: Vec<domain.McpAttachment> = match grant {
+        .None => [],
+        .ReadOnly { servers } => servers.clone(),
+        .WorkItemScope { servers, .. } => servers.clone(),
+        .LocalCheck { servers } => servers.clone(),
+    }
+    let tools = Tools {
+        local: grant is .LocalCheck { .. },
+        scope: match grant {
+            .WorkItemScope { scope, .. } => .Some(scope.clone()),
+            _ => .None,
+        },
+    }
+    for attachment in attachments {
+        let safe: Vec<str> = []
+        for tool in attachment.allowed_tools {
+            if is_read_tool(attachment.kind, tool) { safe.push(tool.clone()) }
+        }
+        // A server with nothing safe to offer is not attached at all.
+        if !safe.is_empty() { tools.servers.push(Server { server: attachment.server.clone(), tools: safe }) }
+    }
+    tools
+}
+
+/// Why `grant` is more than `role` may have, if it is.
+fn grant_problem(role: domain.ModelRole, grant: domain.ToolGrant) -> Option<str> {
+    let .Specialist(specialist) = role else {
+        return if grant is .None { .None } else { .Some("only a Specialist may use tools") }
+    }
+    // A local check may need to read the conversation as well as Azure DevOps.
+    if specialist == .LocalCheck {
+        return if grant is .WorkItemScope { .. } { .Some("the scope tool is only for the work-item-scope Specialist") } else { .None }
+    }
+    let kind: domain.McpServerKind = if specialist == .ThreadContext { .WorkIq } else { .Ado }
+    let servers: Vec<domain.McpAttachment> = match grant {
+        .None => [],
+        .ReadOnly { servers } => servers.clone(),
+        .WorkItemScope { servers, .. } => {
+            if specialist != .WorkItemScope { return .Some("the scope tool is only for the work-item-scope Specialist") }
+            servers.clone()
+        },
+        .LocalCheck { .. } => return .Some("only the local-check Specialist may run commands"),
+    }
+    for s in servers {
+        if s.kind != kind { return .Some("this Specialist may not use that MCP server") }
+    }
+    .None
+}
+
+fn json_strings(items: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+fn json_pairs(pairs: Vec<domain.NameValue>) -> str {
+    let out: str = "{"
+    for i in 0..pairs.len() {
+        if i > 0 { out.push(",") }
+        out.push("${std.json.encode(pairs[i].name)}:${std.json.encode(pairs[i].value)}")
+    }
+    out.push("}")
+    out
+}
+
+fn server_entry(s: Server) -> str {
+    let spec = match s.server.spec {
+        .Http { url, headers } => "\"type\":\"http\",\"url\":${std.json.encode(url)},\"headers\":${json_pairs(headers)}",
+        .Stdio { command, args, env } => "\"type\":\"stdio\",\"command\":${std.json.encode(command)},\"args\":${json_strings(args)},\"env\":${json_pairs(env)}",
+    }
+    "${std.json.encode(s.server.key)}:{$spec,\"tools\":${json_strings(s.tools)}}"
+}
+
+/// `session.create` parameters. `availableTools` is always present: without it the CLI turns
+/// its own shell and file tools on. An empty `model` leaves the choice to the CLI.
+fn create_params(request: domain.CompletionRequest, model: str, session_id: str, tools: Tools) -> str {
+    let available: Vec<str> = []
+    let servers: str = ""
+    for s in tools.servers {
+        for tool in s.tools { available.push("mcp:${s.server.key}-$tool") }
+        if servers.len() > 0 { servers.push(",") }
+        servers.push(server_entry(s))
+    }
+    if tools.local {
+        for tool in LOCAL_TOOLS { available.push("builtin:$tool") }
+    }
+    let definitions = if tools.scope.is_some() {
+        available.push("custom:${SCOPE_TOOL}")
+        SCOPE_TOOL_DEFINITION.clone()
+    } else {
+        ""
+    }
+    let mcp = if servers.len() > 0 {
+        "\"mcp\":{\"servers\":{$servers},$BUILTIN_MCP_SERVERS,\"envValueMode\":\"direct\",\"enableApps\":false,\"oauthTokenStorage\":\"persistent\"},"
+    } else {
+        "\"mcp\":{$BUILTIN_MCP_SERVERS},"
+    }
+    let named = if model.is_empty() { "" } else { "\"model\":${std.json.encode(model)}," }
+    let folder = if tools.folder.is_empty() { "" } else { "\"workingDirectory\":${std.json.encode(tools.folder)}," }
+    let head = "\"sessionId\":${std.json.encode(session_id)},$named$folder\"clientName\":\"triage-hud\",\"systemMessage\":{\"mode\":\"replace\",\"content\":${std.json.encode(request.system_prompt)}}"
+    let offered = "\"tools\":{\"definitions\":[$definitions],\"availableTools\":${json_strings(available)}},$mcp"
+    // Much of what the CLI would otherwise find on this machine is on by default: turn it off.
+    let locked = "\"enableConfigDiscovery\":false,\"permissions\":{\"request\":true},\"interaction\":{\"requestUserInput\":false,\"requestExitPlanMode\":false,\"requestAutoModeSwitch\":false,\"requestElicitation\":false},\"state\":{\"embeddingCacheStorage\":\"in-memory\",\"skipEmbeddingRetrieval\":true,\"enableCrossSessionStore\":false,\"memory\":{\"enabled\":false}},\"agents\":{\"localDiscoveryOnly\":true,\"includedBuiltinAgents\":[]},\"instructions\":{\"onDemandDiscovery\":false,\"skipCustomInstructions\":true},\"hooks\":{\"enableHostHooks\":false,\"enableRepositoryHooks\":false,\"hasHandlers\":false},\"git\":{\"enableHostGitOperations\":false},\"skills\":{\"enabled\":false,\"includedBuiltinSkills\":[]},\"github\":{\"telemetryEnabled\":false},\"experiments\":{\"enableExperimentalMode\":false},\"inference\":{},\"policy\":{},\"events\":{},\"canvases\":{},\"extensions\":{},\"filesystem\":{},\"plugins\":{},\"execution\":{}"
+    "{$head,$offered$locked}"
+}
+
+/// Switches `session.create` does not take; no prompt is sent unless these are accepted.
+fn options_params(session_id: str) -> str {
+    "{\"sessionId\":${std.json.encode(session_id)},\"enableConfigDiscovery\":false,\"sessionCapabilities\":[],\"agents\":{\"localDiscoveryOnly\":true},\"git\":{\"coauthorEnabled\":false},\"instructions\":{\"skipCustomInstructions\":true},\"plugins\":{\"installed\":[]},\"skills\":{\"includedBuiltinSkills\":[]},\"tools\":{\"manageScheduleEnabled\":false}}"
+}
+
+fn session_params(session_id: str) -> str {
+    "{\"sessionId\":${std.json.encode(session_id)}}"
+}
+
+fn text_of(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn is_true(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(value) => value.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+/// Why a request is refused, for the model to work around; `.None` allows it. Default deny: only a
+/// granted read tool of an attached server, the granted scope tool, or what a local check may do.
+fn refusal(tools: Tools, request: std.json.Value) -> Option<str> {
+    if tools.local && local_kind(text_of(request, "kind")) { return local_refusal(tools.folder, request) }
+    if permits_tool(tools, request) { .None } else { .Some("This tool is not available in this session") }
+}
+
+fn permits_tool(tools: Tools, request: std.json.Value) -> bool {
+    let kind = text_of(request, "kind")
+    let name = text_of(request, "toolName")
+    if kind == "custom-tool" { return tools.scope.is_some() && name == SCOPE_TOOL }
+    if kind != "mcp" { return false }
+    let server_name = text_of(request, "serverName")
+    for s in tools.servers {
+        if s.server.key != server_name { continue }
+        for tool in s.tools {
+            if name == tool || name == "${server_name}-$tool" { return true }
+        }
+    }
+    false
+}
+
+/// The verdict for one call of the scope tool, as the JSON the model reads. The model's area
+/// path and assignee are ignored.
+fn check_scope(scope: domain.ScopeContext, work_item_id: u64, until: u64, mut turn: Turn) -> str
+    needs { ports.Ado, std.sys.Clock }
+{
+    let unknown = domain.WorkItemFacts { work_item_id, area_path: .None, assigned_to_email: .None }
+    // Leave the model part of the completion's time to use the answer. A blocked lookup cannot
+    // be cancelled from here, so the port is told how long it has.
+    let now = std.sys.Clock.now()
+    let allowed: u64 = if until > now { (until - now) / 4 * 3 } else { 0 }
+    let facts = if scope.enabled && allowed > 0 {
+        // Without the work item's facts it is judged on what is unknown, which keeps it in scope.
+        ports.Ado.work_item_facts(work_item_id, std.time.nanos(allowed)) ?? unknown.clone()
+    } else {
+        unknown
+    }
+    let v = evaluate_scope(scope, facts)
+    let assignee = match v.assigned_to_email {
+        .Some(email) => std.json.encode(email),
+        .None => "null",
+    }
+    let result = "{\"workItemId\":${v.work_item_id},\"areaPath\":${std.json.encode(v.area_path)},\"assignedToEmail\":$assignee,\"inScope\":${v.in_scope},\"areaMatch\":${v.area_match},\"assigneeInOrg\":${v.assignee_in_org},\"reason\":${std.json.encode(v.reason)}}"
+    turn.scope_verdicts.push(v)
+    result
+}
+
+/// The reply one event calls for, as `(method, params)`; `.None` when it needs none.
+fn on_event(event: std.json.Value, session_id: str, tools: Tools, until: u64, mut turn: Turn) -> Option<(str, str)>
+    needs { ports.Ado, std.sys.Clock }
+{
+    let kind = text_of(event, "type")
+    let .Some(data) = event.get_view("data") else { return .None }
+    let request_id = std.json.encode(text_of(data, "requestId"))
+    let head = "\"sessionId\":${std.json.encode(session_id)},\"requestId\":$request_id"
+    match kind {
+        "permission.requested" => {
+            if is_true(data, "resolvedByHook") { return .None }
+            // Older runtimes send no policy; when one forbids the host deciding, do not approve.
+            let forbidden = if data.get_view("approvalPolicy") is .Some(policy) {
+                if policy.get_view("hostAutoApprovalAllowed") is .Some(may) { !(may.as_bool() ?? false) } else { false }
+            } else {
+                false
+            }
+            let refused: Option<str> = if forbidden { .Some("Forbidden by policy") } else {
+                match data.get_view("permissionRequest") {
+                    .Some(request) => refusal(tools, request),
+                    .None => .Some("Unreadable request"),
+                }
+            }
+            let decision = match refused {
+                .None => "\"kind\":\"approve-once\"",
+                // Say why only where the model can do something about it.
+                .Some(why) => if tools.local { "\"kind\":\"reject\",\"feedback\":${std.json.encode(why)}" } else { "\"kind\":\"reject\"" },
+            }
+            .Some(("session.permissions.handlePendingPermissionRequest", "{$head,\"result\":{$decision}}"))
+        },
+        "external_tool.requested" => {
+            let answer = match tools.scope {
+                .Some(scope) if text_of(data, "toolName") == SCOPE_TOOL => {
+                    turn.tools_called.push("custom:${SCOPE_TOOL}")
+                    let work_item: Option<u64> = match data.get_view("arguments") {
+                        .Some(arguments) => match arguments.get_view("workItemId") {
+                            .Some(id) => id.as_u64(),
+                            .None => .None,
+                        },
+                        .None => .None,
+                    }
+                    match work_item {
+                        .Some(id) => "\"result\":${std.json.encode(check_scope(scope, id, until, mut turn))}",
+                        .None => "\"error\":\"Invalid check_work_item_org_scope arguments: workItemId must be an integer\"",
+                    }
+                },
+                _ => "\"error\":\"This tool is not available in this session\"",
+            }
+            .Some(("session.tools.handlePendingToolCall", "{$head,$answer}"))
+        },
+        "tool.execution_start" => {
+            let name = text_of(data, "toolName")
+            if name != SCOPE_TOOL {
+                turn.tools_called.push(if text_of(data, "mcpServerName").len() > 0 { "mcp:$name" } else { local_call(name, data) })
+            }
+            .None
+        },
+        "session.error" => {
+            let message = text_of(data, "message")
+            turn.error = safe_reason(data, message)
+            blame(mut turn, data, message)
+            .None
+        },
+        "session.start" => {
+            name_model(mut turn, text_of(data, "selectedModel"))
+            .None
+        },
+        "assistant.message" | "assistant.usage" => {
+            name_model(mut turn, text_of(data, "model"))
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn name_model(mut turn: Turn, model: str) {
+    if !model.is_empty() { turn.model = model.clone() }
+}
+
+fn blame(mut turn: Turn, data: std.json.Value, message: str) {
+    if text_of(data, "errorType") == "authentication" {
+        turn.fault = .SignIn
+    } else if blames_model(data, message) {
+        turn.fault = .Model
+    }
+}
+
+/// Note why a request failed.
+fn note_failure(mut turn: Turn, failure: Failure) {
+    match failure {
+        .Rpc { message, details, .. } => blame(mut turn, std.json.Value.parse(details) ?? std.json.Value.from_u64(0), message),
+        .TimedOut => turn.fault = .Silent,
+        .Lost => turn.fault = .Lost,
+    }
+}
+
+fn completion_failed(why: str) -> domain.AppError {
+    domain.AppError.CopilotRuntime("Copilot session completion failed: $why")
+}
+
+fn succeeded(result: str) -> bool {
+    try { is_true(std.json.Value.parse(result)?, "success") } catch { std.json.Bad { .. } => false }
+}
+
+/// The reply text of a `session.sendAndWait` result; empty when there is no response.
+fn reply_text(result: str) -> str fails { domain.AppError } {
+    let value = try { std.json.Value.parse(result)? } catch { std.json.Bad { .. } => fail completion_failed("unreadable result") }
+    if is_true(value, "aborted") { fail completion_failed("the session was aborted") }
+    let .Some(response) = value.get_view("response") else { return "" }
+    let .Some(data) = response.get_view("data") else { return "" }
+    match data.get_view("content") {
+        .Some(content) => content.as_str() ?? "",
+        .None => text_of(data, "text"),
+    }
+}
+
+/// Send the prompt and serve the session until its answer arrives. Work in progress is never
+/// cut off: only a session that goes quiet for the whole time allowed is given up on.
+fn converse(
+    conn: view std.sync.Shared<std.sync.Mutex<Conn>>,
+    generation: u64,
+    session_id: str,
+    request: domain.CompletionRequest,
+    tools: Tools,
+    mut turn: Turn,
+) -> str
+    needs { ports.Ado, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { Failure }
+{
+    let turns = if request.max_tool_turns == 0 { "" } else { ",\"maxToolTurns\":${request.max_tool_turns}" }
+    let params = "{\"sessionId\":${std.json.encode(session_id)},\"prompt\":${std.json.encode(request.user_prompt)}$turns}"
+    let id = conn.with_mutex(|mut c: Conn| -> u64 {
+        if c.generation != generation { fail Failure.Lost }
+        send(mut c, "session.sendAndWait", params)?
+    })
+    let until = deadline(request.timeout_secs)
+    loop {
+        let next = conn.with_mutex(|mut c: Conn| -> Step { step(mut c, generation, session_id, id)? })
+        if !next.events.is_empty() { until = deadline(request.timeout_secs) }
+        for raw in next.events {
+            let event = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => continue }
+            if on_event(event, session_id, tools, until, mut turn) is .Some(reply) {
+                conn.with_mutex(|mut c: Conn| {
+                    if c.generation != generation { fail Failure.Lost }
+                    post(mut c, reply.0, reply.1)?
+                })
+            }
+        }
+        if next.outcome is .Some(outcome) { return result_of(outcome)? }
+        if std.sys.Clock.now() >= until {
+            conn.with_mutex(|mut c: Conn| { forget(mut c, id) })
+            fail Failure.TimedOut
+        }
+        idle()
+    }
+}
+
+/// Stop the session's turn; whether the CLI says it did.
+fn abort_turn(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, generation: u64, session_id: str) -> bool
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+{
+    try { succeeded(call(conn, generation, "session.abort", session_params(session_id), ABORT_TIMEOUT_SECS)?) } catch {
+        Failure.TimedOut => false,
+        Failure.Lost => false,
+        Failure.Rpc { .. } => false,
+    }
+}
+
+fn plugin_hooks(options: str) -> u64 {
+    try {
+        match std.json.Value.parse(options)?.get_view("pluginHookCount") {
+            .Some(count) => count.as_u64() ?? 1,
+            .None => 0,
+        }
+    } catch { std.json.Bad { .. } => 1 }
+}
+
+/// The whole life of one session on the running child.
+fn run_session(
+    conn: view std.sync.Shared<std.sync.Mutex<Conn>>,
+    generation: u64,
+    session_id: str,
+    request: domain.CompletionRequest,
+    model: str,
+    tools: Tools,
+    mut turn: Turn,
+) -> str
+    needs { ports.Ado, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { domain.AppError }
+{
+    try { call(conn, generation, "session.create", create_params(request, model, session_id, tools), CREATE_TIMEOUT_SECS)? } catch {
+        e => {
+            note_failure(mut turn, e)
+            if e is .TimedOut { fail domain.AppError.CopilotRuntime("Timed out creating a Copilot session") }
+            fail domain.AppError.CopilotRuntime("Failed creating Copilot session: ${e.describe()}")
+        },
+    }
+    let options: str = try { call(conn, generation, "session.options.update", options_params(session_id), OPTIONS_TIMEOUT_SECS)? } catch {
+        e => {
+            note_failure(mut turn, e)
+            ""
+        },
+    }
+    if !succeeded(options) {
+        fail domain.AppError.CopilotRuntime("Failed creating Copilot session: the tool restriction was not accepted")
+    }
+    if plugin_hooks(options) > 0 {
+        fail domain.AppError.SecurityViolation("the Copilot session loaded plugin hooks")
+    }
+    let result = try { converse(conn, generation, session_id, request, tools, mut turn)? } catch {
+        e => {
+            // Waiting stopped, but the agent has not: stop it too. A turn that cannot be
+            // stopped goes on using its tools, so it ends with its process.
+            if !abort_turn(conn, generation, session_id) && e is .TimedOut {
+                conn.with_mutex(|mut c: Conn| { if c.generation == generation { lose(mut c) } })
+            }
+            note_failure(mut turn, e)
+            let why = match e {
+                Failure.TimedOut => "timed out after ${request.timeout_secs} seconds without progress",
+                _ => if turn.error.len() > 0 { turn.error.clone() } else { e.describe() },
+            }
+            fail completion_failed(why)
+        },
+    }
+    let text = reply_text(result)?
+    if text.is_empty() && turn.error.len() > 0 { fail completion_failed(turn.error) }
+    text
+}
+
+/// One session asking `model`, deleted afterwards however it ends.
+fn attempt(
+    conn: view std.sync.Shared<std.sync.Mutex<Conn>>,
+    generation: u64,
+    request: domain.CompletionRequest,
+    model: str,
+    tools: Tools,
+    mut turn: Turn,
+) -> str
+    needs { ports.Ado, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { domain.AppError }
+{
+    let session_id: str = try { "${std.Uuid.v4()?}" } catch {
+        std.os.Errno { .. } => fail domain.AppError.CopilotRuntime("Failed creating Copilot session: no random source"),
+    }
+    let offered = tools.clone()
+    if tools.local {
+        let home = conn.with_mutex(|mut c: Conn| -> str { c.launch.home.clone() })
+        offered.folder = std.path.join(std.path.join(home, "checks"), session_id)
+        std.sys.Fs.make_dir_all(offered.folder) catch {
+            std.sys.IoError { .. } => fail domain.AppError.CopilotRuntime("Failed creating a folder for local checks"),
+        }
+    }
+    // Runs after the session is discarded, which ends its commands.
+    defer remove_folder(offered.folder)
+    conn.with_mutex(|mut c: Conn| { c.inboxes.push(Inbox { session_id: session_id.clone() }) })
+    defer discard(conn, generation, session_id)
+    run_session(conn, generation, session_id, request, model, offered, mut turn)?
+}
+
+fn choose(request: domain.CompletionRequest, list: Catalog) -> str {
+    let choice = if request.role == domain.ModelRole.Verifier {
+        domain.choose_verifier_model(request.model, request.differ_from, list.models, list.excluded)
+    } else {
+        domain.choose_model(request.role, request.model, list.models, list.excluded)
+    }
+    choice.model_id.clone()
+}
+
+/// A running child to ask again after `fault`, replacing one whose sign-in was rejected or that
+/// no longer answers. Only the child that failed is replaced, not one another session started.
+fn recover(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, generation: u64, fault: Fault) -> u64
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { domain.AppError }
+{
+    let replace = match fault {
+        .SignIn => true,
+        .Silent => (try call(conn, generation, "ping", "{}", OPTIONS_TIMEOUT_SECS)) is .Err(_),
+        _ => false,
+    }
+    conn.with_mutex(|mut c: Conn| -> u64 {
+        if replace && c.generation == generation { lose(mut c) }
+        ensure(mut c)?
+    })
+}
+
+/// Complete with the best model, moving to the next when the service refuses one, and after
+/// `MODEL_ATTEMPTS` naming none. A rejected sign-in, a silent model or a lost CLI is recovered
+/// from once. Sessions are for reading, so asking again is safe.
+pub fn complete_on(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, request: domain.CompletionRequest) -> domain.CompletionResponse
+    needs { ports.Ado, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { domain.AppError }
+{
+    let started = std.time.Timer.start()
+    if grant_problem(request.role, request.grant) is .Some(problem) {
+        fail domain.AppError.SecurityViolation(problem)
+    }
+    let tools = granted_tools(request.grant)
+    let wanted: str = request.model.trim().clone()
+    let generation = conn.with_mutex(|mut c: Conn| -> u64 { ensure(mut c)? })
+    sweep(conn, generation, DELETE_TIMEOUT_SECS, std.sys.Clock.now() + SWEEP_NS)
+    let attempts: u64 = 0
+    let recovered = false
+    let silent: Vec<str> = []
+    loop {
+        let list = catalog(conn, generation)
+        for quiet in silent { list.excluded.push(quiet.clone()) }
+        let model: str = if attempts < MODEL_ATTEMPTS { choose(request, list) } else { "" }
+        attempts += 1
+        let turn = Turn {}
+        let answer: Option<str> = try { .Some(attempt(conn, generation, request, model, tools, mut turn)?) } catch {
+            e => {
+                match turn.fault {
+                    .Model if !model.is_empty() => exclude(conn, model),
+                    .SignIn | .Silent | .Lost if !recovered => {
+                        recovered = true
+                        if turn.fault is .Silent { silent.push(model.clone()) }
+                        generation = recover(conn, generation, turn.fault)?
+                    },
+                    _ => fail e,
+                }
+                .None
+            },
+        }
+        if answer is .Some(text) {
+            let unavailable_model: Option<str> = if wanted.is_empty() || wanted == model { .None } else { .Some(wanted.clone()) }
+            return domain.CompletionResponse {
+                text: text.clone(),
+                tools_called: turn.tools_called.clone(),
+                scope_verdicts: turn.scope_verdicts.clone(),
+                duration_ms: started.elapsed_ms(),
+                model: if turn.model.is_empty() { model.clone() } else { turn.model.clone() },
+                unavailable_model,
+            }
+        }
+    }
+}
+
+/// Whether the session is gone: deleted now, or not there to delete.
+fn delete_session(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, generation: u64, session_id: str, timeout_secs: u64) -> bool
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+{
+    try { succeeded(call(conn, generation, "session.delete", session_params(session_id), timeout_secs)?) } catch {
+        Failure.Rpc { message, .. } => std.text.ascii_lower_str(message).contains("not found"),
+        Failure.TimedOut => false,
+        Failure.Lost => false,
+    }
+}
+
+/// Try again the deletions that failed, starting none after `until`.
+pub fn sweep(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, generation: u64, timeout_secs: u64, until: u64)
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+{
+    let pending: Vec<Undeleted> = conn.with_mutex(|mut c: Conn| -> Vec<Undeleted> {
+        std.mem.take(mut c.undeleted)
+    })
+    for u in pending {
+        let tries = u.tries
+        if std.sys.Clock.now() < until {
+            tries += 1
+            if delete_session(conn, generation, u.session_id, timeout_secs) || tries >= DELETE_ATTEMPTS { continue }
+        }
+        conn.with_mutex(|mut c: Conn| { c.undeleted.push(Undeleted { session_id: u.session_id.clone(), tries }) })
+    }
+}
+
+/// Delete the sessions still waiting for it before the connection goes: through the running
+/// child, or briefly through one started for that when the last was lost.
+pub fn clean_up(conn: view std.sync.Shared<std.sync.Mutex<Conn>>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { domain.AppError }
+{
+    let generation: Option<u64> = conn.with_mutex(|mut c: Conn| -> Option<u64> {
+        if c.undeleted.is_empty() { return .None }
+        .Some(ensure_within(mut c, CLEANUP_SECS)?)
+    })
+    if generation is .Some(g) { sweep(conn, g, CLEANUP_SECS, std.sys.Clock.now() + SWEEP_NS) }
+}
+
+/// Delete the session, which nothing will use again.
+fn discard(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, generation: u64, session_id: str)
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+{
+    let deleted = delete_session(conn, generation, session_id, DELETE_TIMEOUT_SECS)
+    conn.with_mutex(|mut c: Conn| {
+        if !deleted { c.undeleted.push(Undeleted { session_id: session_id.clone(), tries: 1 }) }
+        for i in 0..c.inboxes.len() {
+            if c.inboxes[i].session_id == session_id {
+                let _ = c.inboxes.remove(i) ?? Inbox { session_id: "" }
+                break
+            }
+        }
+    })
+}

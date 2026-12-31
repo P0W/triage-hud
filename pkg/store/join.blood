@@ -1,0 +1,165 @@
+namespace store;
+
+// Joining a repeated request to a waiting Card.
+
+priv fn is_reply(t: domain.Target) -> bool { !t.is_ado() }
+
+priv fn reply_conversation(t: domain.Target) -> str {
+    match t {
+        .TeamsReply { chat_or_channel_id, .. } => chat_or_channel_id.clone(),
+        .OutlookReply { conversation_id, .. } => conversation_id.clone(),
+        .AdoPrComment { .. } | .AdoWorkItemComment { .. } => "",
+    }
+}
+
+priv fn reply_source(t: domain.Target) -> Option<domain.Source> {
+    match t {
+        .TeamsReply { .. } => .Some(domain.Source.Teams),
+        .OutlookReply { .. } => .Some(domain.Source.Outlook),
+        .AdoPrComment { .. } | .AdoWorkItemComment { .. } => .None,
+    }
+}
+
+/// Where sending writes, using only the fields the send uses: labels and hints do not make a second place.
+/// The ADO organization is compared by `same_destination`.
+priv fn destination(t: domain.Target) -> str {
+    match t {
+        .TeamsReply { chat_or_channel_id, reply_to_message_id, thread_root_id, .. } => if domain.is_direct_chat(chat_or_channel_id) {
+            "teams:${chat_or_channel_id}"
+        } else {
+            "teams:${chat_or_channel_id}:${thread_root_id ?? reply_to_message_id ?? ""}"
+        },
+        .OutlookReply { message_id, reply_all, .. } => "outlook:${reply_all}:${message_id}",
+        .AdoPrComment { project, repo_id, pr_id, file_path, line, .. } => {
+            let path = (file_path.clone() ?? "").trim().clone()
+            if path.starts_with("/") { path = path[1..].clone() }
+            let at_line: u32 = if path.is_empty() { 0 } else { line ?? 0 }
+            "pr:${project.lower()}:${repo_id.lower()}:${pr_id}:${at_line}:${path}"
+        },
+        .AdoWorkItemComment { work_item_id, .. } => "workitem:${work_item_id}",
+    }
+}
+
+priv fn organization(t: domain.Target) -> str {
+    match t {
+        .AdoPrComment { organization, .. } | .AdoWorkItemComment { organization, .. } => organization.trim().lower(),
+        .TeamsReply { .. } | .OutlookReply { .. } => "",
+    }
+}
+
+priv fn same_destination(a: domain.Target, b: domain.Target) -> bool {
+    let (x, y) = (organization(a), organization(b))
+    // An unnamed organization posts to whichever one the server serves, so it may be the other.
+    destination(a) == destination(b) && (x.is_empty() || y.is_empty() || x == y)
+}
+
+priv fn unused_action_id(mut d: bsqlite.Database, wanted: str) -> str needs { std.sys.Fs } fails { domain.AppError } {
+    let id = wanted.clone()
+    let n: u64 = 2
+    loop {
+        if select(mut d, "SELECT 1 FROM actions WHERE id = ?1", [text(id)])?.len() == 0 { return id }
+        id = "${wanted}-${n}"
+        n += 1
+    }
+}
+
+priv fn join_actions(mut d: bsqlite.Database, card: domain.Card, proposed: Vec<domain.Action>) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let actions = card.actions.clone()
+    let next_order: u32 = 0
+    for a in actions { if a.sort_order >= next_order { next_order = a.sort_order + 1 } }
+    for a in proposed {
+        let same_target = actions.any({ e => same_destination(e.target, a.target) })
+        if actions.any({ e => same_destination(e.target, a.target) && e.current_draft == a.current_draft }) { continue }
+        // Joining never widens what one click sends: rival texts and second destinations start unticked.
+        let allowed = if same_target {
+            false
+        } else if is_reply(a.target) {
+            !actions.any({ e => is_reply(e.target) })
+                && reply_source(a.target) == .Some(card.source)
+                && reply_conversation(a.target) == card.conversation_id
+        } else {
+            true
+        }
+        let added = domain.Action {
+            id: unused_action_id(mut d, a.id)?,
+            sort_order: next_order,
+            enabled: a.enabled && allowed,
+            ..a.clone()
+        }
+        insert_action(mut d, card.id, added)?
+        actions.push(added)
+        next_order += 1
+    }
+}
+
+priv fn join_op(mut d: bsqlite.Database, card_id: str, repeat: domain.Card, batch: domain.Batch, now: std.time.Timestamp) -> bool needs { std.sys.Fs } fails { domain.AppError } {
+    begin(mut d)?
+    errdefer rollback(mut d)
+    // Rechecked here: the user may have acted while the repeat was being investigated.
+    let card = match load_card(mut d, card_id)? {
+        .Some(c) => c,
+        .None => {
+            commit(mut d)?
+            return false
+        },
+    }
+    let waiting = match card.status {
+        .Queued | .Presented | .Snoozed => true,
+        .Executing | .PartiallyExecuted | .Executed | .Dismissed | .Expired => false,
+    }
+    let touched = card.actions.any({ a =>
+        match a.status {
+            .Sending | .Sent | .Unconfirmed => true,
+            .Pending | .Failed | .Held => false,
+        }
+    })
+    if !waiting || touched {
+        commit(mut d)?
+        return false
+    }
+
+    let sources = card.sources.clone()
+    let incoming: Vec<domain.SourceRecord> = []
+    for m in batch.messages {
+        incoming.push(domain.SourceRecord { source: m.source, conversation_id: m.conversation_id.clone(), message_id: m.message_id.clone(), thread_root_id: m.thread_root_id.clone(), received_at: m.received_at })
+    }
+    for s in repeat.sources { incoming.push(s.clone()) }
+    for s in incoming {
+        if !sources.any({ e => e.source == s.source && e.conversation_id == s.conversation_id && e.message_id == s.message_id }) {
+            insert_source(mut d, card_id, sources.len(), s)?
+            sources.push(s.clone())
+        }
+        finish_source(mut d, s, now)?
+    }
+    for m in batch.messages { finish_one(mut d, m, .CardCreated, .None, now)? }
+
+    let evidence = card.evidence.clone()
+    for e in repeat.evidence {
+        let snippet: Option<str> = match e.snippet {
+            .Some(s) => .Some(s.clone()),
+            .None => .Some(repeat.original_snippet.clone()),
+        }
+        let link = domain.Evidence { snippet, ..e.clone() }
+        if !evidence.any({ old => old == link }) { evidence.push(link) }
+    }
+    for i in 0..repeat.traces.len() {
+        insert_trace(mut d, card_id, card.traces.len() + i, repeat.traces[i].clone())?
+    }
+    join_actions(mut d, card, repeat.actions)?
+
+    let urgency = if urgency_rank(repeat.urgency) > urgency_rank(card.urgency) { repeat.urgency } else { card.urgency }
+    let suggested_reply: Option<str> = match card.suggested_reply {
+        .Some(s) => .Some(s.clone()),
+        .None => repeat.suggested_reply.clone(),
+    }
+    let suggested_task: Option<str> = match card.suggested_task {
+        .Some(s) => .Some(s.clone()),
+        .None => repeat.suggested_task.clone(),
+    }
+    let joined = domain.Card { urgency, evidence, suggested_reply, suggested_task, ..card.clone() }
+    let _ = run(mut d, "UPDATE cards SET urgency = ?2, body = ?3 WHERE id = ?1", [text(card_id), int(urgency_rank(urgency)), text(card_json(joined))])?
+    bump_revision(mut d, card_id, now)?
+    index_card(mut d, existing_card(mut d, card_id)?)?
+    commit(mut d)?
+    true
+}

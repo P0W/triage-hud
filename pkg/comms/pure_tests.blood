@@ -1,0 +1,79 @@
+namespace comms;
+
+priv fn batch(script: str, args: Vec<str>) -> str {
+    try { batch_command_line(script, args)? } catch { domain.AppError.Config(_) => "refused", e => "other: ${e.message()}" }
+}
+
+test "batch file arguments cannot add commands or expand variables" {
+    let line = batch("C:\\npm\\npx.cmd", ["-y", "a&calc", "x|y", "say \"hi\" & del", "%PATH%", "trail\\"])
+    assert line == "/e:ON /v:OFF /d /s /c \"\"C:\\npm\\npx.cmd\" -y \"a&calc\" \"x|y\" \"say \"\"hi\"\" & del\" \"%%cd:~,%PATH%%cd:~,%\" \"trail\\\\\"\""
+    assert batch("x.cmd", ["a\nb"]) == "refused"
+    assert batch("x.cmd", ["a\r"]) == "refused"
+    assert batch("x\".cmd", []) == "refused"
+}
+
+test "only Windows batch launchers go through cmd.exe" {
+    let windows = command_for(.Windows, "C:\\npm\\NPX.CMD", ["-y"], "C:\\Windows\\System32\\cmd.exe")?
+    assert windows.program == "C:\\Windows\\System32\\cmd.exe"
+    assert windows.raw_win_args == .Some("/e:ON /v:OFF /d /s /c \"\"C:\\npm\\NPX.CMD\" -y\"")
+    let exe = command_for(.Windows, "C:\\node\\node.exe", ["a&b"], "cmd")?
+    assert exe.program == "C:\\node\\node.exe" && exe.raw_win_args is .None
+    let posix = command_for(.Posix, "/usr/bin/x.cmd", [], "cmd")?
+    assert posix.program == "/usr/bin/x.cmd"
+}
+
+test "configured variables replace inherited ones" {
+    let env = child_environment([("Path", "a"), ("KEEP", "1")], [domain.NameValue { name: "PATH", value: "b" }, domain.NameValue { name: "bad=name", value: "x" }], true)
+    assert env == ["KEEP=1", "PATH=b"]
+    let exact = child_environment([("Path", "a")], [domain.NameValue { name: "PATH", value: "b" }], false)
+    assert exact == ["Path=a", "PATH=b"]
+}
+
+test "curl config keeps every value inside its quotes" {
+    let config = curl_config("https://h/mcp", [
+        domain.NameValue { name: "Authorization", value: "Bearer a\"b\\c" },
+        domain.NameValue { name: "Accept", value: "text/plain" },
+        domain.NameValue { name: "accept", value: "application/json" },
+        domain.NameValue { name: "X-Evil", value: "1\r\nHost: other" },
+        domain.NameValue { name: "Bad Name", value: "x" },
+    ], .Some("{\"a\":\"\\n\"}\nurl = \"http://evil\""), 7)
+    assert config.contains("header = \"Authorization: Bearer a\\\"b\\\\c\"\n")
+    assert config.contains("header = \"accept: application/json\"\n") && !config.contains("text/plain")
+    assert !config.contains("X-Evil") && !config.contains("Bad Name")
+    assert config.contains("data-raw = \"{\\\"a\\\":\\\"\\\\n\\\"}\\nurl = \\\"http://evil\\\"\"\n")
+    assert config.contains("max-time = 7\n")
+    assert is_http_url("https://h/mcp") && !is_http_url("file:///etc/passwd") && !is_http_url("http://h/ x")
+}
+
+test "curl failures count as never sent only before a connection existed" {
+    // Unresolved proxy or host, refused connection, TLS handshake, refused proxy tunnel.
+    for code in [5i32, 6, 7, 35] { assert never_connected(code, "") }
+    assert never_connected(56, "curl: (56) CONNECT tunnel failed, response 502")
+    // Timeout, empty reply, send and receive failures, TLS shutdown: the server may have it.
+    for code in [28i32, 52, 55, 56, 80, 92] { assert !never_connected(code, "curl: (56) Recv failure: Connection reset by peer") }
+}
+
+test "the response head skips proxy and interim responses" {
+    let head = parse_head("HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200 \r\nContent-Type: Text/Event-Stream\r\nMcp-Session-Id: abc\r\n\r\ndata: x")
+    assert head is .Some(_)
+    if head is .Some(h) {
+        assert h.status == 200 && h.content_type == "text/event-stream" && h.session_id == .Some("abc")
+    }
+    assert parse_head("HTTP/1.1 200 OK\r\nContent-Type: a") is .None
+    assert parse_head("garbage\r\n\r\n") is .None
+}
+
+test "an event stream yields only the reply to our request" {
+    let scan = SseScan {}
+    let body = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":4,\ndata: \"result\":{}}"
+    assert sse_reply(mut scan, body, 4, false) is .None
+    assert sse_reply(mut scan, "${body}\n\n", 4, false) is .Some(_)
+    let ending = SseScan {}
+    assert sse_reply(mut ending, body, 4, true) is .Some(_)
+}
+
+test "backticks in a reply are sent as code" {
+    assert reply_html("Run `az login` & `a<b`.\nThen retry", "") == "<p>Run <code>az login</code> &amp; <code>a&lt;b</code>.<br>Then retry</p>"
+    assert reply_html("a ` b", "") == "<p>a ` b</p>"
+    assert reply_html("```\nx\n```", "") == "<p>```<br>x<br>```</p>"
+}

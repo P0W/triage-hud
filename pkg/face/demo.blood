@@ -1,0 +1,489 @@
+namespace face;
+
+// Fixture snapshots behind `--demo <scene>`: every screen and state, with made-up data.
+
+/// Which window a demo scene is shown in.
+@derive(Copy, Eq)
+pub enum DemoWindow { Panel, Settings, Orb }
+
+pub fn demo_window(scene: str) -> DemoWindow {
+    if std.text.starts_with(scene, "orb_") { return .Orb }
+    match scene {
+        "first_run" | "general" | "monitoring" | "connections" | "ado" | "models" | "overlay" | "style" | "audit" | "mutes" => .Settings,
+        _ => .Panel,
+    }
+}
+
+pub fn demo_scenes() -> Vec<str> {
+    [
+        "home", "editing", "armed", "stale", "report", "review", "outlook", "reply", "details", "empty", "live", "search", "help",
+        "palette", "signin", "problem", "first_run", "general", "monitoring", "connections", "ado", "models",
+        "overlay", "style", "audit", "mutes", "orb_idle", "orb_needs", "orb_investigating", "orb_checking",
+        "orb_paused", "orb_trouble",
+    ]
+}
+
+/// The State a demo scene shows; `None` for an unknown scene.
+pub fn demo(scene: str) -> Option<State> {
+    let known = demo_scenes()
+    if !contains(known, scene) { return .None }
+    let s = State {}
+    let u = demo_update(scene)
+    s.receive(u)
+    stage(mut s, scene)
+    s.outbox.clear()
+    .Some(s)
+}
+
+priv fn stage(mut s: State, scene: str) {
+    match scene {
+        "editing" => {
+            if selected(s) is .Some(card) && !card.actions.is_empty() {
+                let action = card.actions[0].clone()
+                let i = touch_draft(mut s, card, action)
+                let d = s.drafts[i].clone()
+                s.drafts[i] = Draft { editor: editor_with("${action.current_draft}\n\nI'll confirm once the run is green.", true), ..d }
+                s.focus = .Draft(action.id.clone())
+            }
+        },
+        "armed" => arm(mut s, false),
+        "reply" => {
+            let _ = handle(mut s, .Key { key: .Enter, mods: ui.Mods { cmd: true }, repeat: false, settings: false })
+        },
+        "details" => {
+            s.show_original = true
+            s.show_traces = true
+            s.action_ix = 1
+        },
+        "live" => { s.screen = .Live },
+        "search" => {
+            s.screen = .Search
+            s.search = editor_with("pipeline", false)
+            s.focus = .Search
+            s.hit_ix = 2
+        },
+        "help" => { s.screen = .Help },
+        "palette" => {
+            open_palette(mut s, false)
+            if s.palette is .Some(p) {
+                s.palette = .Some(Palette { query: editor_with("s", false), ix: 1, ..p.clone() })
+            }
+        },
+        "monitoring" => open_settings(mut s, .Monitoring),
+        "connections" => open_settings(mut s, .Connections),
+        "ado" => open_settings(mut s, .Ado),
+        "models" => {
+            open_settings(mut s, .Models)
+            key_focus(mut s, 4)
+        },
+        "overlay" => open_settings(mut s, .Overlay),
+        "style" => open_settings(mut s, .Style),
+        "audit" => open_settings(mut s, .Audit),
+        "mutes" => open_settings(mut s, .Mutes),
+        "general" => open_settings(mut s, .General),
+        _ => {},
+    }
+}
+
+priv fn at(text: str) -> std.time.Timestamp {
+    std.time.parse_rfc3339(text) catch { std.Malformed { .. } => at("2026-01-01T00:00:00Z") }
+}
+
+priv fn demo_settings() -> domain.Settings {
+    domain.Settings {
+        monitor_only: false,
+        user: domain.UserSettings { display_name: "John Doe", email: "john@contoso.example", aliases: ["john", "jdoe"] },
+        ado_scope: domain.AdoScopeSettings {
+            organization: "contoso",
+            projects: ["Payments", "Platform"],
+            area_paths: ["Payments\\Checkout"],
+            default_repos: ["checkout-api", "web-shop"],
+            org_leader_name: "Dana Okafor",
+            org_leader_email: "dana@contoso.example",
+        },
+        models: domain.ModelSettings { planner_model: "aurora-core", verifier_model: "zephyr-classic" },
+    }
+}
+
+priv fn demo_models() -> Vec<domain.ModelInfo> {
+    [
+        demo_model("aurora-swift", "Aurora Swift", "Aurora", "lightweight", "low", "enabled"),
+        demo_model("aurora-core", "Aurora Core", "Aurora", "versatile", "medium", "enabled"),
+        demo_model("nimbus-deep", "Nimbus Deep", "Nimbus", "powerful", "high", "enabled"),
+        demo_model("orion-max", "Orion Max", "Orion", "powerful", "very_high", "unconfigured"),
+        demo_model("zephyr-classic", "Zephyr Classic", "Zephyr", "versatile", "medium", "disabled"),
+    ]
+}
+
+priv fn demo_model(id: str, name: str, vendor: str, category: str, price: str, policy: str) -> domain.ModelInfo {
+    domain.ModelInfo {
+        id: id.clone(),
+        name: name.clone(),
+        vendor: .Some(vendor.clone()),
+        category: category.clone(),
+        price_category: price.clone(),
+        policy_state: policy.clone(),
+    }
+}
+
+priv fn demo_model_use(settings: domain.Settings, models: Vec<domain.ModelInfo>) -> Vec<api.ModelUse> {
+    let roles: [(str, str, domain.ModelRole); 6] = [
+        ("triage_model", settings.models.triage_model.clone(), .Triage),
+        ("planner_model", settings.models.planner_model.clone(), .Planner),
+        ("specialist_model", settings.models.specialist_model.clone(), .Specialist(.PrReview)),
+        ("synthesizer_model", settings.models.synthesizer_model.clone(), .Synthesizer),
+        ("verifier_model", settings.models.verifier_model.clone(), .Verifier),
+        ("refine_model", settings.models.refine_model.clone(), .Refine),
+    ]
+    let out: Vec<api.ModelUse> = []
+    for i in 0..6 {
+        let (setting, wanted, role) = roles[i].clone()
+        let choice = domain.choose_model(role, wanted, models, [])
+        out.push(api.ModelUse {
+            setting: setting.clone(),
+            model_id: choice.model_id.clone(),
+            name: choice.name.clone(),
+            unavailable: choice.unavailable.clone(),
+        })
+    }
+    out
+}
+
+priv fn demo_evidence(kind: domain.EvidenceKind, label: str, url: str) -> domain.Evidence {
+    domain.Evidence { kind: kind.clone(), label: label.clone(), url: url.clone(), snippet: .None }
+}
+
+priv fn trace(id: str, role: domain.ModelRole, model: str, summary: str, ms: u64) -> domain.Trace {
+    domain.Trace {
+        id: id.clone(),
+        round: 1,
+        role,
+        model: model.clone(),
+        status: .Succeeded,
+        tools_called: ["get_build", "get_pull_request"],
+        summary: summary.clone(),
+        duration_ms: ms,
+        created_at: at("2026-07-14T09:36:00Z"),
+    }
+}
+
+priv fn pipeline_card() -> domain.Card {
+    domain.Card {
+        id: "card-pipeline",
+        revision: 3,
+        created_at: at("2026-07-14T09:37:00Z"),
+        updated_at: at("2026-07-14T09:38:00Z"),
+        source: .Teams,
+        conversation_id: "19:release@thread",
+        sender_name: "Jane Doe",
+        sender_email: "jane@contoso.example",
+        context_label: "Payments squad · #release",
+        original_snippet: "@John the checkout pipeline went red again — can you tell me why before the 11:00 release? If it's the retry change I'd rather roll it back.",
+        summary: "Jane needs the cause of the failing checkout pipeline before the 11:00 release.",
+        urgency: .High,
+        confidence: .Verified,
+        verifier_summary: "Build log and PR diff agree: the new retry budget exceeds the test timeout.",
+        evidence: [
+            demo_evidence(.Pipeline, "checkout-ci #4821", "https://dev.azure.example/contoso/Payments/_build/results?buildId=4821"),
+            demo_evidence(.Pr, "PR 1207 · retry policy", "https://dev.azure.example/contoso/Payments/_git/checkout-api/pullrequest/1207"),
+            demo_evidence(.WorkItem, "AB#5531", "https://dev.azure.example/contoso/Payments/_workitems/edit/5531"),
+        ],
+        status: .Presented,
+        actions: [
+            domain.Action {
+                id: "a-reply",
+                target: .TeamsReply { chat_or_channel_id: "19:release@thread", reply_to_message_id: .Some("1"), thread_root_id: .None, target_label: "Payments squad · #release", is_group: true },
+                initial_draft: "",
+                current_draft: "Run 4821 fails in the integration stage: PR 1207 raised the retry budget to 60s, past the 45s test timeout. A fix capping it at 30s should be up before 10:30, so no rollback needed.",
+            },
+            domain.Action {
+                id: "a-comment",
+                sort_order: 1,
+                target: .AdoPrComment { organization: "contoso", project: "Payments", repo_id: "checkout-api", pr_id: 1207, file_path: .Some("/src/retry.cs"), line: .Some(42) },
+                initial_draft: "",
+                current_draft: "Integration tests time out after this change: 3 × 20s retries exceed the 45s limit. Suggest capping total retry time at 30s.",
+            },
+        ],
+        traces: [
+            trace("t1", .Planner, "aurora-core", "Check the failing run, then the change that preceded it.", 2100),
+            trace("t2", .Specialist(.PipelineTriage), "aurora-core", "Integration stage timed out in CheckoutRetryTests.", 8400),
+            trace("t3", .Verifier, "nimbus-deep", "Approved: claims match the build log.", 3900),
+        ],
+    }
+}
+
+priv fn review_card() -> domain.Card {
+    domain.Card {
+        id: "card-review",
+        created_at: at("2026-07-14T09:12:00Z"),
+        updated_at: at("2026-07-14T09:12:00Z"),
+        source: .Outlook,
+        conversation_id: "conv-review",
+        message_id: "mail-review",
+        sender_name: "Tom Becker",
+        sender_email: "tom@contoso.example",
+        context_label: "RE: Q3 incident review",
+        original_snippet: "Could you own the follow-up on the July 3rd payment incident? We also need the RCA doc linked before Friday.",
+        summary: "Tom asks you to own the incident follow-up and link the RCA before Friday.",
+        urgency: .Medium,
+        confidence: .NeedsReview,
+        verifier_summary: "No RCA document was found, so the link claim is unconfirmed.",
+        out_of_scope_note: .Some("The linked bug 4410 belongs to the Identity team, outside your org scope."),
+        suggested_reply: .Some("Happy to own the follow-up. I'll link the RCA on Thursday."),
+        suggested_task: .Some("Write the RCA for the July 3rd payment incident and link it in the review doc by Friday."),
+        status: .Presented,
+        evidence: [demo_evidence(.Email, "Incident thread", "https://outlook.example/mail/conv-review")],
+        sources: [domain.SourceRecord { source: .Outlook, conversation_id: "conv-review", message_id: "mail-review", received_at: at("2026-07-14T09:12:00Z") }],
+    }
+}
+
+/// A verified engineering answer to an Outlook request.
+priv fn outlook_card() -> domain.Card {
+    domain.Card {
+        id: "card-outlook",
+        created_at: at("2026-07-14T09:20:00Z"),
+        updated_at: at("2026-07-14T09:24:00Z"),
+        source: .Outlook,
+        conversation_id: "conv-charges",
+        message_id: "mail-charges",
+        sender_name: "Tom Becker",
+        sender_email: "tom@contoso.example",
+        context_label: "RE: Duplicate charges on retry",
+        original_snippet: "John, 14 orders were charged twice on July 3rd. Can you find out why, and where the fix belongs?",
+        summary: "Tom asks why 14 orders were charged twice on July 3rd, and where the fix belongs.",
+        urgency: .High,
+        confidence: .Verified,
+        verifier_summary: "The code, PR diff and gateway log agree on the cause.",
+        suggested_reply: .Some("Each retry sends a new idempotency key, so the gateway sees a second payment.\n\n• Cause: PaymentClient.cs:118 calls Guid.NewGuid() inside the retry loop. If the first call times out after capture, the retry charges again.\n• Since: PR 1198 moved the key into SendAsync().\n• Fix: create the key once in CheckoutHandler.cs:64 and pass it to SendAsync(order, key). I'd add a timeout-after-capture case to ChargeOnceTests."),
+        status: .Presented,
+        evidence: [
+            demo_evidence(.Code, "PaymentClient.cs:118", "https://dev.azure.example/contoso/Payments/_git/checkout-api?path=/src/PaymentClient.cs&line=118"),
+            demo_evidence(.Pr, "PR 1198", "https://dev.azure.example/contoso/Payments/_git/checkout-api/pullrequest/1198"),
+            demo_evidence(.Pipeline, "checkout-ci #4790", "https://dev.azure.example/contoso/Payments/_build/results?buildId=4790"),
+            demo_evidence(.WorkItem, "AB#5512", "https://dev.azure.example/contoso/Payments/_workitems/edit/5512"),
+        ],
+        sources: [domain.SourceRecord { source: .Outlook, conversation_id: "conv-charges", message_id: "mail-charges", received_at: at("2026-07-14T09:20:00Z") }],
+    }
+}
+
+/// The review Card after its Reply button was used.
+priv fn replied_card() -> domain.Card {
+    let card = review_card()
+    let text = card.suggested_reply ?? ""
+    if card.reply_target() is .Some(target) {
+        card.actions = [domain.Action { id: card.own_reply_id(), target: target.clone(), initial_draft: text.clone(), current_draft: text.clone() }]
+    }
+    card
+}
+
+priv fn low_card() -> domain.Card {
+    domain.Card {
+        id: "card-low",
+        created_at: at("2026-07-14T08:50:00Z"),
+        updated_at: at("2026-07-14T08:50:00Z"),
+        source: .Teams,
+        conversation_id: "19:coffee",
+        sender_name: "Lee Park",
+        sender_email: "lee@contoso.example",
+        context_label: "Direct message",
+        original_snippet: "When you get a sec, is the API style guide still current?",
+        summary: "Lee asks whether the API style guide is current.",
+        urgency: .Low,
+        confidence: .Verified,
+        status: .Presented,
+        actions: [
+            domain.Action {
+                id: "a-low",
+                target: .TeamsReply { chat_or_channel_id: "19:coffee", reply_to_message_id: .Some("1"), thread_root_id: .None, target_label: "Lee Park", is_group: false },
+                initial_draft: "",
+                current_draft: "Yes — updated in May. The wiki page is the source of truth.",
+            },
+        ],
+    }
+}
+
+priv fn health() -> domain.DaemonHealth {
+    domain.DaemonHealth {
+        copilot_auth: domain.CopilotAuthStatus { authenticated: true, account_login: .Some("johndoe"), error_hint: .None },
+        workiq_ok: true,
+        ado_ok: true,
+        last_poll_at: .Some(at("2026-07-14T09:41:00Z")),
+        last_error: .None,
+    }
+}
+
+priv fn demo_update(scene: str) -> api.Update {
+    let settings = demo_settings()
+    if scene == "outlook" { settings.overlay.max_height_px = 520 }
+    let models = demo_models()
+    let cards: Vec<domain.Card> = match scene {
+        "empty" | "orb_idle" | "orb_checking" | "orb_investigating" | "orb_paused" | "signin" => [],
+        "review" => [review_card(), pipeline_card(), low_card()],
+        "outlook" => [outlook_card(), pipeline_card(), low_card()],
+        "reply" => [replied_card(), pipeline_card(), low_card()],
+        _ => [pipeline_card(), review_card(), low_card()],
+    }
+    let h = health()
+    match scene {
+        "signin" => {
+            h = domain.DaemonHealth {
+                copilot_auth: domain.CopilotAuthStatus { account_login: .None, setup: .Some(.SignIn), error_hint: .Some(domain.COPILOT_SIGN_IN_HINT) },
+                ..h.clone()
+            }
+        },
+        "problem" | "orb_trouble" => {
+            h = domain.DaemonHealth {
+                last_error: .Some("Work IQ did not answer within 45s."),
+                workiq_ok: false,
+                presentation_state: .BusyScreenShareOrFullscreen,
+                ..h.clone()
+            }
+        },
+        "orb_paused" => { h = domain.DaemonHealth { paused: true, ..h.clone() } },
+        _ => {},
+    }
+    let refused: Option<api.Notice> = if scene == "problem" {
+        .Some(api.Notice { seq: 1, code: "SEND_FAILED", message: "Teams refused the reply; it was not sent.", card_id: .None })
+    } else {
+        .None
+    }
+    let investigating = scene == "live" || scene == "orb_investigating"
+    let progress = if investigating { demo_progress() } else { domain.InvestigationProgress {} }
+    let report: Option<domain.ExecutionReport> = if scene == "report" {
+        .Some(domain.ExecutionReport {
+            card_id: "card-pipeline",
+            card_status: .PartiallyExecuted,
+            paused_comms_due_to_ado_failure: true,
+            results: [
+                domain.ActionResult { action_id: "a-comment", status: .Failed, remote_result_id: .None, error_message: .Some("ADO returned 403: you lack 'Contribute to pull requests'.") },
+                domain.ActionResult { action_id: "a-reply", status: .Held, remote_result_id: .None, error_message: .None },
+            ],
+        })
+    } else {
+        .None
+    }
+    let stale: Option<api.StaleWarning> = if scene == "stale" {
+        .Some(api.StaleWarning {
+            card_id: "card-pipeline",
+            revision: 3,
+            check: domain.StaleCheck {
+                is_stale: true,
+                check_error: .None,
+                latest_user_reply_snippet: .Some("Looking now — will update in 10."),
+                replied_at: .Some(at("2026-07-14T09:39:00Z")),
+            },
+        })
+    } else {
+        .None
+    }
+    let model_use = demo_model_use(settings, models)
+    api.Update {
+        revision: 1,
+        view: if std.text.starts_with(scene, "orb_") { .Orb } else { .Panel },
+        cards,
+        progress,
+        health: h,
+        settings,
+        settings_error: if scene == "first_run" { .Some("line 14: expected `=` after a key") } else { .None },
+        first_run: scene == "first_run",
+        style_md: "# How I write\n\n- Lead with the answer.\n- Short sentences, no filler.\n- Link the evidence, never paste logs.",
+        handled_quietly: 23,
+        models,
+        model_use,
+        mcp_report: .Some(demo_mcp()),
+        org_sync: .Some(domain.OrgSyncSummary { leader_email: "dana@contoso.example", member_count: 48, synced_at: at("2026-07-14T08:00:00Z") }),
+        last_poll: .Some(domain.PollSummary { outlook_fetched: 4, teams_fetched: 11, enqueued_unseen: 2, polled_at: at("2026-07-14T09:41:00Z") }),
+        mutes: demo_mutes(),
+        audit: demo_audit(),
+        search_hits: demo_hits(),
+        search_query: "pipeline",
+        history_cards: [api.HistoryCard { card_id: "card-old", revision: 2, status: .Expired }],
+        checking: scene == "orb_checking",
+        stale_warning: stale,
+        execution_report: report,
+        notice: refused,
+    }
+}
+
+priv fn demo_progress() -> domain.InvestigationProgress {
+    domain.InvestigationProgress {
+        investigations: [
+            domain.InvestigationView {
+                source: .Teams,
+                conversation_id: "19:release@thread",
+                label: "Checkout pipeline is red before the release",
+                round: 1,
+                specialists: [
+                    domain.SpecialistProgress { role: .ThreadContext, state: .Succeeded },
+                    domain.SpecialistProgress { role: .PipelineTriage, state: .Running },
+                    domain.SpecialistProgress { role: .PrReview, state: .Running },
+                    domain.SpecialistProgress { role: .CodeSearch, state: .Waiting },
+                ],
+                verdict: .None,
+            },
+            domain.InvestigationView {
+                source: .Outlook,
+                conversation_id: "conv-review",
+                label: "RE: Q3 incident review",
+                round: 2,
+                specialists: [
+                    domain.SpecialistProgress { role: .ThreadContext, state: .Succeeded },
+                    domain.SpecialistProgress { role: .WorkItemScope, state: .TimedOut },
+                ],
+                verdict: .Some(.NeedsMoreResearch),
+            },
+        ],
+    }
+}
+
+priv fn server(key: str, connected: bool, reads: Vec<str>, writes: Vec<str>, error: Option<str>) -> domain.McpServerHealth {
+    domain.McpServerHealth {
+        server_key: key.clone(),
+        configured: true,
+        connected,
+        endpoint_redacted: .Some("npx"),
+        read_tools_discovered: reads.clone(),
+        write_tools_discovered: writes.clone(),
+        error: error.clone(),
+    }
+}
+
+priv fn demo_mcp() -> domain.McpHealthReport {
+    domain.McpHealthReport {
+        config_path: .Some("~/.copilot/mcp-config.json"),
+        workiq: server("workiq", true, ["search_messages", "get_thread"], ["reply_to_chat"], .None),
+        ado: server("ado", true, ["get_build", "get_pull_request", "get_work_item"], ["create_pr_comment"], .None),
+    }
+}
+
+priv fn demo_mutes() -> Vec<domain.Mute> {
+    [
+        domain.Mute { id: 1, source: .Teams, kind: .Conversation, target_id: "19:noise", label: "Lunch plans", muted_at: at("2026-07-13T12:00:00Z"), expires_at: .None },
+        domain.Mute { id: 2, source: .Outlook, kind: .Sender, target_id: "digest@contoso.example", label: "Weekly digest", muted_at: at("2026-07-10T08:00:00Z"), expires_at: .Some(at("2026-07-20T08:00:00Z")) },
+    ]
+}
+
+priv fn audit_entry(id: i64, kind: str, details: str, when: str) -> domain.AuditEntry {
+    domain.AuditEntry { id, card_id: .None, action_id: .None, event_type: kind.clone(), details_json: details.clone(), created_at: at(when) }
+}
+
+priv fn demo_audit() -> Vec<domain.AuditEntry> {
+    [
+        audit_entry(3, "action_sent", "{\"action_id\":\"a-low\",\"target\":\"teams_reply\",\"remote_id\":\"1720950\"}", "2026-07-14T09:20:00Z"),
+        audit_entry(2, "card_approved", "{\"card_id\":\"card-low\",\"revision\":2,\"forced\":false}", "2026-07-14T09:19:58Z"),
+        audit_entry(1, "settings_saved", "{\"changed\":[\"polling.interval_secs\"]}", "2026-07-14T08:05:00Z"),
+    ]
+}
+
+priv fn hit(kind: domain.HitKind, id: str, card: Option<str>, title: str, snippet: str, when: str) -> domain.SearchHit {
+    domain.SearchHit { kind, id: id.clone(), card_id: card.clone(), title: title.clone(), snippet: snippet.clone(), at: at(when) }
+}
+
+priv fn demo_hits() -> Vec<domain.SearchHit> {
+    [
+        hit(.Card, "card-pipeline", .Some("card-pipeline"), "Jane Doe · Payments squad", "…cause of the failing checkout pipeline before the 11:00 release", "2026-07-14T09:37:00Z"),
+        hit(.Card, "card-old", .Some("card-old"), "Build bot · checkout-ci", "Nightly pipeline failed twice; expired without a reply", "2026-07-12T02:10:00Z"),
+        hit(.Message, "m-9", .None, "Jo Silva · Platform", "FYI the pipeline agents are being patched tonight", "2026-07-11T16:00:00Z"),
+        hit(.Audit, "7", .None, "action_sent", "{\"target\":\"ado_pr_comment\",\"note\":\"pipeline\"}", "2026-07-09T10:00:00Z"),
+    ]
+}

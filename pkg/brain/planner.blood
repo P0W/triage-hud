@@ -1,0 +1,111 @@
+namespace brain;
+
+/// Asked of the user's own repositories, so a reply can point at work that already exists.
+priv const OWN_WORK: str = "Search the repositories listed in the hints for existing tools, code or documentation that already answers this ask, and link what you find. Say so if nothing fits."
+
+fn required_task(id: str, role: domain.SpecialistRole, objective: str, hints: str) -> domain.SpecialistTask {
+    domain.SpecialistTask { task_id: "$id-${role.name()}", role, objective: objective.clone(), hints_json: hints.clone() }
+}
+
+fn required_tasks(id: str, triage: domain.TriageDecision, repositories: Vec<str>, local_checks: bool) -> Vec<domain.SpecialistTask> {
+    let refs = triage.extracted_refs
+    let intents = triage.ado_intents
+    let tasks: Vec<domain.SpecialistTask> = [required_task(id, .ThreadContext, "Fetch full conversation context and related recent messages to confirm exact ask.", "{}")]
+    if !refs.pr_ids.is_empty() || intents.contains(.PrReview) {
+        tasks.push(required_task(id, .PrReview, "Inspect referenced Pull Request diffs, comments, and merge checks.",
+            "{\"prIds\":${std.json.encode(refs.pr_ids)}}"))
+    }
+    if !refs.pipeline_run_ids.is_empty() || intents.contains(.PipelineFailure) {
+        tasks.push(required_task(id, .PipelineTriage, "Fetch failed pipeline stage logs and failing test stack traces.",
+            "{\"pipelineRunIds\":${std.json.encode(refs.pipeline_run_ids)}}"))
+    }
+    if !refs.work_item_ids.is_empty() || intents.contains(.WorkItemLookup) {
+        tasks.push(required_task(id, .WorkItemScope, "Inspect referenced Bugs/Tasks and deterministically verify org-leader & area-path scope.",
+            "{\"workItemIds\":${std.json.encode(refs.work_item_ids)}}"))
+    }
+    if local_checks && intents.contains(.StateCheck) {
+        tasks.push(required_task(id, .LocalCheck, "Establish at the source how the things this ask is about stand right now, for the exact people and resources named.", "{}"))
+    }
+    let has_terms = !refs.search_terms.is_empty() || intents.contains(.CodeSearch)
+    if has_terms || !repositories.is_empty() {
+        let objective = if has_terms { "Search configured ADO repositories for exact symbols, definitions, and line numbers." } else { OWN_WORK }
+        let hints = if repositories.is_empty() { "" } else { ",\"repositories\":${std.json.encode(repositories)}" }
+        tasks.push(required_task(id, .CodeSearch, objective, "{\"searchTerms\":${std.json.encode(refs.search_terms)}$hints}"))
+    }
+    tasks
+}
+
+fn hint_values(object: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if object.get_view(key) is .Some(.List { items }) {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+/// A planner may split one role across several tasks and still miss a reference, so its
+/// first task gets every reference as well as its own hints.
+fn cover_references(task: domain.SpecialistTask, required: domain.SpecialistTask) -> domain.SpecialistTask {
+    let hints = std.json.Value.parse(task.hints_json) ?? std.json.Value.Null
+    let needed = std.json.Value.parse(required.hints_json) ?? std.json.Value.Null
+    let merged = std.json.object()
+    if hints is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if needed.get_view(keys.get(i)) is .None { merged.push(keys.get(i), values.get(i)) }
+        }
+    }
+    let added = false
+    if needed is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let all = hint_values(hints, key)
+            for item in hint_values(needed, key) {
+                if !all.contains(item) { all.push(item.clone()); added = true }
+            }
+            let items = std.buf.new<std.json.Value>()
+            for value in all { items.push(value.clone()) }
+            merged.push(key, .List { items })
+        }
+    }
+    let result = task.clone()
+    result.hints_json = std.json.ObjectBuilder.finish(move merged).encode()
+    if added { result.objective.push(" Cover every reference listed in the hints.") }
+    result
+}
+
+fn plan_tasks(id: str, triage: domain.TriageDecision, plan: domain.InvestigationPlan, repositories: Vec<str>, local_checks: bool) -> Vec<domain.SpecialistTask> {
+    let ordered: Vec<domain.SpecialistTask> = []
+    let used: Vec<u64> = []
+    for required in required_tasks(id, triage, repositories, local_checks) {
+        let first = required.clone()
+        for i in 0..plan.tasks.len() {
+            if plan.tasks[i].role == required.role {
+                first = cover_references(plan.tasks[i], required)
+                used.push(i)
+                break
+            }
+        }
+        if first.role == .CodeSearch && !repositories.is_empty() && !first.objective.contains(OWN_WORK) {
+            first.objective.push(" $OWN_WORK")
+        }
+        ordered.push(first)
+    }
+    for i in 0..plan.tasks.len() {
+        if !used.contains(i) { ordered.push(plan.tasks[i].clone()) }
+    }
+    ordered
+}
+
+fn run_planner(id: str, batch: domain.Batch, settings: domain.Settings, triage: domain.TriageDecision, mut traces: Vec<domain.Trace>) -> Vec<domain.SpecialistTask>
+    needs { ports.Copilot, std.sys.Clock }
+    fails { domain.AppError }
+{
+    let response = ports.Copilot.complete(planner_request(settings, batch, triage))?
+    let plan = parse_plan(response.text) ?? domain.InvestigationPlan {
+        tasks: [], rationale: "Deterministic specialist fan-out from extracted triage intents",
+    }
+    let tasks = plan_tasks(id, triage, plan, settings.ado_scope.default_repos, settings.agents.local_checks)
+    let summary = "Planned ${tasks.len()} parallel specialist(s): ${plan.rationale}"
+    traces.push(trace("$id-planner", 1, .Planner, response, .Succeeded, summary))
+    tasks
+}

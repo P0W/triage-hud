@@ -1,0 +1,46 @@
+namespace fakes;
+
+/// What the fake Shell was asked to do, and the input it will hand out.
+pub struct ShellState {
+    pub wakes: u64 = 0
+    pub tray: Vec<domain.TrayState> = []
+    pub presentation: domain.PresentationState = .Available
+    pub hotkeys: Vec<str> = []
+    pub clipboard: Vec<str> = []
+    pub opened: Vec<str> = []
+    pub events: Vec<domain.ShellEvent> = []
+}
+
+pub layer Shell.Fake(move state: std.sync.Shared<std.sync.Mutex<ShellState>>): ports.Shell {
+    fn wake_ui() -> () {
+        state.with_mutex(|mut s: ShellState| -> () { s.wakes += 1 })
+    }
+    fn set_tray(tray: domain.TrayState) -> () {
+        state.with_mutex(|mut s: ShellState| -> () { s.tray.push(tray.clone()) })
+    }
+    fn presentation_state() -> domain.PresentationState {
+        state.with_mutex(|mut s: ShellState| -> domain.PresentationState { s.presentation })
+    }
+    fn set_hotkey(hotkey: str) -> () fails { domain.AppError } {
+        state.with_mutex(|mut s: ShellState| -> () { s.hotkeys.push(hotkey.clone()) })
+    }
+    fn set_clipboard(text: str) -> () fails { domain.AppError } {
+        state.with_mutex(|mut s: ShellState| -> () { s.clipboard.push(text.clone()) })
+    }
+    fn open_url(url: str) -> () fails { domain.AppError } {
+        state.with_mutex(|mut s: ShellState| -> () { s.opened.push(url.clone()) })
+    }
+    fn take_event() -> Option<domain.ShellEvent> {
+        state.with_mutex(|mut s: ShellState| -> Option<domain.ShellEvent> {
+            try { .Some(s.events.remove(0)?) } catch { std.NotFound => .None }
+        })
+    }
+}
+
+/// Investigation progress reports, in order.
+pub layer Progress.Fake(move log: std.sync.Shared<std.sync.Mutex<Vec<domain.InvestigationView>>>): ports.Progress {
+    fn update(view: domain.InvestigationView) -> () {
+        log.with_mutex(|mut v: Vec<domain.InvestigationView>| -> () { v.push(view.clone()) })
+    }
+    fn finished(source: domain.Source, investigation_id: str) -> () {}
+}

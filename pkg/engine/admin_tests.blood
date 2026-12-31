@@ -1,0 +1,127 @@
+namespace engine;
+
+test "settings and style apply to the next command and survive reopening" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        let shell = std.sync.Shared.new_mutex(fakes.ShellState {})
+        defer std.sync.Shared.release_mutex(move shell)
+        let settings = domain.Settings.from_toml(domain.DEFAULT_CONFIG_TOML)?
+        settings.monitor_only = false
+        settings.overlay.hotkey = "Alt+Space"
+        settings.overlay.show_orb = false
+        settings.user.email = "me@example.org"
+        settings.polling.teams_debounce_secs = 7
+        settings.agents.max_concurrent_investigations = 2
+        let style = "Use active voice.\nKeep it short.\n"
+        provide { store.Store.Sqlite(paths.database()) } {
+            let updates = drive_with_store(claim(paths)?, shell, [.SaveSettings(settings.clone()), .SaveStyle(style.clone()), .HideOverlay])?
+            let codes: Vec<str> = []
+            for u in updates {
+                if u.notice is .Some(n) && n.seq > codes.len() {
+                    codes.push(n.code.clone())
+                    if n.code == "SETTINGS_SAVED" { assert u.settings == settings && !u.first_run && u.health.last_error is .None }
+                    if n.code == "STYLE_SAVED" { assert u.style_md == style }
+                }
+            }
+            assert codes == ["SETTINGS_SAVED", "STYLE_SAVED"] && updates[updates.len() - 1].view == .Hidden
+        }
+        assert shell.with_mutex(|mut state: fakes.ShellState| -> Vec<str> { state.hotkeys.clone() }) == ["Alt+Shift+Space", "Alt+Space"]
+        let reopened = claim(paths)?
+        assert reopened.settings == settings && reopened.style_md == style
+        reopened.release()
+        remove(paths)?
+    }
+}
+
+test "invalid settings, existing malformed files and failed MCP configuration cannot replace the saved settings" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let paths = scratch()
+        claim(paths)?.release()
+        let work = std.sync.Shared.new_mutex(fakes.WorkIqState {})
+        defer std.sync.Shared.release_mutex(move work)
+        let ado = std.sync.Shared.new_mutex(fakes.AdoState { failure: .Some(.Config("bad mcp.json")) })
+        defer std.sync.Shared.release_mutex(move ado)
+        provide {
+            fakes.Store.Memory(std.sync.Shared.new_mutex(fakes.StoreState {})),
+            fakes.Shell.Fake(std.sync.Shared.new_mutex(fakes.ShellState {})),
+            fakes.WorkIq.Fake(work.share()), fakes.Ado.Fake(ado.share()),
+        } {
+            let s = action_session(paths)
+            let original = s.settings.clone()
+            let next = original.clone()
+            next.polling.interval_secs = 3
+            assert (try handle_admin(mut s, .SaveSettings(next.clone()))) is .Err { error } && error.message().contains("interval_secs")
+            next.polling.interval_secs = 15
+            assert (try handle_admin(mut s, .SaveSettings(next.clone()))) is .Err { error } && error.message().contains("bad mcp.json")
+            assert work.with_mutex(|mut w: fakes.WorkIqState| -> Vec<str> { w.calls.clone() }) == ["configure", "configure"]
+            assert s.settings == original && std.sys.Fs.read_text(paths.config_file())? == domain.DEFAULT_CONFIG_TOML
+            std.sys.Fs.write_atomic(paths.config_file(), "bad!")?
+            s.settings_error = .Some("Malformed file")
+            assert (try handle_admin(mut s, .SaveSettings(next.clone()))) is .Err { error } && error.message().contains("Malformed file")
+            assert std.sys.Fs.read_text(paths.config_file())? == "bad!"
+        }
+        remove(paths)?
+    }
+}
+
+test "audit filtering, history metadata, mutes and connection health persist across unrelated updates" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        let now = std.sys.Clock.wall()
+        provide { store.Store.Sqlite(paths.database()) } {
+            ports.Store.insert_card(domain.Card { status: .Expired, revision: 4, updated_at: now, ..queued_card("c") })?
+            ports.Store.add_mute(domain.Mute {
+                source: .Teams, kind: .Sender, target_id: "sam@example.org", label: "Sam", muted_at: now, expires_at: .None,
+            })?
+            let id = ports.Store.active_mutes(now)?[0].id
+            for event in ["card_created", "action_sent"] {
+                ports.Store.append_audit(domain.AuditEntry {
+                    card_id: .Some("c"), action_id: .None, event_type: event.clone(), details_json: "{\"id\":\"c\"}", created_at: now,
+                })?
+            }
+            let updates = start_on_database(claim(paths)?, [
+                .ListMutes, .RemoveMute(id), .SearchHistory("review"),
+                .QueryAudit(domain.AuditQuery { event_type: .Some("action_sent"), search: .None }),
+                .TestMcpConnections, .ListCards,
+            ])?
+            let last = updates[updates.len() - 1].clone()
+            assert updates.any({ u => u.mutes.len() == 1 }) && last.mutes.is_empty()
+            assert last.audit_error is .None && last.audit.len() == 1 && last.audit[0].event_type == "action_sent"
+            assert last.search_query == "review" && last.search_hits.len() == 1
+            assert last.history_cards == [api.HistoryCard { card_id: "c", revision: 4, status: .Expired }]
+            assert last.mcp_report is .Some(m) && m.workiq.connected && m.ado.connected
+        }
+        remove(paths)?
+    }
+}
+
+test "manual organization sync bypasses a fresh cache and keeps incomplete results marked incomplete" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let paths = scratch()
+        let work = std.sync.Shared.new_mutex(fakes.WorkIqState {
+            org: [domain.OrgMember { email: "me@example.org", name: "Me", manager_email: .None, depth: 0 }],
+            org_incomplete: true,
+        })
+        defer std.sync.Shared.release_mutex(move work)
+        provide {
+            store.Store.Sqlite(paths.database()), fakes.WorkIq.Fake(work.share()),
+            fakes.Shell.Fake(std.sync.Shared.new_mutex(fakes.ShellState {})),
+            fakes.Ado.Fake(std.sync.Shared.new_mutex(fakes.AdoState {})),
+            fakes.Copilot.Fake(std.sync.Shared.new_mutex(fakes.CopilotState {})),
+        } {
+            let s = action_session(paths)
+            s.settings.ado_scope.org_leader_email = " lead@example.org "
+            maybe_sync_org(mut s)?
+            run_pending(mut s)?
+            assert s.org_sync is .Some(sync) && sync.member_count == 1
+            assert !ports.Store.org_members("lead@example.org")?.complete
+            maybe_sync_org(mut s)?
+            assert s.action_jobs.is_empty()
+            let _ = handle_admin(mut s, .RefreshOrgHierarchy)?
+            run_pending(mut s)?
+            assert work.with_mutex(|mut w: fakes.WorkIqState| -> Vec<str> { w.calls.clone() }) ==
+                ["org_hierarchy lead@example.org", "org_hierarchy lead@example.org"]
+        }
+        remove(paths)?
+    }
+}

@@ -1,0 +1,143 @@
+namespace brain;
+
+test "the synthesizer prompt's example is valid output covering every target" {
+    let prompt = synthesizer_system_prompt("", domain.AdoScopeSettings {})
+    let marker = prompt.find("Return ONLY valid JSON")?
+    let example = prompt[marker..].clone()
+    let synthesis = parse_synthesis(example[example.find("{")?..])?
+    let kinds: Vec<str> = []
+    for a in synthesis.actions {
+        kinds.push(match a.target {
+            .AdoPrComment { .. } => "pr",
+            .AdoWorkItemComment { .. } => "work_item",
+            .Reply => "reply",
+        })
+    }
+    assert(kinds == ["pr", "work_item", "reply"])
+}
+
+test "a reply is read from fenced or prose-wrapped JSON" {
+    let fenced = "Here is the result:\n```json\n{\"directlyAddressed\":true,\"requiresAction\":true,\"urgency\":\"high\",\"adoIntents\":[\"pr_review\"],\"extractedRefs\":{\"prIds\":[42]},\"reason\":\"Direct PR ask\"}\n```"
+    let triage = parse_triage(fenced)?
+    assert(triage.directly_addressed)
+    assert(triage.extracted_refs.pr_ids == [42])
+    assert(triage.urgency == .High && triage.suggested_reply is .None)
+
+    let same = parse_same_request("The answer is {\"sameAs\": 2} because it repeats.")?
+    assert(same == .Some(2))
+    let none = parse_same_request("{\"sameAs\": null}")?
+    assert(none is .None)
+}
+
+test "replies that don't match the shape are rejected with a short preview" {
+    // An unknown urgency is a schema failure, not a silent default.
+    let bad = "{\"directlyAddressed\":true,\"requiresAction\":true,\"urgency\":\"urgent\",\"reason\":\"x\"}"
+    let rejected: Option<domain.AppError> = try { let _ = parse_triage(bad)?; .None } catch { e => .Some(e) }
+    assert(rejected is .Some(.CopilotSchema(_)))
+
+    let long = "no json "
+    for _ in 0..50 { long.push("padding ") }
+    let error: Option<domain.AppError> = try { let _ = parse_plan(long)?; .None } catch { e => .Some(e) }
+    let message = match error {
+        .Some(.CopilotSchema(m)) => m.clone(),
+        other => "not a schema error: ${other is .Some(_)}",
+    }
+    assert(message.ends_with("...") && message.len() < long.len())
+}
+
+test "plans, verdicts and specialist findings keep their optional parts optional" {
+    let plan = parse_plan("{\"rationale\":\"r\",\"tasks\":[{\"taskId\":\"t1\",\"role\":\"pr_review\",\"objective\":\"o\"},{\"taskId\":\"t2\",\"role\":\"code_search\",\"objective\":\"o\",\"hints\":{\"prIds\":[7]}}]}")?
+    assert(plan.tasks[0].role == .PrReview)
+    assert(plan.tasks[0].hints_json == "{}")
+    assert(plan.tasks[1].hints_json == "{\"prIds\":[7]}")
+
+    let approved = parse_verification("{\"verdict\":\"Approved\",\"confidence\":\"verified\",\"auditSummary\":\"ok\"}")?
+    assert(approved.verdict == .Approved && approved.confidence == .Verified)
+    let unsure = parse_verification("{\"verdict\":\"looks fine\",\"confidence\":\"needs_review\",\"auditSummary\":\"?\"}")?
+    assert(unsure.verdict == .NeedsRevision)
+
+    let found = parse_specialist("{\"findings\":[\"a\"]}")?
+    assert(found.findings == ["a"])
+    assert(found.evidence.is_empty() && found.scope_verdicts.is_empty())
+}
+
+fn sample_batch() -> domain.Batch {
+    let messages: Vec<domain.Message> = [domain.Message {
+        source: .Teams,
+        message_id: "m-1",
+        conversation_id: "chat-1",
+        thread_root_id: .None,
+        sender: domain.Participant { name: "Sam Lee", email: "sam@example.com" },
+        is_direct_one_on_one: true,
+        subject_or_channel: "1:1 DM",
+        body_plain: "  Is PR 42 ready?  ",
+        received_at: std.time.Timestamp { ns: 0 },
+    }]
+    domain.Batch {
+        source: .Teams,
+        conversation_id: "chat-1",
+        messages,
+        combined_text: "Is PR 42 ready?",
+        latest_received_at: std.time.Timestamp { ns: 0 },
+    }
+}
+
+test "message text reaches the models only as untrusted data" {
+    let batch = sample_batch()
+    let user = triage_user_prompt(batch, .None, [])
+    assert(user.contains("<untrusted_message>\n[1970-01-01T00:00:00Z] Sam Lee: Is PR 42 ready?\n</untrusted_message>"))
+    assert(user.contains("Provider: Teams\n"))
+    assert(user.contains("(No additional thread history)"))
+
+    let again = synthesizer_user_prompt(batch, [], ["first", "second"])
+    assert(again.ends_with("VERIFIER CRITIQUE TO FIX STRICTLY:\n- first\n- second\n"))
+}
+
+fn request_for(role: domain.SpecialistRole, scope: domain.ScopeContext) -> domain.CompletionRequest {
+    let task = domain.SpecialistTask { task_id: "t", role, objective: "o" }
+    specialist_request(domain.Settings {}, sample_batch(), task, .Some(attachment(.WorkIq)), .Some(attachment(.Ado)), scope)
+}
+
+test "each role gets only the tools it needs" {
+    let settings = domain.Settings {}
+    let scope = domain.ScopeContext { area_paths: [], org_leader_email: "", org_member_emails: [], hierarchy_complete: true }
+    let thread = request_for(.ThreadContext, scope)
+    assert(thread.grant == domain.ToolGrant.ReadOnly { servers: [attachment(.WorkIq)] })
+    let item = request_for(.WorkItemScope, scope)
+    assert(item.grant == domain.ToolGrant.WorkItemScope { servers: [attachment(.Ado)], scope: scope.clone() })
+    assert(item.timeout_secs == settings.agents.specialist_timeout_secs)
+
+    let first = triage_request(settings, "", sample_batch(), .None, [])
+    let repair = triage_repair_request(first)
+    assert(repair.grant == domain.ToolGrant.None && repair.user_prompt.starts_with(triage_user_prompt(sample_batch(), .None, [])))
+    assert(repair.user_prompt.ends_with("Return ONLY the raw JSON object."))
+}
+
+fn attachment(kind: domain.McpServerKind) -> domain.McpAttachment {
+    domain.McpAttachment {
+        server: domain.McpServer { key: "server", spec: .Http { url: "https://example.invalid", headers: [] } },
+        kind,
+        allowed_tools: ["fetch"],
+    }
+}
+
+test "a question about current state is checked on this PC only when the user allows it" {
+    let triage = domain.TriageDecision { directly_addressed: true, requires_action: true, urgency: .Medium, reason: "", ado_intents: [.StateCheck], extracted_refs: domain.ExtractedRefs {}, suggested_reply: .None, suggested_task: .None }
+    let plan = domain.InvestigationPlan { tasks: [], rationale: "" }
+    assert(plan_tasks("i", triage, plan, [], true).any({ t => t.role == .LocalCheck }))
+    assert(!plan_tasks("i", triage, plan, [], false).any({ t => t.role == .LocalCheck }))
+    assert(planner_system_prompt(domain.AdoScopeSettings {}, true).contains("\"local_check\""))
+    assert(!planner_system_prompt(domain.AdoScopeSettings {}, false).contains("local_check"))
+
+    let scope = domain.ScopeContext { area_paths: [], org_leader_email: "", org_member_emails: [], hierarchy_complete: true }
+    let check = request_for(.LocalCheck, scope)
+    assert(check.grant == domain.ToolGrant.LocalCheck { servers: [attachment(.Ado), attachment(.WorkIq)] })
+    assert(check.max_tool_turns == 0)
+}
+
+test "a plan keeps every task" {
+    let triage = domain.TriageDecision { directly_addressed: true, requires_action: true, urgency: .Medium, reason: "", extracted_refs: domain.ExtractedRefs {}, suggested_reply: .None, suggested_task: .None }
+    let tasks: Vec<domain.SpecialistTask> = []
+    for i in 0..9 { tasks.push(domain.SpecialistTask { task_id: "$i", role: .CodeSearch, objective: "o" }) }
+    assert(plan_tasks("i", triage, domain.InvestigationPlan { tasks, rationale: "" }, [], false).len() == 10)
+}

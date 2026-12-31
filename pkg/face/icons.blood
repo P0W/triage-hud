@@ -1,0 +1,104 @@
+namespace face;
+
+/// Crisp stroked icons on a 16-point grid, the same on every platform (Linux has no symbol font).
+priv fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, hex: u32) {
+    let name = symbol.clone()
+    v.canvas_static(key, ui.Size { w: size, h: size }) { c =>
+        draw_icon(mut c, name, size / 16.0, solid(hex))
+    }
+}
+
+priv fn pt(k: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * k, y * k) }
+
+priv fn pen(k: f32, ink: ui.Color) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: std.f32.max(1.5 * k, 1.2), ink }
+}
+
+/// Join the points with strokes.
+priv fn path(mut c: ui.canvas.Ctx, k: f32, ink: ui.Color, points: Vec<(f32, f32)>) {
+    if points.len() < 2 { return }
+    for i in 0..points.len() - 1 {
+        let (x0, y0) = points[i]
+        let (x1, y1) = points[i + 1]
+        c.line(pt(k, x0, y0), pt(k, x1, y1), pen(k, ink))
+    }
+}
+
+priv fn circle(mut c: ui.canvas.Ctx, k: f32, x: f32, y: f32, r: f32, ink: ui.Color) {
+    c.arc(pt(k, x, y), r * k, 0.0, 6.2832, pen(k, ink))
+}
+
+priv fn draw_icon(mut c: ui.canvas.Ctx, name: str, k: f32, ink: ui.Color) {
+    match name {
+        "magnifyingglass" => {
+            circle(mut c, k, 7.0, 7.0, 4.5, ink)
+            path(mut c, k, ink, [(10.3, 10.3), (14.0, 14.0)])
+        },
+        "waveform.path.ecg" => path(mut c, k, ink, [(1.0, 8.5), (4.0, 8.5), (6.0, 3.0), (9.0, 13.5), (11.0, 8.5), (15.0, 8.5)]),
+        "pause.fill" => {
+            path(mut c, k, ink, [(5.5, 3.5), (5.5, 12.5)])
+            path(mut c, k, ink, [(10.5, 3.5), (10.5, 12.5)])
+        },
+        "play.fill" => path(mut c, k, ink, [(5.0, 3.0), (13.0, 8.0), (5.0, 13.0), (5.0, 3.0)]),
+        "gearshape" => {
+            circle(mut c, k, 8.0, 8.0, 2.2, ink)
+            circle(mut c, k, 8.0, 8.0, 4.8, ink)
+            let spokes: [(f32, f32, f32, f32); 8] = [
+                (8.0, 3.2, 8.0, 1.2), (8.0, 12.8, 8.0, 14.8), (3.2, 8.0, 1.2, 8.0), (12.8, 8.0, 14.8, 8.0),
+                (4.6, 4.6, 3.2, 3.2), (11.4, 11.4, 12.8, 12.8), (4.6, 11.4, 3.2, 12.8), (11.4, 4.6, 12.8, 3.2),
+            ]
+            for i in 0..8 {
+                let (x0, y0, x1, y1) = spokes[i]
+                path(mut c, k, ink, [(x0, y0), (x1, y1)])
+            }
+        },
+        "xmark" => {
+            path(mut c, k, ink, [(4.0, 4.0), (12.0, 12.0)])
+            path(mut c, k, ink, [(12.0, 4.0), (4.0, 12.0)])
+        },
+        "checkmark" => path(mut c, k, ink, [(3.0, 8.5), (6.5, 12.0), (13.0, 4.5)]),
+        "checkmark.circle.fill" => {
+            circle(mut c, k, 8.0, 8.0, 6.5, ink)
+            path(mut c, k, ink, [(5.0, 8.2), (7.2, 10.4), (11.2, 5.8)])
+        },
+        "chevron.down" => path(mut c, k, ink, [(4.0, 6.0), (8.0, 10.0), (12.0, 6.0)]),
+        "chevron.left" => path(mut c, k, ink, [(10.0, 4.0), (6.0, 8.0), (10.0, 12.0)]),
+        "chevron.right" => path(mut c, k, ink, [(6.0, 4.0), (10.0, 8.0), (6.0, 12.0)]),
+        "exclamationmark.triangle" => {
+            path(mut c, k, ink, [(8.0, 1.8), (15.0, 14.0), (1.0, 14.0), (8.0, 1.8)])
+            path(mut c, k, ink, [(8.0, 6.0), (8.0, 9.8)])
+            path(mut c, k, ink, [(8.0, 11.8), (8.0, 12.0)])
+        },
+        "info.circle" => {
+            circle(mut c, k, 8.0, 8.0, 6.5, ink)
+            path(mut c, k, ink, [(8.0, 7.2), (8.0, 11.5)])
+            path(mut c, k, ink, [(8.0, 4.6), (8.0, 4.8)])
+        },
+        "eye" => {
+            c.quad_bezier(pt(k, 1.0, 8.0), pt(k, 8.0, 0.0), pt(k, 15.0, 8.0), pen(k, ink))
+            c.quad_bezier(pt(k, 1.0, 8.0), pt(k, 8.0, 16.0), pt(k, 15.0, 8.0), pen(k, ink))
+            circle(mut c, k, 8.0, 8.0, 2.0, ink)
+        },
+        "person.fill" => {
+            circle(mut c, k, 8.0, 5.0, 2.8, ink)
+            c.quad_bezier(pt(k, 2.5, 14.0), pt(k, 3.0, 9.5), pt(k, 8.0, 9.5), pen(k, ink))
+            c.quad_bezier(pt(k, 8.0, 9.5), pt(k, 13.0, 9.5), pt(k, 13.5, 14.0), pen(k, ink))
+        },
+        "link" => {
+            path(mut c, k, ink, [(7.0, 9.0), (9.0, 7.0)])
+            path(mut c, k, ink, [(8.0, 4.5), (10.0, 2.5), (13.5, 6.0), (11.5, 8.0)])
+            path(mut c, k, ink, [(8.0, 11.5), (6.0, 13.5), (2.5, 10.0), (4.5, 8.0)])
+        },
+        "sparkles" => {
+            path(mut c, k, ink, [(6.0, 2.0), (7.3, 6.7), (12.0, 8.0), (7.3, 9.3), (6.0, 14.0), (4.7, 9.3), (0.8, 8.0), (4.7, 6.7), (6.0, 2.0)])
+            path(mut c, k, ink, [(12.5, 1.5), (12.5, 5.5)])
+            path(mut c, k, ink, [(10.5, 3.5), (14.5, 3.5)])
+        },
+        "bell.slash" => {
+            path(mut c, k, ink, [(3.0, 11.5), (4.5, 10.0), (4.5, 7.0), (8.0, 3.0), (11.5, 7.0), (11.5, 10.0), (13.0, 11.5), (3.0, 11.5)])
+            path(mut c, k, ink, [(7.0, 13.8), (9.0, 13.8)])
+            path(mut c, k, ink, [(2.0, 2.0), (14.0, 14.0)])
+        },
+        _ => circle(mut c, k, 8.0, 8.0, 3.0, ink),
+    }
+}

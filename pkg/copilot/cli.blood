@@ -1,0 +1,43 @@
+namespace copilot;
+
+/// The installed Copilot CLI over stdio: one child, shared by all sessions and restarted on
+/// demand after it exits. Provide it with `copilot.discover()`.
+pub layer Copilot.Cli(launch: Launch): ports.Copilot needs { ports.Ado, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let state: std.sync.Shared<std.sync.Mutex<Conn>> = new_state(launch)
+    defer close(move state)
+
+    fn complete(request: domain.CompletionRequest) -> domain.CompletionResponse fails { domain.AppError } {
+        complete_on(state, request)?
+    }
+    fn auth_status() -> domain.CopilotAuthStatus { auth_status_on(state) }
+    fn list_models() -> Vec<domain.ModelInfo> fails { domain.AppError } { models_on(state)? }
+    fn reconnect() -> domain.CopilotAuthStatus {
+        let problem = shutdown_on(state)
+        let status = auth_status_on(state)
+        if problem is .Some(e) && status.error_hint is .None {
+            status.error_hint = .Some("Previous Copilot session cleanup is pending (${e.code()}).")
+        }
+        status
+    }
+    fn shutdown() -> Option<domain.AppError> { shutdown_on(state) }
+}
+
+fn new_state(launch: Launch) -> std.sync.Shared<std.sync.Mutex<Conn>> {
+    std.sync.Shared.new_mutex(Conn { launch: launch.clone() })
+}
+
+fn shutdown_on(conn: view std.sync.Shared<std.sync.Mutex<Conn>>) -> Option<domain.AppError>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let problem: Option<domain.AppError> = try { clean_up(conn)?; .None } catch { e => .Some(e) }
+    conn.with_mutex(|mut c: Conn| { stop(mut c) })
+    problem
+}
+
+fn close(move state: std.sync.Shared<std.sync.Mutex<Conn>>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    // The Engine has already reported shutdown errors. Retry any pending cleanup on release.
+    let _ = shutdown_on(state)
+    std.sync.Shared.release_mutex_with(move state) { move c =>
+        for child in move c.kids { child.abort() }
+    }
+}

@@ -1,0 +1,477 @@
+namespace face;
+
+/// The user's unsaved edit of one Action, shown in place of the saved draft.
+@derive(Eq)
+pub struct Draft {
+    pub card_id: str
+    pub action_id: str
+    pub editor: Editor
+    pub enabled: bool
+    /// The saved values this edit started from.
+    pub base_text: str
+    pub base_enabled: bool
+    pub sent: Option<SentDraft> = .None
+    pub failed: bool = false
+    pub tries: u64 = 0
+}
+
+/// A save on its way to the Engine; only one is ever in flight, so saves stay in order.
+@derive(Eq)
+pub struct SentDraft {
+    pub revision: u64
+    pub text: str
+    pub enabled: bool
+}
+
+/// An approval waiting for its second press, or for the user's edits to be saved.
+///
+/// It fires only while the Card still shows exactly what was approved, at the revision that
+/// includes the user's own saved edits, so it can never send text the user has not seen.
+@derive(Eq)
+pub struct Intent {
+    pub card_id: str
+    pub force: bool = false
+    pub refine: Option<Refinement> = .None
+    pub print: str
+    pub revision: u64
+    pub confirmed: bool = false
+}
+
+@derive(Eq)
+pub struct Refinement {
+    pub action_id: str
+    pub instruction: str
+}
+
+priv const SAVE_FAILED: str = "Your edit could not be saved, so nothing was sent."
+priv const MAX_SAVE_TRIES: u64 = 3
+
+priv fn draft_index(s: State, card_id: str, action_id: str) -> Option<u64> {
+    for i in 0..s.drafts.len() {
+        if s.drafts[i].card_id == card_id && s.drafts[i].action_id == action_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn touch_draft(mut s: State, card: domain.Card, action: domain.Action) -> u64 {
+    if draft_index(s, card.id, action.id) is .Some(i) { return i }
+    s.drafts.push(Draft {
+        card_id: card.id.clone(),
+        action_id: action.id.clone(),
+        editor: editor_with(action.current_draft, true),
+        enabled: action.enabled,
+        base_text: action.current_draft.clone(),
+        base_enabled: action.enabled,
+    })
+    s.drafts.len() - 1
+}
+
+/// The text and tick the user currently sees for an Action.
+priv fn effective(s: State, card: domain.Card, action: domain.Action) -> (str, bool) {
+    if draft_index(s, card.id, action.id) is .Some(i) {
+        (s.drafts[i].editor.text.clone(), s.drafts[i].enabled)
+    } else {
+        (action.current_draft.clone(), action.enabled)
+    }
+}
+
+priv fn is_dirty(d: Draft) -> bool {
+    d.editor.text != d.base_text || d.enabled != d.base_enabled
+}
+
+priv fn is_locked(card: domain.Card, action: domain.Action) -> bool {
+    card.status == .Executing || action.status == .Sending || action.status == .Sent
+}
+
+/// Send the next unsaved edit, unless one is still on its way.
+priv fn flush(mut s: State) {
+    for d in s.drafts {
+        if d.sent is .Some(_) { return }
+    }
+    let .Some(u) = s.update else { return }
+    for i in 0..s.drafts.len() {
+        let d = s.drafts[i].clone()
+        if d.failed || !is_dirty(d) { continue }
+        let .Some(card) = find_card(u.cards, d.card_id) else { continue }
+        if card.status == .Executing { continue }
+        s.outbox.push(.UpdateDraft {
+            card_id: d.card_id.clone(),
+            revision: card.revision,
+            action_id: d.action_id.clone(),
+            draft: d.editor.text.clone(),
+            enabled: d.enabled,
+        })
+        let sent = SentDraft { revision: card.revision, text: d.editor.text.clone(), enabled: d.enabled }
+        s.drafts[i] = Draft { sent: .Some(sent), ..d }
+        return
+    }
+}
+
+priv fn find_action(card: domain.Card, id: str) -> Option<domain.Action> {
+    for a in card.actions {
+        if a.id == id { return .Some(a.clone()) }
+    }
+    .None
+}
+
+/// Match saves against a new snapshot: accept, retry or keep the edit marked unsaved.
+priv fn reconcile(mut s: State, u: api.Update, notice: Option<api.Notice>) {
+    let kept: Vec<Draft> = []
+    for old in s.drafts {
+        let .Some(card) = find_card(u.cards, old.card_id) else { continue }
+        let .Some(action) = find_action(card, old.action_id) else { continue }
+        if action.status == .Sending || action.status == .Sent { continue }
+        let d = old.clone()
+        if d.sent.clone() is .Some(sent) {
+            if action.current_draft == sent.text && action.enabled == sent.enabled {
+                d.sent = .None
+                d.failed = false
+                d.tries = 0
+                d.base_text = sent.text.clone()
+                d.base_enabled = sent.enabled
+                adjust_intent(mut s, card, sent.revision)
+            } else {
+                let refused = match notice {
+                    .Some(n) => n.card_id == .Some(card.id.clone()),
+                    .None => false,
+                }
+                let stale = match notice {
+                    .Some(n) => n.code == "STALE_REVISION",
+                    .None => false,
+                }
+                if card.revision > sent.revision || refused {
+                    d.sent = .None
+                    d.tries += 1
+                    d.failed = d.tries >= MAX_SAVE_TRIES || (refused && !stale)
+                }
+            }
+        }
+        if d.sent is .None {
+            if d.editor.text == d.base_text { set_text(mut d.editor, action.current_draft) }
+            if d.enabled == d.base_enabled { d.enabled = action.enabled }
+            d.base_text = action.current_draft.clone()
+            d.base_enabled = action.enabled
+        }
+        let editing = s.card_id == .Some(card.id.clone()) && s.focus == .Draft(action.id.clone())
+        if is_dirty(d) || d.sent is .Some(_) || editing { kept.push(d) }
+    }
+    s.drafts = kept
+}
+
+/// Our own save bumping the revision keeps a waiting approval valid.
+priv fn adjust_intent(mut s: State, card: domain.Card, sent_revision: u64) {
+    if s.intent is .Some(intent) && intent.card_id == card.id && intent.revision == sent_revision
+        && card.revision == sent_revision + 1
+    {
+        s.intent = .Some(Intent { revision: card.revision, ..intent.clone() })
+    }
+}
+
+priv fn target_print(t: domain.Target) -> str {
+    match t {
+        .OutlookReply { message_id, conversation_id, to, cc, subject, reply_all } =>
+            "o|${message_id}|${conversation_id}|${std.text.join(to, ",")}|${std.text.join(cc, ",")}|${subject}|${reply_all}",
+        .TeamsReply { chat_or_channel_id, reply_to_message_id, thread_root_id, target_label, is_group } =>
+            "t|${chat_or_channel_id}|${reply_to_message_id ?? ""}|${thread_root_id ?? ""}|${target_label}|${is_group}",
+        .AdoPrComment { organization, project, repo_id, pr_id, file_path, line } =>
+            "p|${organization}|${project}|${repo_id}|${pr_id}|${file_path ?? ""}|${line ?? 0u32}",
+        .AdoWorkItemComment { organization, project, work_item_id, title } =>
+            "w|${organization}|${project}|${work_item_id}|${title}",
+    }
+}
+
+/// Everything about a Card the user sees when approving, with their edits applied.
+priv fn print_of(s: State, card: domain.Card) -> str {
+    let parts: Vec<str> = [
+        card.id.clone(), card.sender_name.clone(), card.context_label.clone(),
+        card.original_snippet.clone(), card.summary.clone(), card.urgency.name().clone(),
+        card.confidence.name().clone(), card.verifier_summary.clone(),
+        (card.out_of_scope_note ?? "").clone(), (card.suggested_reply ?? "").clone(), (card.suggested_task ?? "").clone(),
+    ]
+    for e in card.evidence { parts.push("${e.label}|${e.url}") }
+    for a in card.actions {
+        let (text, enabled) = effective(s, card, a)
+        parts.push("${a.id}|${a.status.name()}|${target_print(a.target)}|${enabled}|${text}")
+    }
+    std.text.join(parts, "\x1f")
+}
+
+/// Why the Card cannot be sent now, if it cannot.
+priv fn send_block(s: State, card: domain.Card) -> Option<str> {
+    if card.status == .Executing || s.sending == .Some(card.id.clone()) { return .Some("Already sending.") }
+    for a in card.actions {
+        let (_, enabled) = effective(s, card, a)
+        if enabled && a.status != .Sent && a.status != .Sending { return .None }
+    }
+    .Some("Tick an action to send.")
+}
+
+priv fn stale_for(s: State, card: domain.Card) -> Option<domain.StaleCheck> {
+    let .Some(u) = s.update else { return .None }
+    let .Some(w) = u.stale_warning else { return .None }
+    if w.card_id != card.id || w.revision != card.revision || s.stale_hidden == stale_key(w) { return .None }
+    .Some(w.check.clone())
+}
+
+priv fn stale_key(w: api.StaleWarning) -> str { "${w.card_id}@${w.revision}" }
+
+priv fn hide_stale(mut s: State) {
+    let .Some(u) = s.update else { return }
+    if u.stale_warning is .Some(w) { s.stale_hidden = stale_key(w) }
+}
+
+priv fn retry_failed(mut s: State, card_id: str) {
+    for i in 0..s.drafts.len() {
+        if s.drafts[i].card_id == card_id && s.drafts[i].failed {
+            s.drafts[i] = Draft { failed: false, tries: 0, ..s.drafts[i].clone() }
+        }
+    }
+}
+
+priv fn clipboard_pending(mut s: State) -> bool {
+    if s.copy_wanted is .Some(request) && request.cut is .Some(_) {
+        s.flash = .Some("Waiting for the cut. Press again.")
+        return true
+    }
+    if s.paste_into is .None { return false }
+    s.flash = .Some("Waiting for the paste. Press again.")
+    true
+}
+
+/// The first press arms; a second, deliberate press confirms.
+priv fn arm(mut s: State, force: bool) {
+    let .Some(card) = selected(s) else { return }
+    if clipboard_pending(mut s) { return }
+    if send_block(s, card) is .Some(reason) {
+        if !card.actions.is_empty() { s.flash = .Some(reason.clone()) }
+        return
+    }
+    if force && stale_for(s, card) is .None { return }
+    let print = print_of(s, card)
+    let confirmed = match s.intent {
+        .Some(i) => i.card_id == card.id && i.force == force && i.refine is .None
+            && i.print == print && i.revision == card.revision && !i.confirmed,
+        .None => false,
+    }
+    if confirmed {
+        // Held until `settle`, so a focus loss delivered later in the same batch cancels it.
+        s.confirm_pending = true
+        return
+    }
+    retry_failed(mut s, card.id)
+    s.stale_hidden = ""
+    s.flash = .None
+    s.confirm_pending = false
+    s.intent = .Some(Intent { card_id: card.id.clone(), force, print, revision: card.revision })
+    flush(mut s)
+}
+
+/// An armed first press is cancelled by anything that changes what the user is looking at.
+priv fn disarm(mut s: State) {
+    if s.intent is .Some(i) && !i.confirmed { s.intent = .None }
+}
+
+/// A send button's identity. The UI matches a release to its press by identity, so a press never
+/// carries over to a Card, revision or content it was not made on.
+priv fn send_key(name: str, card: domain.Card, shown: str) -> str {
+    "$name:${card.id}@${card.revision}#${shown.hash()}"
+}
+
+priv fn approve(mut s: State, card_id: str, print: str, revision: u64, force: bool) {
+    if clipboard_pending(mut s) { return }
+    let .Some(u) = s.update else { return }
+    let .Some(card) = find_card(u.cards, card_id) else { return }
+    if send_block(s, card) is .Some(reason) {
+        s.flash = .Some(reason.clone())
+        return
+    }
+    if card.revision != revision || print_of(s, card) != print {
+        s.intent = .None
+        s.flash = .Some(CHANGED)
+        return
+    }
+    if force && stale_for(s, card) is .None { return }
+    retry_failed(mut s, card.id)
+    s.stale_hidden = ""
+    s.flash = .None
+    s.intent = .Some(Intent { card_id: card.id.clone(), force, print: print.clone(), revision: card.revision, confirmed: true })
+    flush(mut s)
+    try_fire(mut s)
+}
+
+priv fn refine(mut s: State, action_id: str, instruction: str) {
+    let .Some(card) = selected(s) else { return }
+    let .Some(action) = find_action(card, action_id) else { return }
+    if is_locked(card, action) { return }
+    if s.update is .Some(u) && contains(u.refining, action_id) { return }
+    retry_failed(mut s, card.id)
+    s.flash = .None
+    s.intent = .Some(Intent {
+        card_id: card.id.clone(),
+        refine: .Some(Refinement { action_id: action_id.clone(), instruction: instruction.clone() }),
+        print: print_of(s, card),
+        revision: card.revision,
+        confirmed: true,
+    })
+    flush(mut s)
+    try_fire(mut s)
+}
+
+/// Fire a confirmed approval once every edit on its Card is saved.
+priv fn try_fire(mut s: State) {
+    let .Some(intent) = s.intent else { return }
+    if !intent.confirmed { return }
+    let .Some(u) = s.update else { return }
+    let .Some(card) = find_card(u.cards, intent.card_id) else {
+        s.intent = .None
+        return
+    }
+    for d in s.drafts {
+        if d.card_id != card.id { continue }
+        if d.failed && is_dirty(d) {
+            s.intent = .None
+            s.flash = .Some(SAVE_FAILED)
+            return
+        }
+        if d.sent is .Some(_) || is_dirty(d) { return }
+    }
+    if card.revision != intent.revision || print_of(s, card) != intent.print {
+        s.intent = .None
+        s.flash = .Some(CHANGED)
+        return
+    }
+    if intent.refine is .Some(r) {
+        s.outbox.push(.RefineDraft {
+            card_id: card.id.clone(),
+            revision: card.revision,
+            action_id: r.action_id.clone(),
+            instruction: r.instruction.clone(),
+        })
+    } else {
+        s.outbox.push(.ExecuteActions { card_id: card.id.clone(), revision: card.revision, force_if_stale: intent.force })
+        s.sending = .Some(card.id.clone())
+        s.labels = action_labels(card)
+    }
+    s.intent = .None
+}
+
+/// Cancel an approval whose Card changed for any reason other than the user's own saves.
+priv fn check_intent(mut s: State) {
+    let .Some(intent) = s.intent else { return }
+    let .Some(u) = s.update else { return }
+    let .Some(card) = find_card(u.cards, intent.card_id) else {
+        s.intent = .None
+        return
+    }
+    if card.revision != intent.revision || print_of(s, card) != intent.print {
+        s.intent = .None
+        s.flash = .Some(CHANGED)
+    }
+}
+
+priv fn toggle(mut s: State, action_id: str) {
+    let .Some(card) = selected(s) else { return }
+    let .Some(action) = find_action(card, action_id) else { return }
+    if is_locked(card, action) { return }
+    let i = touch_draft(mut s, card, action)
+    let d = s.drafts[i].clone()
+    s.drafts[i] = Draft { enabled: !d.enabled, failed: false, tries: 0, ..d }
+    s.intent = .None
+}
+
+/// The name of a Command that throws away a Card's edits, or all of them; empty for others.
+priv fn destructive_key(command: api.Command) -> str {
+    match command {
+        .DismissCard { card_id } => "dismiss:$card_id",
+        .SnoozeCard { card_id, .. } => "snooze:$card_id",
+        .MuteCardSource { card_id, .. } => "mute:$card_id",
+        .Quit => "quit",
+        _ => "",
+    }
+}
+
+/// The drafts a Command would throw away. A mute can close other Cards too, so it counts them all.
+priv fn drafts_at_risk(s: State, command: api.Command) -> Vec<Draft> {
+    let only: Option<str> = match command {
+        .DismissCard { card_id } => .Some(card_id.clone()),
+        .SnoozeCard { card_id, .. } => .Some(card_id.clone()),
+        _ => .None,
+    }
+    let out: Vec<Draft> = []
+    for d in s.drafts {
+        if only == .None || only == .Some(d.card_id.clone()) { out.push(d.clone()) }
+    }
+    out
+}
+
+priv fn save_failed(s: State, command: api.Command) -> bool {
+    for d in drafts_at_risk(s, command) {
+        if d.failed && is_dirty(d) { return true }
+    }
+    false
+}
+
+priv fn unsaved(s: State, command: api.Command) -> bool {
+    for d in drafts_at_risk(s, command) {
+        if d.sent is .Some(_) || is_dirty(d) { return true }
+    }
+    false
+}
+
+/// Send a destructive Command only once the edits it would throw away are saved. After a failed
+/// save, asking again discards them.
+priv fn after_saves(mut s: State, command: api.Command) {
+    let key = destructive_key(command)
+    s.refused_note = .None
+    if s.refused == key && save_failed(s, command) {
+        s.refused = ""
+        s.outbox.push(command.clone())
+        return
+    }
+    s.refused = ""
+    for d in drafts_at_risk(s, command) { retry_failed(mut s, d.card_id) }
+    flush(mut s)
+    if !unsaved(s, command) {
+        s.outbox.push(command.clone())
+        return
+    }
+    for c in s.waiting {
+        if destructive_key(c) == key { return }
+    }
+    s.waiting.push(command.clone())
+    s.flash = .Some("Saving your edit…")
+}
+
+/// Send the Commands whose edits are now saved, and give up on those whose save failed.
+priv fn release(mut s: State) {
+    if s.waiting.is_empty() { return }
+    let still: Vec<api.Command> = []
+    for c in s.waiting.clone() {
+        if save_failed(s, c) {
+            let done = match c {
+                .DismissCard { .. } => "dismissed",
+                .SnoozeCard { .. } => "snoozed",
+                .MuteCardSource { .. } => "muted",
+                _ => "closed",
+            }
+            s.refused = destructive_key(c)
+            s.refused_note = .Some("Your edit could not be saved, so nothing was $done. Do it again to discard the edit.")
+            s.flash = .Some("Edit not saved")
+            if current_view(s) != domain.View.Panel { open_panel(mut s) }
+        } else if unsaved(s, c) {
+            still.push(c.clone())
+        } else {
+            s.outbox.push(c.clone())
+        }
+    }
+    s.waiting = still
+}
+
+/// Whether an Action has an edit that is not saved yet.
+priv fn save_state(s: State, card_id: str, action_id: str) -> Option<str> {
+    let .Some(i) = draft_index(s, card_id, action_id) else { return .None }
+    let d = s.drafts[i].clone()
+    if d.failed && is_dirty(d) { return .Some("Not saved") }
+    if d.sent is .Some(_) || is_dirty(d) { return .Some("Saving…") }
+    .None
+}

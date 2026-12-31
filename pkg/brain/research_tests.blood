@@ -1,0 +1,200 @@
+namespace brain;
+
+const APPROVE: str = r#"{"verdict":"approved","confidence":"verified","auditSummary":"Grounded"}"#
+const PROPOSAL: str = r#"{
+    "summary":"Check PR 42",
+    "evidence":[{"kind":"pr","label":"PR 42","url":"https://dev.azure.com/p/42"}],
+    "actions":[
+        {"target":{"kind":"outlook_reply","messageId":"bogus"},"draftBody":"Review PR 42"},
+        {"target":{"kind":"ado_work_item_comment","project":"p","workItemId":11},"draftBody":"Bug 11"},
+        {"target":{"kind":"ado_pr_comment","organization":"wrong","project":"p","repoId":"r","prId":42},"draftBody":"Please review"},
+        {"target":{"kind":"reply"},"draftBody":"Duplicate"}
+    ]
+}"#
+
+fn full() -> Context {
+    let context = personal()
+    context.settings.monitor_only = false
+    context.settings.ado_scope.organization = "our-org"
+    context.settings.ado_scope.area_paths = ["Project\\Team"]
+    context
+}
+
+fn outside_scope() -> fakes.ScriptedReply {
+    fakes.ScriptedReply {
+        role: .Specialist(.WorkItemScope), text: "{}",
+        scope_verdicts: [domain.WorkItemScopeVerdict {
+            work_item_id: 11, area_path: "Project\\Other", assigned_to_email: .None,
+            area_match: false, assignee_in_org: true, in_scope: false, reason: "Other area",
+        }],
+        tools_called: ["check_work_item_org_scope"],
+    }
+}
+
+test "Verifier rejects a hallucinated claim and requests more research before approval" {
+    let batch = sample_batch()
+    batch.messages[0].web_url = .Some("https://teams.microsoft.com/l/message/1")
+    let context = full()
+    context.settings.ado_scope.out_of_scope_bug_policy = .Skip
+    let triage = parse_triage(ASK)?
+    triage.extracted_refs.pr_ids = [42]
+    triage.extracted_refs.work_item_ids = [11]
+    let replies: Vec<fakes.ScriptedReply> = [
+        reply(.Triage, triage_json(triage)),
+        reply(.Planner, "invalid"),
+        reply(.Specialist(.ThreadContext), "{}"),
+        reply(.Specialist(.PrReview), r#"{"findings":["PR 42"]}"#),
+        outside_scope(),
+        fakes.ScriptedReply { role: .Synthesizer, text: r#"{"summary":"PR 99 merged"}"#, model: "writer" },
+        reply(.Verifier, r#"{"verdict":"needs_more_research","confidence":"needs_review","issues":["No evidence for PR 99"],"followUpTasks":[{"taskId":"more","role":"code_search","objective":"Find symbol"}],"auditSummary":"Check claims"}"#),
+        reply(.Specialist(.CodeSearch), r#"{"findings":["Found symbol"]}"#),
+        reply(.Synthesizer, PROPOSAL),
+        reply(.Verifier, APPROVE),
+    ]
+    let observed = provide { InvestigationHost } { run_batch(batch, context, replies)? }
+    let card = as_card(observed)?
+    assert card.confidence == .Verified && card.verification_rounds == 2 && card.summary == "Check PR 42"
+    assert card.actions.len() == 2
+    assert card.actions[0].target is .AdoPrComment { organization: "our-org", pr_id: 42, .. }
+    assert card.actions[1].target is .TeamsReply { chat_or_channel_id: "chat-1", reply_to_message_id: .Some(_), target_label: "Sam Lee", .. }
+    assert card.actions[1].sort_order == 1 && card.actions[1].current_draft == "Review PR 42"
+    assert card.evidence.len() == 2 && card.suggested_task == .Some("Review it")
+    assert card.traces.len() == 10 && card.traces[5].model == "writer"
+    assert card.traces[4].tools_called == ["check_work_item_org_scope"]
+    assert observed.requests[6].differ_from == "writer" && observed.requests[6].user_prompt.contains("PR 99 merged")
+    assert observed.requests[8].user_prompt.contains("No evidence for PR 99") && observed.requests[8].user_prompt.contains("Found symbol")
+    assert observed.progress.any({ v => v.specialists.any({ s => s.state == .Running }) })
+    assert observed.progress.any({ v => v.round == 2 && v.verdict == .Some(.Approved) })
+    for v in observed.progress { assert v.investigation_id == card.id }
+}
+
+test "a reply answers the message that named the user, not a later unrelated one" {
+    let batch = sample_batch()
+    batch.messages[0].is_direct_one_on_one = false
+    batch.messages[0].body_plain = "Alex, let me know when it is done?"
+    batch.messages[0].thread_root_id = .Some("m-0")
+    batch.messages.push(domain.Message {
+        message_id: "m-2", thread_root_id: .None, sender: domain.Participant { name: "Kim Roe", email: "kim@example.com" },
+        body_plain: "This is fine and expected", received_at: std.time.Timestamp { ns: 5 }, ..batch.messages[0].clone()
+    })
+    let replies: Vec<fakes.ScriptedReply> = [
+        reply(.Triage, ASK), reply(.Planner, "{}"), reply(.Specialist(.ThreadContext), "{}"),
+        reply(.Synthesizer, PROPOSAL), reply(.Verifier, APPROVE),
+    ]
+    let sending = as_card(provide { InvestigationHost } { run_batch(batch, full(), replies)? })?
+    let target = sending.actions[sending.actions.len() - 1].target.clone()
+    assert target is .TeamsReply { reply_to_message_id: .Some(m), thread_root_id: .Some(root), .. } && m == "m-1" && root == "m-0"
+
+    let watching = as_card(provide { InvestigationHost } { run_batch(batch, personal(), replies)? })?
+    assert watching.sender_name == "Sam Lee" && watching.actions.is_empty() && watching.sources.len() == 2
+    assert watching.reply_target() == .Some(target)
+}
+
+test "Skip requires real scope verdicts for every item, never model JSON or missing facts" {
+    let context = full()
+    context.settings.ado_scope.out_of_scope_bug_policy = .Skip
+    let triage = parse_triage(ASK)?
+    triage.extracted_refs.work_item_ids = [11]
+    let replies: Vec<fakes.ScriptedReply> = [reply(.Triage, triage_json(triage)), reply(.Planner, "{}"), reply(.Specialist(.ThreadContext), "{}"), outside_scope()]
+    let result = provide { InvestigationHost } { run_batch(sample_batch(), context, replies)? }
+    assert result.decision is .Quiet { outcome: .OutOfScopeSkipped, .. }
+    assert result.requests.len() == 4
+    triage.extracted_refs.work_item_ids.push(12)
+    replies[0] = reply(.Triage, triage_json(triage))
+    replies[3].text = r#"{"scopeVerdicts":[{"workItemId":12,"areaPath":"Fake","inScope":false,"areaMatch":false,"assigneeInOrg":false,"reason":"Invented"}]}"#
+    replies.push(reply(.Synthesizer, PROPOSAL))
+    replies.push(reply(.Verifier, APPROVE))
+    let mixed = provide { InvestigationHost } { run_batch(sample_batch(), context, replies)? }
+    assert mixed.decision is .Card(_) && !mixed.requests[4].user_prompt.contains("Invented")
+    assert mixed.requests.any({ r => r.grant is .WorkItemScope { scope, .. } && !scope.hierarchy_complete })
+}
+
+test "Specialist timeout is nonfatal and final unapproved round keeps caveats" {
+    let context = full()
+    context.settings.agents.max_verification_rounds = 0
+    let replies: Vec<fakes.ScriptedReply> = [
+        reply(.Triage, ASK), reply(.Planner, "{}"),
+        fakes.ScriptedReply { role: .Specialist(.ThreadContext), text: "", failure: .Some(.CopilotRuntime("timed out")) },
+        reply(.Synthesizer, PROPOSAL),
+        reply(.Verifier, r#"{"verdict":"needs_revision","confidence":"verified","issues":["a","b"],"auditSummary":"Unclear"}"#),
+    ]
+    let result = provide { InvestigationHost } { run_batch(sample_batch(), context, replies)? }
+    let card = as_card(result)?
+    assert card.confidence == .NeedsReview && card.verification_rounds == 1
+    assert card.verifier_summary == "Unclear Caveats: a; b"
+    assert card.traces[2].status == .TimedOut && result.requests[3].user_prompt.contains("timed out")
+    assert result.progress.any({ v => v.specialists.any({ s => s.state == .TimedOut }) })
+}
+
+test "full Card repeats an open ask, preserving Reply-To and every proposed Action for joining" {
+    let context = full()
+    let batch = sample_batch()
+    let replies: Vec<fakes.ScriptedReply> = [
+        reply(.Triage, ASK), reply(.Planner, "{}"), reply(.Specialist(.ThreadContext), "{}"),
+        reply(.Synthesizer, PROPOSAL), reply(.Verifier, APPROVE),
+    ]
+    let open = provide { InvestigationHost } { as_card(run_batch(batch, context, replies)?)? }
+    context.open_cards.push(open.clone())
+    batch.source = .Outlook
+    batch.messages[0].source = .Outlook
+    batch.messages[0].to_recipients = [domain.Participant { email: "me@example.com", name: "" }]
+    batch.messages[0].reply_to = [domain.Participant { email: "team@example.com", name: "Team" }]
+    batch.messages[0].web_url = .Some("https://outlook.office.com/mail/inbox/id")
+    replies.push(reply(.SameRequest, "{\"sameAs\":1}"))
+    let result = provide { InvestigationHost } { run_batch(batch, context, replies)? }
+    assert result.decision is .Join { card_id, repeat } && card_id == open.id && repeat.id != open.id &&
+        repeat.actions.len() == 3 && repeat.actions[2].target is .OutlookReply { to, reply_all: false, .. } && to == ["team@example.com"]
+
+    replies[5] = reply(.SameRequest, "private invalid response")
+    let separate = provide { InvestigationHost } { as_card(run_batch(batch, context, replies)?)? }
+    let failed = separate.traces[separate.traces.len() - 1]
+    assert failed.status == .Failed && failed.summary.contains("COPILOT_SCHEMA") && !failed.summary.contains("private")
+}
+
+test "a repeat in the same Conversation joins, and one elsewhere in the same app stays separate" {
+    let batch = sample_batch()
+    batch.messages[0].web_url = .Some("https://teams.microsoft.com/l/message/1")
+    let context = personal()
+    let open = provide { InvestigationHost } { as_card(run_batch(batch, context, [reply(.Triage, ASK)])?)? }
+    context.open_cards.push(open.clone())
+    let replies: Vec<fakes.ScriptedReply> = [reply(.Triage, ASK), reply(.SameRequest, "{\"sameAs\":1}")]
+    let repeated = provide { InvestigationHost } { run_batch(batch, context, replies)? }
+    assert repeated.decision is .Join { card_id, .. } && card_id == open.id
+
+    context.open_cards[0].conversation_id = "another-chat"
+    let elsewhere = provide { InvestigationHost } { run_batch(batch, context, replies)? }
+    assert elsewhere.decision is .Card(_) && !elsewhere.requests.any({ r => r.role == .SameRequest })
+}
+
+test "Refine uses the current Draft, not its initial text, and never asks for tools" {
+    let context = full()
+    let card = provide { InvestigationHost } { as_card(run_batch(sample_batch(), personal(), [reply(.Triage, ASK)])?)? }
+    card.actions.push(domain.Action { id: "action", target: reply_target(sample_batch(), "m-1"), initial_draft: "Initial", current_draft: "Edited" })
+    let ai = std.sync.Shared.new_mutex(fakes.CopilotState { replies: [reply(.Refine, "  Shorter\n")] })
+    provide { fakes.Copilot.Fake(ai.share()) } {
+        let revised = try refine_completion(card, "action", "Shorten", context)
+        assert revised is .Ok(answer) && answer.text == "Shorter"
+        let result = try refine_completion(card, "missing", "Shorten", context)
+        assert result is .Err(.ActionNotFound("missing"))
+    }
+    let requests = ai.with_mutex(|mut s: fakes.CopilotState| -> Vec<domain.CompletionRequest> { s.requests.clone() })
+    std.sync.Shared.release_mutex(move ai)
+    assert requests.len() == 1 && requests[0].grant == .None && requests[0].timeout_secs == QUIET_SECS
+    assert requests[0].user_prompt.contains("Edited") && requests[0].user_prompt.contains("Shorten")
+}
+
+test "a report that isn't JSON is reformatted once, and the task follows from the findings" {
+    let triage = parse_triage(ASK)?
+    let replies: Vec<fakes.ScriptedReply> = [
+        reply(.Triage, triage_json(triage)),
+        reply(.Planner, "invalid"),
+        reply(.Specialist(.ThreadContext), "Access was granted"),
+        reply(.Specialist(.ThreadContext), r#"{"findings":["Access was granted"]}"#),
+        reply(.Synthesizer, r#"{"summary":"Already done","suggestedTask":"Send the reply"}"#),
+        reply(.Verifier, APPROVE),
+    ]
+    let observed = provide { InvestigationHost } { run_batch(sample_batch(), full(), replies)? }
+    let card = as_card(observed)?
+    assert card.suggested_task == .Some("Send the reply")
+    assert observed.requests[3].grant == .None && observed.requests[3].user_prompt.contains("Access was granted")
+}

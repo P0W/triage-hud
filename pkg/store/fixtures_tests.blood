@@ -1,0 +1,128 @@
+namespace store;
+
+priv fn scratch() -> str { "test-data/${std.perf.now_ns()}" }
+
+priv fn db_in(dir: str) -> str { std.path.join(dir, "state.db") }
+
+/// A fixed instant plus `minutes`.
+priv fn at(minutes: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: 1_700_000_000_000_000_000 + minutes * 60_000_000_000 }
+}
+
+priv fn days(n: i64) -> std.time.Timestamp { at(n * 24 * 60) }
+
+priv fn message(id: str, received: std.time.Timestamp) -> domain.Message {
+    domain.Message {
+        source: .Teams,
+        message_id: id.clone(),
+        conversation_id: "conv-1",
+        thread_root_id: .None,
+        sender: domain.Participant { name: "Sam Lee", email: "sam@example.com" },
+        subject_or_channel: "1:1 DM",
+        body_plain: "Why did PR #42 fail?",
+        received_at: received,
+    }
+}
+
+priv fn batch_of(messages: Vec<domain.Message>) -> domain.Batch {
+    domain.Batch.from_messages(messages.clone()) ?? domain.Batch { source: .Teams, conversation_id: "", messages: [], combined_text: "", latest_received_at: at(0) }
+}
+
+priv fn one(id: str) -> domain.Batch { batch_of([message(id, at(0))]) }
+
+priv fn ids(messages: Vec<domain.Message>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in messages { out.push(m.message_id.clone()) }
+    out
+}
+
+priv fn teams_reply(id: str, chat: str, draft: str) -> domain.Action {
+    domain.Action {
+        id: id.clone(),
+        target: .TeamsReply { chat_or_channel_id: chat.clone(), reply_to_message_id: .Some("msg-1"), thread_root_id: .None, target_label: "Sam Lee", is_group: false },
+        initial_draft: draft.clone(),
+        current_draft: draft.clone(),
+    }
+}
+
+priv fn pr_comment(id: str, pr_id: u64, draft: str) -> domain.Action {
+    domain.Action {
+        id: id.clone(),
+        target: .AdoPrComment { organization: "org", project: "proj", repo_id: "repo", pr_id, file_path: .Some("src/a.rs"), line: .Some(12) },
+        initial_draft: draft.clone(),
+        current_draft: draft.clone(),
+    }
+}
+
+priv fn sample_card() -> domain.Card {
+    domain.Card {
+        id: "card-1",
+        created_at: at(0),
+        updated_at: at(0),
+        source: .Teams,
+        conversation_id: "conv-1",
+        message_id: "m-1",
+        sender_name: "Sam Lee",
+        sender_email: "sam@example.com",
+        context_label: "1:1 DM",
+        original_snippet: "Why did PR #42 fail?",
+        summary: "Investigate PR #42 pipeline failure",
+        urgency: .High,
+        confidence: .Verified,
+        verifier_summary: "All citations verified against raw ADO tool output.",
+        verification_rounds: 2,
+        ado_intents: [.PrReview, .PipelineFailure],
+        evidence: [domain.Evidence { kind: .Pr, label: "PR #42", url: "https://dev.azure.com/org/proj/_git/repo/pullrequest/42", snippet: .None }],
+        out_of_scope_note: .Some("Outside your area"),
+        suggested_reply: .Some("Looking now"),
+        suggested_task: .None,
+        actions: [teams_reply("act-1", "conv-1", "Checked PR #42.")],
+        traces: [domain.Trace {
+            id: "run-1", round: 1, role: .Specialist(.PrReview), model: "gpt-5", status: .TimedOut,
+            tools_called: ["repo_get_pr"], summary: "Verified", duration_ms: 420, created_at: at(0),
+        }],
+        sources: [domain.SourceRecord { source: .Teams, conversation_id: "conv-1", message_id: "m-1", received_at: at(0) }],
+    }
+}
+
+priv fn load(card_id: str) -> domain.Card needs { ports.Store } fails { domain.AppError } {
+    match ports.Store.card(card_id)? {
+        .Some(c) => c,
+        .None => fail domain.AppError.CardNotFound(card_id.clone()),
+    }
+}
+
+priv fn card_ids(cards: Vec<domain.Card>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in cards { out.push(c.id.clone()) }
+    out
+}
+
+priv fn attempt(action_id: str, revision: u64) -> domain.SendAttempt {
+    domain.SendAttempt {
+        action_id: action_id.clone(), card_id: "card-1", card_revision: revision, started_at: at(1),
+        finished_at: .None, remote_id: .None, error: .None,
+    }
+}
+
+priv fn audit_of(event: str, details: str, when: std.time.Timestamp) -> domain.AuditEntry {
+    domain.AuditEntry {
+        card_id: .Some("card-1"), action_id: .None, event_type: event.clone(), details_json: details.clone(), created_at: when,
+    }
+}
+
+priv fn delivery(action_id: str, status: domain.ActionStatus, remote: Option<str>, error: Option<str>) -> domain.ActionResult {
+    domain.ActionResult { action_id: action_id.clone(), status, remote_result_id: remote.clone(), error_message: error.clone() }
+}
+
+priv fn sent(remote_id: str, when: std.time.Timestamp) -> domain.SentRecord {
+    domain.SentRecord { kind: .Teams, remote_id: remote_id.clone(), conversation_key: "conv-1", text: "Checked PR #42.", sent_at: when }
+}
+
+priv fn everything() -> domain.AuditQuery { domain.AuditQuery { event_type: .None, search: .None } }
+
+priv fn hit_ids(text: str) -> Vec<str> needs { ports.Store } fails { domain.AppError } {
+    let out: Vec<str> = []
+    for h in ports.Store.search_history(text, 50)? { out.push(h.id.clone()) }
+    out
+}

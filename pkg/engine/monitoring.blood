@@ -1,0 +1,537 @@
+namespace engine;
+
+priv const SECOND: u64 = 1_000_000_000
+priv const MINUTE: i64 = 60_000_000_000
+
+/// How long ago an unread Teams message may be and still be looked into after a start.
+const CATCH_UP_MINUTES: u64 = 7 * 24 * 60
+
+struct Monitoring {
+    checking: bool = false
+    /// Whether the Teams chats left unread before this start have been read.
+    caught_up: bool = false
+    requested: u64 = 0
+    last_poll: Option<domain.PollSummary> = .None
+    poll_error: Option<str> = .None
+    investigation_error: Option<str> = .None
+    buffers: Vec<Burst> = []
+    ready: Vec<domain.Batch> = []
+    progress: domain.InvestigationProgress = domain.InvestigationProgress {}
+    running: Vec<domain.Batch> = []
+}
+
+struct Burst {
+    messages: Vec<domain.Message>
+    first: u64
+    last: u64
+}
+
+fn citation(url: str) -> str fails { domain.AppError } {
+    let trimmed = url.trim()
+    if !trimmed.starts_with("https://") {
+        fail domain.AppError.SecurityViolation("Only https:// URLs may be opened from citation chips")
+    }
+    let parsed = std.url.parse(trimmed) catch {
+        std.Malformed { .. } => fail domain.AppError.SecurityViolation("Malformed URL"),
+    }
+    let host = parsed.host
+    if host != "dev.azure.com" && !host.ends_with(".visualstudio.com") &&
+        host != "teams.microsoft.com" && host != "teams.cloud.microsoft" &&
+        host != "outlook.office.com" && host != "outlook.office365.com" &&
+        host != "outlook.cloud.microsoft" && host != "github.com" {
+        fail domain.AppError.SecurityViolation("Host '$host' is not in the allowed citation domain list")
+    }
+    parsed.href()
+}
+
+priv fn card_audit(id: str, event: str, now: std.time.Timestamp) needs { ports.Store } fails { domain.AppError } {
+    ports.Store.append_audit(domain.AuditEntry {
+        card_id: .Some(id.clone()), action_id: .None, event_type: event.clone(), created_at: now,
+    })?
+}
+
+fn handle_monitoring(mut s: Session, command: api.Command) -> domain.Reveal
+    needs { ports.Store, ports.Shell, std.sys.Clock }
+    fails { domain.AppError }
+{
+    let now = std.sys.Clock.wall()
+    match command {
+        .PollNow => {
+            s.monitoring.requested += 1
+            return .Keep
+        },
+        .OpenUrl(url) => {
+            ports.Shell.open_url(citation(url)?)?
+            return .Keep
+        },
+        .DismissCard { card_id } => {
+            ports.Store.dismiss_card(card_id, now)?
+            card_audit(card_id, "card_dismissed", now)?
+        },
+        .SnoozeCard { card_id, minutes } => {
+            let duration = if minutes < 1 { 1u64 } else { minutes }
+            if duration > ((std.i64.MAX - now.ns) / MINUTE).to_u64() {
+                fail domain.AppError.Config("Snooze duration is too long")
+            }
+            ports.Store.snooze_card(card_id, std.time.Timestamp { ns: now.ns + duration.to_i64() * MINUTE }, now)?
+        },
+        .MuteCardSource { card_id, kind } => {
+            let .Some(c) = ports.Store.card(card_id)? else { fail domain.AppError.CardNotFound(card_id.clone()) }
+            let sender = kind == domain.MuteKind.Sender
+            ports.Store.dismiss_card(card_id, now)?
+            ports.Store.add_mute(domain.Mute {
+                source: c.source, kind, target_id: if sender { c.sender_email.clone() } else { c.conversation_id.clone() },
+                label: if sender { c.sender_name.clone() } else { c.context_label.clone() }, muted_at: now, expires_at: .None,
+            })?
+            s.mutes = ports.Store.active_mutes(now)?
+        },
+        .ReopenCard { card_id, revision } => ports.Store.reopen_expired_card(card_id, revision, now)?,
+        _ => return .Keep,
+    }
+    .IfNeeded
+}
+
+priv fn delay_ns(seconds: u64) -> u64 {
+    if seconds > 4_000_000_000 { 4_000_000_000 * SECOND } else { seconds * SECOND }
+}
+
+priv fn flush_at(b: Burst, p: domain.PollingSettings) -> u64 {
+    let quiet = b.last + delay_ns(p.teams_debounce_secs)
+    let cap = b.first + delay_ns(p.teams_debounce_max_wait_secs)
+    if cap < quiet { cap } else { quiet }
+}
+
+priv fn ready(mut m: Monitoring, move messages: Vec<domain.Message>) {
+    if domain.Batch.from_messages(move messages) is .Some(batch) { m.ready.push(batch.clone()) }
+}
+
+priv fn flush(mut m: Monitoring, p: domain.PollingSettings, tick: u64, all: bool) {
+    let i: u64 = 0
+    while i < m.buffers.len() {
+        if all || flush_at(m.buffers[i], p) <= tick {
+            let b = m.buffers.remove(i) catch { std.NotFound => break }
+            ready(mut m, b.messages)
+        } else { i += 1 }
+    }
+}
+
+priv fn buffer(mut m: Monitoring, p: domain.PollingSettings, message: domain.Message, tick: u64) {
+    if message.source == domain.Source.Outlook || p.teams_debounce_secs == 0 {
+        ready(mut m, [message.clone()])
+        return
+    }
+    for i in 0..m.buffers.len() {
+        if m.buffers[i].messages[0].conversation_id != message.conversation_id { continue }
+        let b = m.buffers[i].clone()
+        b.last = tick
+        b.messages.push(message.clone())
+        if b.messages.len() == 8 {
+            let _ = m.buffers.remove(i) catch { std.NotFound => return }
+            ready(mut m, b.messages)
+        } else { m.buffers[i] = b }
+        return
+    }
+    m.buffers.push(Burst { messages: [message.clone()], first: tick, last: tick })
+}
+
+struct Poll {
+    summary: domain.PollSummary
+    email: str
+    outlook: Option<std.time.Timestamp> = .None
+    teams: Option<std.time.Timestamp> = .None
+    /// How far back to read unread Teams chats; `teams` itself once caught up.
+    unread: Option<std.time.Timestamp> = .None
+    max: u64
+    include_read: bool
+    remaining: u64
+}
+
+priv fn release_due(mut s: Session, mut poll: Poll, now: std.time.Timestamp) needs { ports.Store, std.sys.Clock } {
+    if poll.remaining == 0 { return }
+    let messages = ports.Store.take_due_messages(now, poll.remaining) catch {
+        e => {
+            poll.summary.errors.push("Retry queue: ${e.message()}")
+            poll.remaining = 0
+            return
+        },
+    }
+    poll.remaining -= messages.len()
+    let tick = std.sys.Clock.now()
+    flush(mut s.monitoring, s.settings.polling, tick, false)
+    for message in messages { buffer(mut s.monitoring, s.settings.polling, message, tick) }
+}
+
+priv fn since(source: domain.Source, p: domain.PollingSettings, now: std.time.Timestamp, mut summary: domain.PollSummary)
+    -> Option<std.time.Timestamp> needs { ports.Store }
+{
+    if !p.enabled_sources.any({ item => item == source }) { return .None }
+    let lookback = if p.wake_lookback_minutes > 60_000_000 { 60_000_000i64 } else { p.wake_lookback_minutes.to_i64() }
+    let floor = std.time.Timestamp { ns: now.ns - lookback * MINUTE }
+    let mark = ports.Store.watermark(source) catch {
+        e => {
+            let label = if source == domain.Source.Outlook { "Outlook" } else { "Teams" }
+            summary.errors.push("$label: ${e.message()}")
+            return .None
+        },
+    }
+    if mark is .Some(w) && w.last_item_at.ns > floor.ns { return .Some(w.last_item_at) }
+    .Some(floor)
+}
+
+priv fn begin_poll(mut s: Session) -> Poll needs { ports.Store, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let p = s.settings.polling
+    let max = p.max_items_per_poll
+    let poll = Poll { summary: domain.PollSummary { polled_at: now }, email: s.settings.user.email.clone(), max, include_read: p.include_read_mail, remaining: max }
+    s.monitoring.checking = true
+    s.monitoring.requested -= 1
+    if s.settings.is_monitoring_ready() {
+        // Retries and the previous poll's overflow have first claim on this poll's budget.
+        release_due(mut s, mut poll, now)
+        poll.outlook = since(.Outlook, p, now, mut poll.summary)
+        poll.teams = since(.Teams, p, now, mut poll.summary)
+        poll.unread = poll.teams
+        if poll.teams is .Some(start) && !s.monitoring.caught_up {
+            poll.unread = .Some(std.time.Timestamp { ns: std.num.min(start.ns, now.ns - CATCH_UP_MINUTES.to_i64() * MINUTE) })
+        }
+    } else {
+        poll.remaining = 0
+        poll.summary.errors.push(SIGN_IN_TO_MONITOR.clone())
+    }
+    poll
+}
+
+struct Fetched {
+    poll: Poll
+    outlook: Result<Vec<domain.Message>, domain.AppError>
+    teams: Result<Vec<domain.Message>, domain.AppError>
+}
+
+priv fn fetch(poll: Poll) -> Fetched needs { ports.WorkIq, std.tasks.Tasks } {
+    scope {
+        let mail = fork {
+            match poll.outlook {
+                .Some(start) => try ports.WorkIq.poll_outlook(start, poll.max, poll.include_read),
+                .None => Result<Vec<domain.Message>, domain.AppError>.Ok([]),
+            }
+        }
+        let teams: Result<Vec<domain.Message>, domain.AppError> = match poll.teams {
+            .Some(start) => try ports.WorkIq.poll_teams(start, poll.unread ?? start, poll.max),
+            .None => .Ok([]),
+        }
+        Fetched { poll: poll.clone(), outlook: std.tasks.Task.join_ok(move mail), teams }
+    }
+}
+
+priv fn store_source(mut summary: domain.PollSummary, email: str, source: domain.Source, start: Option<std.time.Timestamp>,
+    result: Result<Vec<domain.Message>, domain.AppError>) needs { ports.Store } fails { domain.AppError }
+{
+    let .Some(window) = start else { return }
+    let messages = match result { .Ok(items) => items, .Err(e) => fail e.clone() }
+    let newest = window
+    let sent = ports.Store.sent_records(source)?
+    if source == domain.Source.Outlook { summary.outlook_fetched = messages.len() } else { summary.teams_fetched = messages.len() }
+    for m in messages {
+        if m.received_at.ns > newest.ns { newest = m.received_at }
+        if sent.any({ r => brain.matches_sent(m, r, email) }) { continue }
+        if ports.Store.enqueue_message(m, summary.polled_at)? { summary.enqueued_unseen += 1 }
+    }
+    // Advance only after every Message, including those over the cap, is durable.
+    ports.Store.set_watermark(domain.Watermark { source, last_item_at: newest, last_poll_at: summary.polled_at })?
+}
+
+priv fn monitoring_error(mut s: Session) {
+    s.health.last_error = match s.monitoring.poll_error {
+        .Some(error) => .Some(error.clone()),
+        .None => s.monitoring.investigation_error.clone(),
+    }
+}
+
+priv fn end_poll(mut s: Session, fetched: Fetched) needs { ports.Store, std.sys.Clock, std.sys.Fs } {
+    let poll = fetched.poll.clone()
+    try { store_source(mut poll.summary, poll.email, .Outlook, poll.outlook, fetched.outlook)? } catch {
+        e => poll.summary.errors.push("Outlook: ${e.message()}"),
+    }
+    try { store_source(mut poll.summary, poll.email, .Teams, poll.teams, fetched.teams)? } catch {
+        e => poll.summary.errors.push("Teams: ${e.message()}"),
+    }
+    if poll.teams is .Some(_) && fetched.teams is .Ok(_) { s.monitoring.caught_up = true }
+    release_due(mut s, mut poll, std.sys.Clock.wall())
+    s.monitoring.checking = false
+    s.health.workiq_ok = poll.summary.errors.is_empty()
+    if s.health.workiq_ok {
+        s.health.last_poll_at = .Some(poll.summary.polled_at)
+        s.monitoring.poll_error = .None
+    } else {
+        let message: str = ""
+        for e in poll.summary.errors {
+            if message.len() > 0 { message.push("; ") }
+            message.push(e)
+        }
+        s.monitoring.poll_error = .Some(message)
+    }
+    diagnose(mut s, .Poll {
+        outlook: poll.summary.outlook_fetched, teams: poll.summary.teams_fetched,
+        enqueued: poll.summary.enqueued_unseen, errors: poll.summary.errors.len(),
+    })
+    s.monitoring.last_poll = .Some(poll.summary)
+    monitoring_error(mut s)
+}
+
+fn local_day(now: std.time.Timestamp) -> std.time.Timestamp needs { std.sys.Clock } {
+    let offset = std.sys.Clock.zone_offset(now) catch { std.sys.IoError { .. } => 0 }
+    start_of_day(now, offset)
+}
+
+@derive(Copy)
+struct Timers {
+    poll: u64
+    interval: u64
+    presentation: u64
+    cards: u64
+    org: u64
+    day: std.time.Timestamp
+}
+
+fn timers(p: domain.PollingSettings) -> Timers needs { std.sys.Clock } {
+    let tick = std.sys.Clock.now()
+    Timers {
+        poll: tick + delay_ns(p.interval_secs), interval: p.interval_secs,
+        presentation: tick + 2 * SECOND, cards: tick + 16 * SECOND, org: tick + 3600 * SECOND,
+        day: local_day(std.sys.Clock.wall()),
+    }
+}
+
+fn wait_ns(timer: Timers, s: Session, working: bool) -> u64 needs { std.sys.Clock } {
+    let next = std.num.min(timer.poll, timer.presentation)
+    next = std.num.min(next, std.num.min(timer.cards, timer.org))
+    for b in s.monitoring.buffers { next = std.num.min(next, flush_at(b, s.settings.polling)) }
+    let tick = std.sys.Clock.now()
+    if tick >= next { return 0 }
+    // Commands wake the loop immediately. Check the separate worker channel only while busy.
+    if working { return std.num.min(next - tick, 20_000_000u64) }
+    next - tick
+}
+
+fn on_timer(mut s: Session, mut timer: Timers) -> Option<domain.Reveal>
+    needs { ports.Store, ports.Shell, std.sys.Clock, std.sys.Fs } fails { domain.AppError }
+{
+    let tick = std.sys.Clock.now()
+    if timer.interval != s.settings.polling.interval_secs {
+        timer.interval = s.settings.polling.interval_secs
+        timer.poll = tick + delay_ns(timer.interval)
+    }
+    if tick >= timer.poll {
+        timer.poll = tick + delay_ns(timer.interval)
+        // A slow poll already covers this tick. Only an explicit Check now may queue behind it.
+        if !s.health.paused && s.settings.is_monitoring_ready() && !s.monitoring.checking && s.monitoring.requested == 0 {
+            s.monitoring.requested = 1
+        }
+    }
+    let reveal: Option<domain.Reveal> = .None
+    if tick >= timer.presentation {
+        timer.presentation = tick + 2 * SECOND
+        if ports.Shell.presentation_state() != s.health.presentation_state { reveal = .Some(.IfNeeded) }
+    }
+    if tick >= timer.cards {
+        timer.cards = tick + 16 * SECOND
+        let now = std.sys.Clock.wall()
+        let woke = ports.Store.wake_due_snoozed(now)?
+        let expired = ports.Store.expire_old_cards(s.settings.overlay.auto_expire_hours, now)?
+        if woke > 0 || expired > 0 { reveal = .Some(.IfNeeded) }
+        let day = local_day(now)
+        if day != timer.day {
+            timer.day = day
+            maintain_logs(mut s, now)
+            ports.Store.prune(s.settings.retention, s.settings.polling.wake_lookback_minutes, now)?
+            diagnose(mut s, .Maintenance)
+            if reveal is .None { reveal = .Some(.Keep) }
+        }
+    }
+    if tick >= timer.org {
+        timer.org = tick + 3600 * SECOND
+        maybe_sync_org(mut s)?
+    }
+    reveal
+}
+
+enum Job {
+    Poll(Poll)
+    Investigate { batch: domain.Batch, context: brain.Context }
+    Act(ActionJob)
+}
+
+enum ProgressChange {
+    Update(domain.InvestigationView)
+    Finished(str)
+}
+
+enum WorkerEvent {
+    Fetched(Fetched)
+    Progress(ProgressChange)
+    Investigated { batch: domain.Batch, result: Result<brain.Decision, domain.AppError> }
+    Acted(ActionDone)
+}
+
+priv fn release_events(move events: std.sync.Sink<WorkerEvent>) { events.release() }
+
+layer Progress.Live(move events: std.sync.Sink<WorkerEvent>): ports.Progress {
+    defer release_events(move events)
+
+    fn update(view: domain.InvestigationView) -> () {
+        let _ = events.send(WorkerEvent.Progress(.Update(view.clone())))
+    }
+    fn finished(source: domain.Source, investigation_id: str) -> () {
+        let _ = events.send(WorkerEvent.Progress(.Finished(investigation_id.clone())))
+    }
+}
+
+fn work(jobs: std.sync.Channel<Job>, events: std.sync.Sink<WorkerEvent>)
+    needs { ports.WorkIq, ports.Ado, ports.Copilot, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+{
+    let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+    let event: WorkerEvent = match job {
+        .Poll(poll) => .Fetched(fetch(poll)),
+        .Act(action) => .Acted(run_action_job(action)),
+        .Investigate { batch, context } => {
+            let result = provide { Progress.Live(events.share()) } { try brain.investigate(batch, context) }
+            .Investigated { batch: batch.clone(), result }
+        },
+    }
+    let _ = events.send(move event)
+}
+
+priv fn context_for(s: Session, source: domain.Source) -> brain.Context
+    needs { ports.Store, std.sys.Clock } fails { domain.AppError }
+{
+    let context = brain.Context {
+        settings: s.settings.clone(), style_md: s.style_md.clone(),
+        mutes: ports.Store.active_mutes(std.sys.Clock.wall())?,
+        open_cards: ports.Store.waiting_cards()?, sent: ports.Store.sent_records(source)?,
+    }
+    let scope = s.settings.ado_scope
+    if scope.enabled && !scope.org_leader_email.trim().is_empty() {
+        let hierarchy = ports.Store.org_members(scope.org_leader_email.trim())?
+        context.org_members = hierarchy.members
+        context.hierarchy_complete = hierarchy.complete
+    }
+    context
+}
+
+// A potential repeat must see the Card the first Investigation committed.
+priv fn overlaps(a: domain.Batch, b: domain.Batch) -> bool {
+    if a.source == b.source { return a.conversation_id == b.conversation_id }
+    for x in a.messages {
+        for y in b.messages {
+            if !x.sender.email.trim().is_empty() && std.text.eq_ignore_ascii_case(x.sender.email.trim(), y.sender.email.trim()) { return true }
+            if !x.sender.name.trim().is_empty() && std.text.eq_ignore_ascii_case(x.sender.name.trim(), y.sender.name.trim()) { return true }
+        }
+    }
+    false
+}
+
+fn schedule(mut s: Session, jobs: std.sync.Channel<Job>, closing: bool) -> u64
+    needs { ports.Store, std.sys.Clock } fails { domain.AppError }
+{
+    let count = s.action_jobs.len()
+    for action in s.action_jobs { let _ = jobs.send(Job.Act(action.clone())) }
+    s.action_jobs.clear()
+    if !s.monitoring.checking && s.monitoring.requested > 0 {
+        let _ = jobs.send(Job.Poll(begin_poll(mut s)))
+        count += 1
+    }
+    flush(mut s.monitoring, s.settings.polling, std.sys.Clock.now(), closing)
+    let i: u64 = 0
+    while i < s.monitoring.ready.len() && s.monitoring.running.len() < s.settings.agents.max_concurrent_investigations {
+        let candidate = s.monitoring.ready[i]
+        if s.monitoring.running.any({ b => overlaps(b, candidate) }) {
+            i += 1
+            continue
+        }
+        let context = context_for(s, candidate.source)?
+        let batch = s.monitoring.ready.remove(i) catch { std.NotFound => break }
+        s.monitoring.running.push(batch.clone())
+        let _ = jobs.send(Job.Investigate { batch, context })
+        count += 1
+    }
+    count
+}
+
+priv fn progress_change(mut progress: domain.InvestigationProgress, change: ProgressChange) {
+    let id = match change { .Update(v) => v.investigation_id.clone(), .Finished(id) => id.clone() }
+    for i in 0..progress.investigations.len() {
+        if progress.investigations[i].investigation_id != id { continue }
+        match change {
+            .Update(v) => { progress.investigations[i] = v.clone() },
+            .Finished(_) => { let _ = progress.investigations.remove(i) catch { std.NotFound => return } },
+        }
+        return
+    }
+    if change is .Update(v) { progress.investigations.push(v.clone()) }
+}
+
+priv fn save_decision(batch: domain.Batch, decision: brain.Decision, now: std.time.Timestamp) -> domain.Reveal
+    needs { ports.Store } fails { domain.AppError }
+{
+    match decision {
+        .Quiet { outcome, reason } => {
+            ports.Store.finish_messages(batch, outcome, .Some(reason.clone()), now)?
+            if outcome == .DroppedByTriage || outcome == .OutOfScopeSkipped {
+                ports.Store.append_audit(domain.AuditEntry {
+                    card_id: .None, action_id: .None, created_at: now,
+                    event_type: if outcome == .DroppedByTriage { "triage_drop" } else { "out_of_scope_bug_skipped" },
+                    details_json: "{\"reason\":${std.json.encode(reason)}}",
+                })?
+            }
+            return .Keep
+        },
+        .Card(card) => {
+            ports.Store.insert_card(card)?
+            card_audit(card.id, "card_created", now)?
+        },
+        .Join { card_id, repeat } => {
+            if ports.Store.join_card(card_id, repeat, batch, now)? {
+                card_audit(card_id, "card_joined", now)?
+            } else {
+                ports.Store.insert_card(repeat)?
+                card_audit(repeat.id, "card_created", now)?
+            }
+        },
+    }
+    .IfNeeded
+}
+
+fn finish_work(mut s: Session, event: WorkerEvent) -> domain.Reveal
+    needs { ports.Store, ports.Shell, std.sys.Clock, std.sys.Fs } fails { domain.AppError }
+{
+    match event {
+        .Fetched(fetched) => end_poll(mut s, fetched),
+        .Progress(change) => progress_change(mut s.monitoring.progress, change),
+        .Acted(done) => return finish_action_job(mut s, done)?,
+        .Investigated { batch, result } => {
+            for i in 0..s.monitoring.running.len() {
+                if s.monitoring.running[i] == batch {
+                    let _ = s.monitoring.running.swap_remove(i) catch { std.NotFound => break }
+                    break
+                }
+            }
+            let now = std.sys.Clock.wall()
+            let reveal = try {
+                let decision = match result { .Ok(d) => d, .Err(e) => fail e.clone() }
+                save_decision(batch, decision, now)?
+            } catch {
+                e => {
+                    ports.Store.postpone_messages(batch, e, now)?
+                    diagnose(mut s, .Failure(e.code()))
+                    s.monitoring.investigation_error = .Some(e.message())
+                    monitoring_error(mut s)
+                    return .Keep
+                },
+            }
+            s.monitoring.investigation_error = .None
+            monitoring_error(mut s)
+            return reveal
+        },
+    }
+    .Keep
+}

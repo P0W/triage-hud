@@ -1,0 +1,26 @@
+# Build and test outputs
+*.bin
+*.exe
+/*.png
+test-data/
+.test-state/
+.hudrun/
+
+# Local runtime configuration & secrets (never commit user-specific data)
+config.toml
+style.md
+mcp.json
+mcp-config.json
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/

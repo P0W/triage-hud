@@ -1,0 +1,251 @@
+namespace copilot;
+
+// Finding, starting and stopping the installed Copilot CLI.
+
+const PROTOCOL_VERSION: u64 = 4
+const CONNECT_TIMEOUT_SECS: u64 = 30
+const SHUTDOWN_TIMEOUT_SECS: u64 = 3
+const SERVER_FLAGS: [str; 3] = ["--server", "--stdio", "--no-auto-update"]
+
+/// How to start the CLI, read once from the machine by whoever holds `Env`: the layer serves
+/// parallel Specialists, which cannot.
+pub struct Launch {
+    /// Empty when there is nothing to run; `problem` then says why.
+    pub program: str = ""
+    pub args: Vec<str> = []
+    pub raw_win_args: Option<str> = .None
+    /// The CLI's own home, apart from the user's `~/.copilot`.
+    pub home: str = ""
+    pub env: Vec<str> = []
+    pub problem: str = ""
+    /// WinGet creates this command link after setup, without changing the running HUD's PATH.
+    pub awaiting_install: bool = false
+    /// How long the CLI may leave a message unread before it is stopped.
+    pub write_timeout_ms: u64 = 10_000
+}
+
+priv fn winget_link() -> Option<str> needs { std.sys.Env } {
+    let local = std.sys.Env.var_non_empty("LOCALAPPDATA")?
+    .Some(std.path.join(local, "Microsoft\\WinGet\\Links\\copilot.exe"))
+}
+
+/// Prefer an explicit override, then the managed Windows distribution.
+fn find_cli() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var_non_empty("COPILOT_CLI_PATH") is .Some(path) { return .Some(path) }
+    if std.os.target() is .Windows {
+        if (try std.sys.Process.self_path()).ok() is .Some(exe) && (try std.path.parent(exe)).ok() is .Some(folder) {
+            let bundled = std.path.join(std.path.join(folder, "runtime"), "copilot.exe")
+            if std.sys.Fs.exists(bundled) ?? false { return .Some(bundled) }
+        }
+        if std.sys.which("copilot.exe", .BinaryOnly) is .Some(path) { return .Some(path) }
+        if winget_link() is .Some(link) && (std.sys.Fs.exists(link) ?? false) { return .Some(link) }
+        return std.sys.which("copilot.cmd", .AllowScripts)
+    }
+    std.sys.which("copilot", .BinaryOnly)
+}
+
+/// The installed CLI, with its home inside the app's data folder (where
+/// `engine.Paths.copilot_dir` points).
+pub fn discover() -> Launch needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(state) = std.sys.state_dir() else {
+        return Launch { problem: "cannot find your home folder" }
+    }
+    let home = std.path.join(std.path.join(state, "triage-hud"), "copilot")
+    if find_cli() is .Some(program) { return launch_of(program, home) }
+    if std.os.windows() && winget_link() is .Some(link) {
+        return Launch { awaiting_install: true, ..launch_of(link, home) }
+    }
+    Launch { problem: "GitHub Copilot CLI was not found. Ask IT to install it, then reopen Triage HUD." }
+}
+
+priv fn setup_command(action: domain.CopilotSetup) -> std.sys.Command
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { domain.AppError }
+{
+    if !std.os.windows() { fail domain.AppError.Platform("Use your installed Copilot client to sign in.") }
+    if action == .Install {
+        let .Some(local) = std.sys.Env.var_non_empty("LOCALAPPDATA") else {
+            fail domain.AppError.Platform("Ask IT to install GitHub Copilot CLI.")
+        }
+        let command = std.sys.command(std.path.join(local, "Microsoft\\WindowsApps\\winget.exe"))
+        for arg in ["install", "--id", "GitHub.Copilot", "--exact", "--source", "winget", "--scope", "user"] {
+            std.sys.arg(mut command, arg)
+        }
+        return command
+    }
+    let cli = discover()
+    if !cli.problem.is_empty() { fail domain.AppError.Platform(cli.problem.clone()) }
+    if cli.awaiting_install { fail domain.AppError.Platform("Finish installing Copilot first.") }
+    if cli.raw_win_args is .Some(_) {
+        fail domain.AppError.Platform("Sign in with your installed Copilot client, then choose Reconnect Copilot.")
+    }
+    std.sys.Fs.make_dir_all(cli.home) catch {
+        std.sys.IoError { .. } => fail domain.AppError.Platform("Cannot create the Copilot data folder."),
+    }
+    let command = std.sys.command(cli.program)
+    std.sys.arg(mut command, "login")
+    command.env = .Some(cli.env.clone())
+    command.cwd = cli.home.clone()
+    command
+}
+
+/// Only an explicit button press opens WinGet or the official login prompt. Never handle credentials.
+pub fn setup(action: domain.CopilotSetup) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { domain.AppError } {
+    let command = setup_command(action)?
+    let options = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(command, options) catch {
+        e => fail domain.AppError.Platform(if action == .Install { "WinGet unavailable. Ask IT to install GitHub Copilot CLI." } else { "Could not open Copilot sign-in (${e.kind})." }),
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {},
+        .Err { error: std.sys.IoDetachError { child: leftover, error } } => {
+            leftover.abort()
+            fail domain.AppError.Platform("Could not start Copilot setup (${error.kind}).")
+        },
+    }
+}
+
+/// The CLI at `program` using `home`. The inherited environment is kept and the keychain stays
+/// enabled, so an interactive `copilot login` is picked up.
+pub fn launch_of(program: str, home: str) -> Launch needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let name = pair.0.clone()
+        if name.len() == 0 || name.contains("=") || std.text.eq_ignore_ascii_case(name, "COPILOT_HOME") { continue }
+        env.push("${name}=${pair.1}")
+    }
+    env.push("COPILOT_HOME=$home")
+
+    let lower = std.text.ascii_lower_str(program)
+    if std.os.target() is .Windows && (lower.ends_with(".cmd") || lower.ends_with(".bat")) {
+        // A batch shim needs `cmd`, which would expand `%VAR%` even inside quotes. Only fixed
+        // flags follow the quoted path, so nothing else can reach the shell.
+        if program.contains("\"") || program.contains("%") {
+            return Launch { problem: "unsupported characters in the Copilot CLI path" }
+        }
+        let shell = std.sys.shell_command("\"$program\" --server --stdio --no-auto-update")
+        return Launch {
+            program: shell.program.clone(),
+            args: shell.args.clone(),
+            raw_win_args: shell.raw_win_args.clone(),
+            home: home.clone(),
+            env,
+        }
+    }
+    let args: Vec<str> = []
+    for flag in SERVER_FLAGS { args.push(flag.clone()) }
+    Launch { program: program.clone(), args, home: home.clone(), env }
+}
+
+fn start_failed(why: str) -> domain.AppError {
+    domain.AppError.CopilotRuntime("Failed starting Copilot SDK runtime: $why")
+}
+
+fn spawn(launch: Launch) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs } fails { domain.AppError } {
+    if launch.program.len() == 0 { fail start_failed(launch.problem) }
+    try { std.sys.Fs.make_dir_all(launch.home)? } catch {
+        std.sys.IoError { .. } => fail start_failed("cannot create the Copilot data folder"),
+    }
+    let command = std.sys.command(launch.program)
+    for a in launch.args { std.sys.arg(mut command, a) }
+    command.raw_win_args = launch.raw_win_args.clone()
+    command.cwd = launch.home.clone()
+    command.env = .Some(launch.env.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = std.sys.Stream.Null
+    try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind, .. } => fail start_failed("cannot run the Copilot CLI ($kind)"),
+    }
+}
+
+/// The reply to a handshake request, with the lock already held.
+fn ask(mut c: Conn, method: str, params: str, timeout_secs: u64) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let id = send(mut c, method, params)?
+    let until = deadline(timeout_secs)
+    loop {
+        let next = step(mut c, c.generation, "", id)?
+        if next.outcome is .Some(outcome) { return result_of(outcome)? }
+        if std.sys.Clock.now() >= until {
+            forget(mut c, id)
+            fail Failure.TimedOut
+        }
+    }
+}
+
+fn protocol_version(result: str) -> u64 {
+    try {
+        let value = std.json.Value.parse(result)?
+        match value.get_view("protocolVersion") {
+            .Some(v) => v.as_u64() ?? 0,
+            .None => 0,
+        }
+    } catch { std.json.Bad { .. } => 0 }
+}
+
+fn handshake(mut c: Conn, timeout_secs: u64) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { domain.AppError } {
+    let reply: str = try {
+        try { ask(mut c, "connect", "{\"supportedTaskKinds\":[\"agent\",\"client\",\"shell\"]}", timeout_secs)? } catch {
+            Failure.Rpc { code, message, details } => {
+                if code != -32601 { fail Failure.Rpc { code, message, details } }
+                ask(mut c, "ping", "{}", timeout_secs)?
+            },
+            other => fail other,
+        }
+    } catch {
+        e => fail start_failed(e.describe()),
+    }
+    let version = protocol_version(reply)
+    if version != PROTOCOL_VERSION {
+        fail start_failed("unsupported Copilot CLI protocol version $version (need ${PROTOCOL_VERSION}); update Triage HUD or the CLI")
+    }
+}
+
+/// The running child's generation, starting and greeting a new child when there is none.
+pub fn ensure(mut c: Conn) -> u64
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { domain.AppError }
+{
+    ensure_within(mut c, CONNECT_TIMEOUT_SECS)?
+}
+
+/// `ensure`, giving a new child `connect_secs` to answer.
+pub fn ensure_within(mut c: Conn, connect_secs: u64) -> u64
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { domain.AppError }
+{
+    if !c.kids.is_empty() {
+        // An exit is only seen by reading, so look before handing the child out again.
+        let exited = try { c.kids[0].try_wait()?.is_some() } catch { std.sys.IoError { .. } => true }
+        if !exited { return c.generation }
+        lose(mut c)
+    }
+    c.kids.push(spawn(c.launch)?)
+    try { handshake(mut c, connect_secs)? } catch {
+        e => {
+            lose(mut c)
+            fail e
+        },
+    }
+    c.generation
+}
+
+/// Ask the CLI to stop, then make sure it has.
+pub fn stop(mut c: Conn) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if c.kids.is_empty() { return }
+    ask_to_stop(mut c) ?? ()
+    if !c.kids.is_empty() {
+        c.kids[0].close_stdin()
+        let _ = try { c.kids[0].wait_within(1_000_000_000)? } catch { std.sys.IoError { .. } => .None }
+    }
+    lose(mut c)
+}
+
+fn ask_to_stop(mut c: Conn) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let id = send(mut c, "runtime.shutdown", "{}")?
+    let until = deadline(SHUTDOWN_TIMEOUT_SECS)
+    loop {
+        if step(mut c, c.generation, "", id)?.outcome.is_some() || std.sys.Clock.now() >= until { break }
+    }
+    forget(mut c, id)
+}

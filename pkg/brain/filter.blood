@@ -1,0 +1,124 @@
+namespace brain;
+
+@derive(Eq)
+enum Filter {
+    Drop(str)
+    Pass
+    Named(domain.Message)
+}
+
+fn same(a: str, b: str) -> bool {
+    b.trim().len() > 0 && std.text.eq_ignore_ascii_case(a.trim(), b.trim())
+}
+
+/// Remote ids are local to a Conversation. A synthetic id from Work IQ proves
+/// nothing: require a nearby matching Message from the user instead.
+pub fn matches_sent(m: domain.Message, r: domain.SentRecord, user_email: str) -> bool {
+    if r.kind.name() != m.source.name() || r.conversation_key != m.conversation_id { return false }
+    if r.remote_id.len() > 0 && !r.remote_id.starts_with("outlook-reply-") && !r.remote_id.starts_with("teams-msg-") {
+        return r.remote_id == m.message_id
+    }
+    let elapsed = m.received_at.ns / 1000000000 - r.sent_at.ns / 1000000000
+    same(m.sender.email, user_email) && elapsed >= -300 && elapsed <= 300 && m.body_plain.trim() == r.text.trim()
+}
+
+fn own(m: domain.Message, context: Context) -> bool {
+    let email = context.settings.user.email
+    same(m.sender.email, email) || context.sent.any({ r => matches_sent(m, r, email) })
+}
+
+fn matches(pattern: str, text: str) -> bool {
+    try {
+        let re = regex.Matcher.compile("(?i)$pattern", regex.CompileOptions { budget: .Runtime, ucp: true })?
+        regex.is_match(re, text)
+    } catch { regex.Refused { .. } => false }
+}
+
+fn unwanted(m: domain.Message, context: Context) -> Option<str> {
+    let sender = m.sender.email.trim()
+    for mute in context.mutes {
+        if mute.source == m.source && mute.kind == .Sender && std.text.eq_ignore_ascii_case(mute.target_id, sender) {
+            return .Some("muted_sender")
+        }
+    }
+    if m.is_from_bot || m.has_auto_submitted_header { return .Some("automated_or_bot") }
+    for pattern in context.settings.filter.ignored_sender_patterns {
+        if matches(pattern, sender) { return .Some("ignored_sender_pattern") }
+    }
+    .None
+}
+
+fn mentions_user(m: domain.Message, user: domain.UserSettings) -> bool {
+    for p in m.mentions {
+        if same(p.email, user.email) || same(p.name, user.display_name) { return true }
+    }
+    false
+}
+
+fn has_alias(body: str, alias: str) -> bool {
+    let name = alias.trim()
+    if name.len() == 0 { return false }
+    let escaped: str = ""
+    let chars = std.text.chars(name)
+    while chars.next() is .Some(c) {
+        let part = std.text.from_scalar(c)
+        if r#"\.^$|?*+()[]{}"#.contains(part) { escaped.push("\\") }
+        escaped.push(part)
+    }
+    if name.starts_with("@") { return matches("(?:^|\\s)$escaped(?:\\b|$)", body) }
+    matches("\\b$escaped\\b", body)
+}
+
+fn names_user(m: domain.Message, user: domain.UserSettings) -> bool {
+    if m.source != .Teams || m.is_direct_one_on_one { return false }
+    if mentions_user(m, user) { return true }
+    let words: Vec<str> = []
+    for word in std.text.split_whitespace(m.body_plain) {
+        if !word.contains("://") { words.push(word.clone()) }
+    }
+    let text = join_with(words, " ")
+    let names = user.aliases.clone()
+    names.push(user.display_name.clone())
+    for name in names {
+        let bare = name.trim().clone()
+        while bare.starts_with("@") { bare = bare[1..].clone() }
+        if m.mentions.any({ p => has_alias(p.name, bare) }) { continue }
+        if has_alias(text, name) { return true }
+    }
+    false
+}
+
+fn filter_batch(batch: domain.Batch, context: Context) -> Filter {
+    let user = context.settings.user
+    let rules = context.settings.filter
+    if !batch.messages.any({ m => !own(m, context) }) { return .Drop("self_message") }
+    for mute in context.mutes {
+        if mute.source == batch.source && mute.kind == .Conversation &&
+            std.text.eq_ignore_ascii_case(mute.target_id, batch.conversation_id) { return .Drop("muted_conversation") }
+    }
+
+    // A later bot post must not hide a Named Message; a later reply by the user does.
+    let i = batch.messages.len()
+    while i > 0 {
+        i -= 1
+        let m = batch.messages[i]
+        if own(m, context) { break }
+        if names_user(m, user) && unwanted(m, context) is .None { return .Named(m.clone()) }
+    }
+
+    let last = latest(batch)
+    if unwanted(last, context) is .Some(reason) { return .Drop(reason.clone()) }
+    if rules.vip_emails.any({ address => same(last.sender.email, address) }) { return .Pass }
+    if batch.source == .Teams {
+        if last.is_direct_one_on_one || batch.messages.any({ m => mentions_user(m, user) }) { return .Pass }
+        if batch.messages.any({ m => m.is_channel_wide_mention }) { return .Drop("teams_channel_blast") }
+        if batch.messages.any({ m => !m.mentions.is_empty() }) { return .Drop("teams_addressed_to_other") }
+        if user.aliases.any({ a => has_alias(batch.combined_text, a) }) { return .Pass }
+        return .Drop("teams_unaddressed_group_chatter")
+    }
+    let direct = last.to_recipients.any({ p => same(p.email, user.email) })
+    if direct && last.to_recipients.len() <= rules.outlook_direct_to_max_recipients { return .Pass }
+    if (direct || last.cc_recipients.any({ p => same(p.email, user.email) })) &&
+        user.aliases.any({ a => has_alias(batch.combined_text, a) }) { return .Pass }
+    .Drop("outlook_not_directly_addressed")
+}

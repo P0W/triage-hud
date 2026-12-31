@@ -1,0 +1,274 @@
+namespace brain;
+
+const PREVIEW_CHARS: u64 = 300
+
+/// The JSON object in a model's reply: the whole reply, a fenced block, or the text from the
+/// first `{` to the last `}`, whichever first fits `T`.
+fn structured<T: std.Json>(raw: str) -> T fails { domain.AppError } {
+    let text = raw.trim().clone()
+    let candidates: Vec<str> = [text.clone()]
+    if fenced_block(text) is .Some(block) { candidates.push(block.clone()) }
+    let start = text.find("{") ?? text.len()
+    let end = text.rfind("}") ?? 0
+    if end > start { candidates.push(text[start..end + 1].clone()) }
+    for candidate in candidates {
+        try { return std.json.decode<T>(candidate)? } catch { std.json.Bad { .. } => continue }
+    }
+    let preview = domain.truncate_chars(text, PREVIEW_CHARS)
+    let tail = if preview.len() < text.len() { "..." } else { "" }
+    fail domain.AppError.CopilotSchema("Failed to parse expected JSON structure from response: $preview$tail")
+}
+
+/// The trimmed text between the first fence's line and the last fence.
+fn fenced_block(s: str) -> Option<str> {
+    let fence = s.find("```") ?? s.len()
+    if fence == s.len() { return .None }
+    let after = s[fence + 3..].clone()
+    let newline = after.find("\n") ?? after.len()
+    if newline == after.len() { return .None }
+    let rest = after[newline + 1..].clone()
+    let end = rest.rfind("```") ?? rest.len()
+    if end == rest.len() { return .None }
+    .Some(rest[..end].trim().clone())
+}
+
+pub fn parse_triage(raw: str) -> domain.TriageDecision fails { domain.AppError } {
+    let w = structured<TriageWire>(raw)?
+    let urgency: domain.Urgency = match w.urgency { .Low => .Low, .Medium => .Medium, .High => .High }
+    let intents: Vec<domain.AdoIntent> = []
+    for i in w.ado_intents {
+        intents.push(match i {
+            .CodeSearch => .CodeSearch,
+            .PrReview => .PrReview,
+            .PipelineFailure => .PipelineFailure,
+            .WorkItemLookup => .WorkItemLookup,
+            .StateCheck => .StateCheck,
+            .GeneralCommsOnly => .GeneralCommsOnly,
+        })
+    }
+    domain.TriageDecision {
+        directly_addressed: w.directly_addressed,
+        requires_action: w.requires_action,
+        urgency,
+        ado_intents: intents,
+        extracted_refs: domain.ExtractedRefs {
+            pr_ids: w.extracted_refs.pr_ids.clone(),
+            work_item_ids: w.extracted_refs.work_item_ids.clone(),
+            pipeline_run_ids: w.extracted_refs.pipeline_run_ids.clone(),
+            search_terms: w.extracted_refs.search_terms.clone(),
+        },
+        reason: w.reason.clone(),
+        ask: w.ask.clone(),
+        suggested_reply: w.suggested_reply.clone(),
+        suggested_task: w.suggested_task.clone(),
+        needs_more_context: w.needs_more_context,
+    }
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+struct SameRequestWire {
+    same_as: Option<u64>
+}
+
+/// Which open request the new one repeats, counting from 1.
+pub fn parse_same_request(raw: str) -> Option<u64> fails { domain.AppError } {
+    structured<SameRequestWire>(raw)?.same_as
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+enum RoleWire { ThreadContext, CodeSearch, PrReview, PipelineTriage, WorkItemScope, LocalCheck }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct TaskWire {
+    task_id: str
+    role: RoleWire
+    objective: str
+    @std.Json(raw) hints: str = "null"
+}
+
+fn tasks(wires: Vec<TaskWire>) -> Vec<domain.SpecialistTask> {
+    let out: Vec<domain.SpecialistTask> = []
+    for t in wires {
+        let role: domain.SpecialistRole = match t.role {
+            .ThreadContext => .ThreadContext,
+            .CodeSearch => .CodeSearch,
+            .PrReview => .PrReview,
+            .PipelineTriage => .PipelineTriage,
+            .WorkItemScope => .WorkItemScope,
+            .LocalCheck => .LocalCheck,
+        }
+        let hints = if t.hints == "null" { "{}" } else { t.hints.clone() }
+        out.push(domain.SpecialistTask { task_id: t.task_id.clone(), role, objective: t.objective.clone(), hints_json: hints })
+    }
+    out
+}
+
+@derive(std.Json)
+struct PlanWire {
+    tasks: Vec<TaskWire>
+    rationale: str
+}
+
+pub fn parse_plan(raw: str) -> domain.InvestigationPlan fails { domain.AppError } {
+    let w = structured<PlanWire>(raw)?
+    domain.InvestigationPlan { tasks: tasks(w.tasks), rationale: w.rationale.clone() }
+}
+
+fn evidence(wires: Vec<EvidenceWire>) -> Vec<domain.Evidence> {
+    let out: Vec<domain.Evidence> = []
+    for e in wires {
+        out.push(domain.Evidence { kind: domain.EvidenceKind.from_name(e.kind), label: e.label.clone(), url: e.url.clone(), snippet: e.snippet.clone() })
+    }
+    out
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SpecialistWire {
+    findings: Vec<str> = []
+    raw_evidence: Vec<EvidenceWire> = []
+    scope_verdicts: Vec<ScopeVerdictWire> = []
+    open_questions: Vec<str> = []
+}
+
+/// What one Specialist reports; the pipeline wraps it into a `SpecialistReport`.
+pub struct SpecialistFindings {
+    pub findings: Vec<str>
+    pub evidence: Vec<domain.Evidence>
+    pub scope_verdicts: Vec<domain.WorkItemScopeVerdict>
+    pub open_questions: Vec<str>
+}
+
+pub fn parse_specialist(raw: str) -> SpecialistFindings fails { domain.AppError } {
+    let w = structured<SpecialistWire>(raw)?
+    let verdicts: Vec<domain.WorkItemScopeVerdict> = []
+    for v in w.scope_verdicts {
+        verdicts.push(domain.WorkItemScopeVerdict {
+            work_item_id: v.work_item_id,
+            area_path: v.area_path.clone(),
+            assigned_to_email: v.assigned_to_email.clone(),
+            in_scope: v.in_scope,
+            area_match: v.area_match,
+            assignee_in_org: v.assignee_in_org,
+            reason: v.reason.clone(),
+        })
+    }
+    SpecialistFindings {
+        findings: w.findings.clone(),
+        evidence: evidence(w.raw_evidence),
+        scope_verdicts: verdicts,
+        open_questions: w.open_questions.clone(),
+    }
+}
+
+/// What the model may choose about a target. Reply destinations and the ADO organization are
+/// absent because the pipeline fills them in from the original message and the settings.
+@derive(Eq)
+pub enum SynthesizedTarget {
+    Reply
+    AdoPrComment { project: str, repo_id: str, pr_id: u64, file_path: Option<str>, line: Option<u32> }
+    AdoWorkItemComment { project: str, work_item_id: u64, title: str }
+}
+
+@derive(Eq)
+pub struct SynthesizedAction {
+    pub enabled: bool
+    pub target: SynthesizedTarget
+    pub draft_body: str
+}
+
+pub struct Synthesis {
+    pub summary: str
+    pub out_of_scope_note: Option<str>
+    /// What is left to do now that the facts are known; `.None` when nothing was said.
+    pub suggested_task: Option<str>
+    pub evidence: Vec<domain.Evidence>
+    pub actions: Vec<SynthesizedAction>
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", rename_all_fields: "camelCase")
+enum ChoiceWire {
+    Reply
+    TeamsReply
+    OutlookReply
+    AdoPrComment { project: str, repo_id: str, pr_id: u64, file_path: Option<str>, line: Option<u32> }
+    AdoWorkItemComment { project: str, work_item_id: u64, title: str = "" }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SynthesizedActionWire {
+    enabled: bool = true
+    target: ChoiceWire
+    draft_body: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SynthesisWire {
+    summary: str
+    out_of_scope_note: Option<str>
+    suggested_task: Option<str>
+    evidence: Vec<EvidenceWire> = []
+    actions: Vec<SynthesizedActionWire> = []
+}
+
+pub fn parse_synthesis(raw: str) -> Synthesis fails { domain.AppError } {
+    let w = structured<SynthesisWire>(raw)?
+    let actions: Vec<SynthesizedAction> = []
+    for a in w.actions {
+        let target: SynthesizedTarget = match a.target {
+            .Reply | .TeamsReply | .OutlookReply => .Reply,
+            .AdoPrComment { project, repo_id, pr_id, file_path, line } =>
+                .AdoPrComment { project: project.clone(), repo_id: repo_id.clone(), pr_id, file_path: file_path.clone(), line },
+            .AdoWorkItemComment { project, work_item_id, title } =>
+                .AdoWorkItemComment { project: project.clone(), work_item_id, title: title.clone() },
+        }
+        actions.push(SynthesizedAction { enabled: a.enabled, target, draft_body: a.draft_body.clone() })
+    }
+    Synthesis {
+        summary: w.summary.clone(),
+        out_of_scope_note: w.out_of_scope_note.clone(),
+        suggested_task: w.suggested_task.clone(),
+        evidence: evidence(w.evidence),
+        actions,
+    }
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+enum ConfidenceWire { Verified, NeedsReview }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct VerificationWire {
+    verdict: str
+    confidence: ConfidenceWire
+    issues: Vec<str> = []
+    follow_up_tasks: Vec<TaskWire> = []
+    audit_summary: str
+}
+
+/// An unknown verdict counts as `NeedsRevision`, so only an explicit approval verifies.
+pub fn parse_verification(raw: str) -> domain.VerificationDecision fails { domain.AppError } {
+    let w = structured<VerificationWire>(raw)?
+    let verdict: domain.Verdict = if std.text.eq_ignore_ascii_case(w.verdict, "approved") {
+        .Approved
+    } else if std.text.eq_ignore_ascii_case(w.verdict, "needs_more_research") {
+        .NeedsMoreResearch
+    } else {
+        .NeedsRevision
+    }
+    let confidence: domain.Confidence = match w.confidence { .Verified => .Verified, .NeedsReview => .NeedsReview }
+    domain.VerificationDecision {
+        verdict,
+        confidence,
+        issues: w.issues.clone(),
+        follow_up_tasks: tasks(w.follow_up_tasks),
+        audit_summary: w.audit_summary.clone(),
+    }
+}

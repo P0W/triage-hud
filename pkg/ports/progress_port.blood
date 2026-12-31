@@ -1,0 +1,7 @@
+namespace ports;
+
+/// Live view of running Investigations. The Engine provides it; `brain` reports to it.
+pub shareable service Progress {
+    fn update(view: domain.InvestigationView) -> ();
+    fn finished(source: domain.Source, investigation_id: str) -> ();
+}

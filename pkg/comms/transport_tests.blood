@@ -1,0 +1,545 @@
+namespace comms;
+
+// The real transport against misbehaving stdio and HTTP servers written in Python.
+
+const STDIO_SERVER: str = r#"
+import json, os, sys, time
+mode = os.environ["FAKE_MODE"]
+marker = os.environ["FAKE_MARKER"]
+first = not os.path.exists(marker)
+def note(line):
+    with open(marker, "a") as f: f.write(line + "\n")
+note("launch")
+def send(value):
+    sys.stdout.write(json.dumps(value) + "\n")
+    sys.stdout.flush()
+print("starting up", flush=True)
+ready = False
+calls = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req["method"]
+    def reply(result): return {"jsonrpc": "2.0", "id": rid, "result": result}
+    if method == "initialize":
+        send(reply({"protocolVersion": "2025-03-26"}))
+    elif method == "notifications/initialized":
+        ready = True
+    elif not ready:
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32002, "message": "not initialized"}})
+    elif method == "tools/list":
+        if req["params"].get("cursor") == "page-2":
+            send(reply({"tools": [{"name": "search_paths"}]}))
+        else:
+            send(reply({"tools": [{"name": "fetch"}], "nextCursor": "page-2"}))
+    else:
+        calls += 1
+        note("call")
+        if mode == "chatty":
+            send({"jsonrpc": "2.0", "method": "notifications/message"})
+            send({"jsonrpc": "2.0", "id": rid, "method": "ping"})
+        elif mode == "slow_first_call" and calls == 1:
+            time.sleep(1.5)
+        elif mode == "exits_once" and first:
+            sys.exit(0)
+        elif mode == "hangs" and first:
+            continue
+        elif mode == "signed_out" or (mode == "signed_out_once" and first):
+            send(reply({"isError": True, "content": [{"type": "text", "text": json.dumps({"results": [{"statusCode": 401}]})}]}))
+            continue
+        elif mode == "quotes_sign_in":
+            send(reply({"content": [{"type": "text", "text": "Sam: my token has expired, 401 Unauthorized"}]}))
+            continue
+        send(reply({"echo": req["params"]["arguments"].get("url"), "mode": mode}))
+"#
+
+const HTTP_SERVER: str = r#"
+import json, os, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+mode, log = sys.argv[1], sys.argv[2]
+threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()
+counts = {}
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args): pass
+    def answer(self, status, body=b"", headers=()):
+        self.send_response(status)
+        for name, value in headers: self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+    def message(self, value, headers=()):
+        self.answer(200, json.dumps(value).encode(), [("Content-Type", "application/json")] + list(headers))
+    def do_POST(self):
+        self.close_connection = True
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        method, rid = req["method"], req.get("id")
+        earlier = counts.get(method, 0)
+        counts[method] = earlier + 1
+        token = self.headers.get("Authorization", "-")
+        with open(log, "a") as f:
+            f.write("%s %s %s\n" % (method, self.headers.get("mcp-session-id", "-"), token))
+        def ok(result, headers=()): self.message({"jsonrpc": "2.0", "id": rid, "result": result}, headers)
+        if method == "initialize":
+            headers = [("mcp-session-id", "old" if earlier == 0 else "new")] if mode == "expire" else []
+            return ok({}, headers)
+        if method == "notifications/initialized":
+            if mode == "restart" and earlier == 0:
+                self.server.shutdown()
+                self.server.server_close()
+            return self.answer(202)
+        if method == "tools/list":
+            if req["params"].get("cursor") == "page-2":
+                return ok({"tools": [{"name": "search_paths"}]})
+            return ok({"tools": [{"name": "fetch"}], "nextCursor": "page-2"})
+        if mode == "sse":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            reply = {"jsonrpc": "2.0", "id": rid, "result": {"echo": "mine"}}
+            other = {"jsonrpc": "2.0", "method": "notifications/message"}
+            self.wfile.write(("data: %s\n\nevent: message\ndata: %s\n\n" % (json.dumps(other), json.dumps(reply))).encode())
+            self.wfile.flush()
+            time.sleep(20)
+            return
+        if mode == "expire" and earlier == 0:
+            return self.answer(404)
+        if mode == "bad_gateway": return self.answer(502)
+        if mode == "request_timeout": return self.answer(408)
+        if mode == "throttled": return self.answer(429)
+        if mode == "throttled_once" and earlier == 0: return self.answer(429)
+        if mode == "drop": return
+        if mode == "hang":
+            time.sleep(20)
+            return
+        if mode == "unauthorized": return self.answer(401, ("bad credential " + token).encode())
+        if mode == "invalid_params":
+            return self.message({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid params"}})
+        if mode == "internal_error":
+            return self.message({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error"}})
+        if mode == "flaky" and earlier == 0: return self.answer(502)
+        ok({"echo": "ok"})
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+server.daemon_threads = True
+print(server.server_address[1], flush=True)
+server.serve_forever()
+if mode == "restart":
+    address = server.server_address
+    # Windows keeps trying a closed port for about two seconds before it reports a refusal.
+    time.sleep(3 if sys.platform == "win32" else 1)
+    ThreadingHTTPServer(address, Handler).serve_forever()
+"#
+
+layer LiveHost = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live }
+
+priv fn python() -> str { if std.os.target() is .Windows { "python" } else { "python3" } }
+
+priv fn write_script(path: str, text: str) needs { std.sys.Fs } {
+    let written = try std.sys.Fs.write_atomic(path, text)
+    assert written is .Ok(_)
+}
+
+priv fn stdio_server(dir: str, mode: str) -> domain.McpServer needs { std.sys.Fs } {
+    let script = std.path.join(dir, "stdio.py")
+    write_script(script, STDIO_SERVER)
+    let spec = domain.McpServerSpec.Stdio {
+        command: python(),
+        args: [script.clone()],
+        env: [domain.NameValue { name: "FAKE_MODE", value: mode.clone() }, domain.NameValue { name: "FAKE_MARKER", value: std.path.join(dir, "marker-${mode}") }],
+    }
+    domain.McpServer { key: "fake", spec, max_retries: 0 }
+}
+
+priv fn lines_of(path: str, prefix: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    // Not written yet reads as empty.
+    let text: str = match try std.sys.Fs.read_regular_bounded(path, 100000) {
+        .Ok(bytes) => bytes.into_str_lossy(),
+        .Err(_) => "",
+    }
+    for line in std.text.lines(text) {
+        if line.starts_with(prefix) { out.push(line.clone()) }
+    }
+    out
+}
+
+/// The result, or the kind of failure.
+priv fn call(server: domain.McpServer, tool: str, url: str, secs: i64 = 1) -> str needs { ports.McpTransport } {
+    try {
+        ports.McpTransport.call_tool(server, tool, "{\"url\":\"${url}\"}", std.time.Duration { ns: secs * 1000000000 }, .None)?
+    } catch {
+        domain.AppError.McpTransient { detail, .. } => "transient: $detail",
+        domain.AppError.McpUnconfirmed { detail, .. } => "unconfirmed: $detail",
+        domain.AppError.McpToolError { detail, .. } => "tool: $detail",
+        domain.AppError.McpAuthExpired { detail, .. } => "auth: $detail",
+        e => "other: ${e.message()}",
+    }
+}
+
+priv fn tools_of(server: domain.McpServer) -> Vec<str> needs { ports.McpTransport } {
+    try { ports.McpTransport.list_tools(server, std.time.Duration { ns: 5000000000 })? } catch { e => ["failed: ${e.message()}"] }
+}
+
+test "stdio completes the handshake, pages tools and ignores unrelated messages" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        let server = stdio_server(dir.path(), "chatty")
+        let env = environment()
+        provide { McpTransport.Native(move env) } {
+            assert call(server, "fetch", "/a").contains("\"echo\":\"/a\"")
+            assert call(server, "fetch", "/b").contains("\"echo\":\"/b\"")
+            assert tools_of(server) == ["fetch", "search_paths"]
+        }
+    }
+}
+
+test "stdio never mistakes a late reply for the next one" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        let server = stdio_server(dir.path(), "slow_first_call")
+        let env = environment()
+        provide { McpTransport.Native(move env) } {
+            assert call(server, "fetch", "/slow").starts_with("transient: no answer")
+            assert call(server, "fetch", "/next").contains("\"echo\":\"/next\"")
+        }
+    }
+}
+
+priv fn recovers(server: domain.McpServer) -> bool needs { ports.McpTransport } {
+    let recovered = false
+    for _ in 0..3 { if call(server, "fetch", "/b").contains("\"echo\":\"/b\"") { recovered = true } }
+    recovered
+}
+
+test "stdio restarts a server that exited or stopped answering" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        for mode in ["exits_once", "hangs"] {
+            let server = stdio_server(dir.path(), mode)
+            let env = environment()
+            provide { McpTransport.Native(move env) } {
+                assert call(server, "fetch", "/a").starts_with("transient")
+                assert recovers(server)
+            }
+            assert lines_of(std.path.join(dir.path(), "marker-${mode}"), "launch").len() == 2
+        }
+    }
+}
+
+test "a stdio write whose server exits is unconfirmed and not repeated" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        let server = stdio_server(dir.path(), "exits_once")
+        server.max_retries = 3
+        let env = environment()
+        provide { McpTransport.Native(move env) } {
+            assert call(server, "create_entity", "/x").starts_with("unconfirmed")
+        }
+        assert lines_of(std.path.join(dir.path(), "marker-exits_once"), "call").len() == 1
+    }
+}
+
+test "a stdio server whose sign-in is rejected is replaced once, and only a read is asked again" {
+    provide { LiveHost } {
+        let cases: Vec<(str, str, str, u64)> = [("signed_out_once", "fetch", "\"echo\":\"/a\"", 2), ("signed_out", "fetch", "auth: ", 2), ("signed_out", "create_entity", "401", 1), ("quotes_sign_in", "fetch", "Sam", 1)]
+        for case in cases {
+            let dir = std.r#test.TempDir.new()?
+            defer remove_dir(move dir)
+            let server = stdio_server(dir.path(), case.0)
+            let env = environment()
+            provide { McpTransport.Native(move env) } {
+                let got = call(server, case.1, "/a", 5)
+                assert got.contains(case.2)
+            }
+            let marker = std.path.join(dir.path(), "marker-${case.0}")
+            assert lines_of(marker, "launch").len() == case.3
+            assert lines_of(marker, "call").len() == case.3
+        }
+    }
+}
+
+test "a stdio launch failure names the program but not its arguments" {
+    provide { LiveHost } {
+        let env = environment()
+        let spec = domain.McpServerSpec.Stdio { command: "no-such-mcp-server", args: ["--token=hidden-value"], env: [] }
+        provide { McpTransport.Native(move env) } {
+            let failure = call(domain.McpServer { key: "fake", spec }, "fetch", "/a")
+            assert failure.starts_with("transient") && failure.contains("no-such-mcp-server")
+            assert !failure.contains("hidden-value")
+        }
+    }
+}
+
+struct Server {
+    children: Vec<std.sys.IoChild>
+    url: str
+    log: str
+}
+
+priv fn start_http(dir: str, mode: str) -> Server needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    start_fake(dir, HTTP_SERVER, mode)
+}
+
+/// Starts the Python server `source` and waits for the port it prints.
+priv fn start_fake(dir: str, source: str, mode: str) -> Server needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let script = std.path.join(dir, "fake_http.py")
+    write_script(script, source)
+    let log = std.path.join(dir, "log-${mode}")
+    let command = std.sys.command(python())
+    std.sys.arg(mut command, script)
+    std.sys.arg(mut command, mode)
+    std.sys.arg(mut command, log)
+    let children: Vec<std.sys.IoChild> = []
+    let port = std.bytes.Bytes.new()
+    let spawned = try std.sys.spawn_io(command, std.sys.SpawnOptions.piped())
+    if move spawned is .Ok(child) { children.push(move child) }
+    let until = std.sys.Clock.now() + 20000000000
+    while !children.is_empty() && !port.clone().into_str_lossy().contains("\n") && std.sys.Clock.now() < until {
+        let _ = try children[0].read_stdout_within(mut port, 100000000)
+    }
+    assert port.clone().into_str_lossy().contains("\n")
+    Server { children, url: "http://127.0.0.1:${port.into_str_lossy().trim()}/mcp", log }
+}
+
+priv fn stop(move server: Server) needs { std.sys.Process } {
+    let Server { children, url: _, log: _ } = server
+    for child in move children { child.abort() }
+}
+
+priv fn http_config(url: str, retries: u32) -> domain.McpServer {
+    let spec = domain.McpServerSpec.Http { url: url.clone(), headers: [domain.NameValue { name: "Authorization", value: "Bearer test-token-123" }] }
+    domain.McpServer { key: "fake", spec, max_retries: retries }
+}
+
+test "http initializes once, sends configured headers and reads every tool page" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        let fake = start_http(dir.path(), "plain")
+        defer stop(move fake)
+        let server = http_config(fake.url, 0)
+        let env = environment()
+        provide { McpTransport.Native(move env) } {
+            assert tools_of(server) == ["fetch", "search_paths"]
+            assert call(server, "fetch", "/a") == "{\"echo\":\"ok\"}"
+        }
+        assert lines_of(fake.log, "initialize ").len() == 1
+        assert lines_of(fake.log, "notifications/initialized").len() == 1
+        assert lines_of(fake.log, "tools/call")[0].ends_with("Bearer test-token-123")
+    }
+}
+
+test "http takes its reply from an event stream without waiting for it to end" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        let fake = start_http(dir.path(), "sse")
+        defer stop(move fake)
+        let env = environment()
+        provide { McpTransport.Native(move env) } {
+            let started = std.sys.Clock.now()
+            assert call(http_config(fake.url, 0), "fetch", "/a") == "{\"echo\":\"mine\"}"
+            assert std.sys.Clock.now() - started < 5000000000
+        }
+    }
+}
+
+test "http starts a new session when the old one expires" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        let fake = start_http(dir.path(), "expire")
+        defer stop(move fake)
+        let env = environment()
+        provide { McpTransport.Native(move env) } {
+            assert call(http_config(fake.url, 0), "fetch", "/a") == "{\"echo\":\"ok\"}"
+        }
+        let calls = lines_of(fake.log, "tools/call")
+        assert calls.len() == 2 && calls[1].starts_with("tools/call new")
+    }
+}
+
+test "http never repeats a write that may have been delivered" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        for mode in ["bad_gateway", "request_timeout", "drop", "hang", "internal_error"] {
+            let fake = start_http(dir.path(), mode)
+            defer stop(move fake)
+            let env = environment()
+            provide { McpTransport.Native(move env) } {
+                assert call(http_config(fake.url, 3), "create_entity", "/x").starts_with("unconfirmed")
+            }
+            assert lines_of(fake.log, "tools/call").len() == 1
+        }
+    }
+}
+
+test "http retries a failed read" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        let flaky = start_http(dir.path(), "flaky")
+        defer stop(move flaky)
+        let env = environment()
+        provide { McpTransport.Native(move env) } {
+            assert call(http_config(flaky.url, 1), "fetch", "/a") == "{\"echo\":\"ok\"}"
+        }
+        assert lines_of(flaky.log, "tools/call").len() == 2
+    }
+}
+
+test "http sends a write again when the server certainly did not process it" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        // HTTP 429 and an expired session refuse the request; "restart" refuses the connection.
+        for mode in ["throttled_once", "expire", "restart"] {
+            let fake = start_http(dir.path(), mode)
+            defer stop(move fake)
+            let env = environment()
+            provide { McpTransport.Native(move env) } {
+                let started = std.sys.Clock.now()
+                assert call(http_config(fake.url, 1), "create_entity", "/x", 5) == "{\"echo\":\"ok\"}"
+                if mode != "expire" { assert std.sys.Clock.now() - started >= 2000000000 }
+            }
+            let received: u64 = if mode == "restart" { 1 } else { 2 }
+            assert lines_of(fake.log, "tools/call").len() == received
+        }
+    }
+}
+
+test "http stops at the retry limit and never resends a write the server answered" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        for mode in ["throttled", "invalid_params"] {
+            let fake = start_http(dir.path(), mode)
+            defer stop(move fake)
+            let env = environment()
+            provide { McpTransport.Native(move env) } {
+                let failure = call(http_config(fake.url, 1), "create_entity", "/x")
+                assert failure.starts_with(if mode == "throttled" { "transient: HTTP 429" } else { "tool" })
+            }
+            let received: u64 = if mode == "throttled" { 2 } else { 1 }
+            assert lines_of(fake.log, "tools/call").len() == received
+        }
+        let env = environment()
+        provide { McpTransport.Native(move env) } {
+            assert call(http_config("http://127.0.0.1:1/mcp", 0), "create_entity", "/x").starts_with("transient")
+        }
+    }
+}
+
+test "http auth failures and unreachable servers never leak the token" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        let fake = start_http(dir.path(), "unauthorized")
+        defer stop(move fake)
+        let server = http_config(fake.url, 0)
+        let env = environment()
+        provide { McpTransport.Native(move env) } {
+            let failure = call(server, "fetch", "/a")
+            assert failure.starts_with("auth: HTTP 401") && !failure.contains("test-token-123")
+            let down = call(http_config("http://127.0.0.1:1/mcp", 0), "fetch", "/a")
+            assert down.starts_with("transient") && !down.contains("test-token-123")
+        }
+    }
+}
+
+struct Budgeted {
+    outcome: str
+    millis: u64
+}
+
+/// A call whose caller has only `within_ms` left, and how long it took to come back.
+priv fn call_within(server: domain.McpServer, tool: str, within_ms: i64) -> Budgeted needs { ports.McpTransport, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let outcome: str = try {
+        ports.McpTransport.call_tool(server, tool, "{\"url\":\"/b\"}", std.time.seconds(5), .Some(std.time.millis(within_ms)))?
+    } catch {
+        domain.AppError.McpTransient { detail, .. } => "transient: $detail",
+        domain.AppError.McpUnconfirmed { detail, .. } => "unconfirmed: $detail",
+        e => "other: ${e.message()}",
+    }
+    Budgeted { outcome, millis: (std.sys.Clock.now() - started) / 1000000 }
+}
+
+test "a stdio call stops at its caller's budget, starting nothing once it is spent" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        let server = stdio_server(dir.path(), "hangs")
+        let env = environment()
+        provide { McpTransport.Native(move env) } {
+            assert call_within(server, "fetch", 0).outcome.contains("ran out of time")
+            assert lines_of(std.path.join(dir.path(), "marker-hangs"), "launch").is_empty()
+            let hung = call_within(server, "fetch", 1500)
+            assert hung.outcome.contains("ran out of time") && hung.millis < 3000
+        }
+    }
+}
+
+/// Until the fake server, a real process, has recorded a call.
+priv fn wait_for_call(marker: str) needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 20000000000
+    while lines_of(marker, "call").is_empty() && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(20)) }
+    assert !lines_of(marker, "call").is_empty()
+}
+
+test "waiting for a server busy with another request is bounded by the budget" {
+    if std.os.target() is .Windows { return }
+    provide { LiveHost, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        let server = stdio_server(dir.path(), "hangs")
+        let marker = std.path.join(dir.path(), "marker-hangs")
+        let env = environment()
+        provide { McpTransport.Native(move env) } {
+            scope {
+                // Holds the server for five seconds, and waiting for it cannot be cancelled.
+                let holder = fork { call_within(server, "fetch", 60000) }
+                wait_for_call(marker)
+                let queued = call_within(server, "fetch", 500)
+                assert queued.outcome == "transient: gave up: the caller ran out of time"
+                assert queued.millis < 2000
+                assert std.tasks.Task.join_ok(move holder).outcome.starts_with("transient: no answer")
+            }
+        }
+        assert lines_of(marker, "call").len() == 1
+    }
+}
+
+test "an http call neither waits nor backs off past its caller's budget" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        for mode in ["hang", "throttled"] {
+            let fake = start_http(dir.path(), mode)
+            defer stop(move fake)
+            let env = environment()
+            provide { McpTransport.Native(move env) } {
+                assert call_within(http_config(fake.url, 3), "fetch", 0).outcome.contains("ran out of time")
+                assert lines_of(fake.log, "initialize ").is_empty()
+                let call = call_within(http_config(fake.url, 3), "fetch", 1500)
+                assert call.outcome.starts_with("transient") && call.millis < 3500
+            }
+        }
+    }
+}
+
+test "programs are found on the server's own PATH and curl takes everything on stdin" {
+    provide { LiveHost } {
+        if std.os.target() is .Windows {
+        } else {
+            assert resolve_program(.Posix, "sh", .Some("/bin")) == "/bin/sh"
+        }
+    }
+    assert curl_command("curl").args == ["-q", "-K", "-"]
+}

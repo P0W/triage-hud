@@ -1,0 +1,86 @@
+namespace domain;
+
+@derive(Eq)
+pub struct NameValue {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq)
+pub enum McpServerSpec {
+    Http { url: str, headers: Vec<NameValue> }
+    Stdio { command: str, args: Vec<str>, env: Vec<NameValue> }
+}
+
+@derive(Eq)
+pub struct McpServer {
+    /// The configured key, used in error messages and health.
+    pub key: str
+    pub spec: McpServerSpec
+    /// How often a request may be sent again. A write only when it was certainly not processed.
+    pub max_retries: u32 = 3
+}
+
+@derive(Copy, Eq)
+pub enum McpServerKind { WorkIq, Ado }
+
+/// An MCP server a Copilot session may use, limited to read tools.
+@derive(Eq)
+pub struct McpAttachment {
+    pub server: McpServer
+    pub kind: McpServerKind
+    /// Explicit read-only allowlist; never a wildcard.
+    pub allowed_tools: Vec<str>
+}
+
+/// Inputs for the app's own work-item-scope tool.
+@derive(Eq)
+pub struct ScopeContext {
+    pub area_paths: Vec<str>
+    pub org_leader_email: str
+    pub org_member_emails: Vec<str>
+    /// When false, a missing assignee is unknown rather than outside the organisation.
+    pub hierarchy_complete: bool
+    /// When false, every work item is in scope.
+    pub enabled: bool = true
+    pub org_leader_name: str = ""
+}
+
+/// What a Copilot session may do. Default deny.
+@derive(Eq)
+pub enum ToolGrant {
+    None
+    ReadOnly { servers: Vec<McpAttachment> }
+    WorkItemScope { servers: Vec<McpAttachment>, scope: ScopeContext }
+    /// Shell and file tools with the user's own sign-ins, in a folder made for the session.
+    LocalCheck { servers: Vec<McpAttachment> }
+}
+
+@derive(Eq)
+pub struct CompletionRequest {
+    pub role: ModelRole
+    /// The configured model id; empty chooses one automatically.
+    pub model: str
+    pub system_prompt: str
+    pub user_prompt: str
+    pub grant: ToolGrant
+    /// 0 sets no limit.
+    pub max_tool_turns: u32
+    /// How long the session may go without any progress; not a limit on its whole length.
+    pub timeout_secs: u64
+    /// For the Verifier: the model the Synthesizer used, whose vendor to avoid.
+    pub differ_from: str = ""
+}
+
+@derive(Eq)
+pub struct CompletionResponse {
+    pub text: str
+    pub tools_called: Vec<str> = []
+    /// Verdicts from the scope tool's results, never from the model's text.
+    pub scope_verdicts: Vec<WorkItemScopeVerdict> = []
+    pub duration_ms: u64
+    /// The model that answered; empty when Copilot chose and did not say.
+    pub model: str = ""
+    /// The configured model id, when it could not be used and another answered.
+    pub unavailable_model: Option<str> = .None
+}

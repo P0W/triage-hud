@@ -1,0 +1,99 @@
+namespace comms;
+
+// Reading the loosely shaped JSON that MCP servers return.
+
+/// The value at a `/`-separated path of object keys.
+fn json_at(value: std.json.Value, path: str) -> Option<std.json.Value> {
+    let current = value.clone()
+    let start: u64 = 0
+    for i in 0..path.len() + 1 {
+        if i < path.len() && path.byte(i) != '/' { continue }
+        let key = path[start..i].clone()
+        start = i + 1
+        let .Some(next) = current.get_view(key) else { return .None }
+        let owned = next.to_owned()
+        current = owned
+    }
+    .Some(current)
+}
+
+fn text_at(value: std.json.Value, path: str) -> Option<str> {
+    let .Some(v) = json_at(value, path) else { return .None }
+    v.as_str()
+}
+
+/// Present and not `null`.
+fn present(value: std.json.Value, path: str) -> bool {
+    let .Some(v) = json_at(value, path) else { return false }
+    !v.is_null()
+}
+
+fn number_at(value: std.json.Value, path: str) -> Option<u64> {
+    let .Some(v) = json_at(value, path) else { return .None }
+    v.as_u64()
+}
+
+fn list_at(value: std.json.Value, path: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(list) = json_at(value, path) else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+    }
+    out
+}
+
+fn parse_json(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// The payload of a tool result: `structuredContent`, else the first JSON `content` text.
+fn tool_payload(result: str) -> std.json.Value {
+    let raw = parse_json(result) ?? parse_json("null") ?? std.json.Value.from_u64(0)
+    if present(raw, "structuredContent") && json_at(raw, "structuredContent") is .Some(structured) {
+        return structured.clone()
+    }
+    for item in list_at(raw, "content") {
+        if text_at(item, "text") is .Some(text) && parse_json(text) is .Some(parsed) { return parsed.clone() }
+    }
+    raw
+}
+
+/// A bare write result, or the first of the `results` list that `fetch` uses.
+priv fn write_result(result: str) -> std.json.Value {
+    let payload = tool_payload(result)
+    let results = list_at(payload, "results")
+    if !results.is_empty() { return results[0].clone() }
+    payload
+}
+
+priv fn is_client_error(status: u64) -> bool {
+    status >= 400 && status < 500
+}
+
+/// Without a clear refusal a failed write may still have gone through, for example when a
+/// gateway behind the MCP server timed out.
+fn write_error(server: str, result: str) -> domain.AppError {
+    let outcome = write_result(result)
+    let refused = number_at(outcome, "statusCode") is .Some(s) && is_client_error(s) && s != 408
+    let detail = bounded(outcome.encode())
+    if refused { return domain.AppError.McpToolError { server: server.clone(), detail } }
+    domain.AppError.McpUnconfirmed { server: server.clone(), detail }
+}
+
+/// The created entity's id if there is one, failing when the write was rejected. Work IQ
+/// publishes no output schema for writes, so both result shapes are accepted.
+fn written_id(server: str, result: str) -> Option<str> fails { domain.AppError } {
+    let outcome = write_result(result)
+    if present(outcome, "error") || (number_at(outcome, "statusCode") is .Some(s) && s >= 400) {
+        fail write_error(server, result)
+    }
+    let found: Option<std.json.Value> = match json_at(outcome, "data/id") {
+        .Some(v) => .Some(v.clone()),
+        .None => json_at(outcome, "id"),
+    }
+    let .Some(id) = found else { return .None }
+    if id.as_str() is .Some(s) { return .Some(s.clone()) }
+    if id.is_number() { return .Some(id.encode()) }
+    .None
+}

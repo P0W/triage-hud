@@ -1,0 +1,216 @@
+namespace face;
+
+@derive(Eq)
+pub struct Palette {
+    pub query: Editor
+    pub ix: u64 = 0
+    /// Opened from the settings window.
+    pub settings: bool = false
+}
+
+priv struct Item {
+    label: str
+    /// The keyboard shortcut, shown at the right.
+    hint: str = ""
+    act: Act
+}
+
+priv fn open_palette(mut s: State, settings: bool) {
+    flush(mut s)
+    s.intent = .None
+    if s.paste_into is .Some(p) && p.field == .PaletteField { s.paste_into = .None }
+    s.palette = .Some(Palette { query: editor_with("", false), settings })
+    s.outbox.push(.ListMutes)
+}
+
+priv fn item(mut items: Vec<Item>, label: str, hint: str, act: Act) {
+    items.push(Item { label: label.clone(), hint: hint.clone(), act: act.clone() })
+}
+
+priv fn command(mut items: Vec<Item>, label: str, hint: str, c: api.Command) {
+    item(mut items, label, hint, .Send(c.clone()))
+}
+
+/// Every Command the app knows, plus the views.
+priv fn all_items(s: State, settings: bool) -> Vec<Item> {
+    let items: Vec<Item> = []
+    if !settings {
+        if s.screen == .Home {
+            card_items(s, mut items)
+            if s.report_shown { item(mut items, "Dismiss send report", "", .DismissReport) }
+        } else {
+            item(mut items, "Back to requests", "Esc", .Show(.Home))
+        }
+        if s.notice_shown { item(mut items, "Dismiss notice", "", .DismissNotice) }
+        if s.refused_note is .Some(_) { item(mut items, "Dismiss unsaved edit warning", "", .DismissRefusal) }
+    }
+    if settings {
+        item(mut items, "Save settings", "Ctrl S", .SaveSettings)
+        item(mut items, "Save style profile", "", .SaveStyle)
+        item(mut items, "Close settings", "Esc", .CloseSettings)
+    }
+    if is_paused(s) {
+        command(mut items, "Resume monitoring", "p", .SetPaused(false))
+    } else {
+        command(mut items, "Pause monitoring", "p", .SetPaused(true))
+    }
+    command(mut items, "Check now", "g", .PollNow)
+    item(mut items, "Search history", "/", .Show(.Search))
+    if !settings {
+        item(mut items, "Live investigations", "v", .Show(.Live))
+        item(mut items, "Keyboard shortcuts", "?", .Show(.Help))
+    }
+    item(mut items, "Settings", "Ctrl ,", .OpenSettings(.General))
+    item(mut items, "Monitoring settings", "", .OpenSettings(.Monitoring))
+    item(mut items, "Models and agents", "", .OpenSettings(.Models))
+    item(mut items, "Azure DevOps settings", "", .OpenSettings(.Ado))
+    item(mut items, "Overlay and hotkey settings", "", .OpenSettings(.Overlay))
+    item(mut items, "Style profile", "", .OpenSettings(.Style))
+    item(mut items, "Connections and sign-in", "", .OpenSettings(.Connections))
+    item(mut items, "Audit log", "", .OpenSettings(.Audit))
+    item(mut items, "Manage mutes", "", .OpenSettings(.Mutes))
+    if s.palette is .Some(p) && !p.query.text.trim().is_empty() {
+        for tab in TABS {
+            for c in tab_controls(s, tab) {
+                if c.kind != .Button {
+                    item(mut items, "Go to ${c.label}", "", .FocusSetting { tab, key: c.key.clone() })
+                } else if c.act is .Some(action) {
+                    if action is .SetupCopilot(_) {
+                        item(mut items, "Go to ${c.label}", "", .OpenSettings(.Connections))
+                    }
+                    if settings && s.form is .Some(f) && f.tab == .Audit && action is .AuditType(_) {
+                        item(mut items, "Filter audit: ${c.label}", "", action)
+                    }
+                }
+            }
+        }
+    }
+    command(mut items, "Test MCP connections", "", .TestMcpConnections)
+    command(mut items, "Sync organisation hierarchy", "", .RefreshOrgHierarchy)
+    command(mut items, "Reconnect Copilot sign-in", "", .ReconnectCopilot)
+    command(mut items, "Check Copilot sign-in", "", .GetCopilotAuthStatus)
+    command(mut items, "Refresh health", "", .GetHealth)
+    command(mut items, "Refresh model list", "", .ListModels)
+    command(mut items, "Reload settings", "", .GetSettings)
+    command(mut items, "Reload style profile", "", .GetStyle)
+    command(mut items, "Refresh cards", "", .ListCards)
+    command(mut items, "Show the panel", "", .OpenOverlay)
+    if s.update is .Some(u) {
+        for m in u.mutes {
+            command(mut items, "Unmute ${m.label}", "", .RemoveMute(m.id))
+        }
+        for c in u.history_cards {
+            if c.status == .Expired {
+                command(mut items, "Reopen ${history_title(u, c.card_id)}", "", .ReopenCard { card_id: c.card_id.clone(), revision: c.revision })
+            }
+        }
+    }
+    item(mut items, "Hide Triage HUD", "Esc", .Hide)
+    command(mut items, "Quit Triage HUD", "", .Quit)
+    items
+}
+
+priv fn history_title(u: api.Update, card_id: str) -> str {
+    for h in u.search_hits {
+        if h.card_id == .Some(card_id.clone()) { return h.title.clone() }
+    }
+    card_id.clone()
+}
+
+priv fn card_items(s: State, mut items: Vec<Item>) {
+    let .Some(card) = selected(s) else { return }
+    if !card.actions.is_empty() {
+        item(mut items, "Approve and send", "Ctrl ↵", .Arm { force: false })
+        if stale_for(s, card) is .Some(_) {
+            item(mut items, "Cancel stale warning", "", .CancelStale)
+            item(mut items, "Send anyway", "", .Arm { force: true })
+        }
+    }
+    if card.actions.len() > 1 {
+        item(mut items, "Next action", "]", .StepAction(true))
+        item(mut items, "Previous action", "[", .StepAction(false))
+    }
+    if selected_action(s) is .Some(a) {
+        if !is_locked(card, a) {
+            item(mut items, "Edit draft", "e", .EditDraft(a.id.clone()))
+            item(mut items, "Include or leave out this action", "Space", .Toggle(a.id.clone()))
+            item(mut items, "Make draft shorter", "r", .Refine { action_id: a.id.clone(), instruction: SHORTER })
+            item(mut items, "Make draft more technical", "R", .Refine { action_id: a.id.clone(), instruction: MORE_TECHNICAL })
+        }
+        let (text, _) = effective(s, card, a)
+        item(mut items, "Copy draft", "c", .Copy(text))
+    }
+    if card.can_reply() { item(mut items, "Reply with the suggested reply", "", .Reply) }
+    if card.suggested_reply is .Some(r) { item(mut items, "Copy suggested reply", "", .Copy(r.clone())) }
+    if card.suggested_task is .Some(t) { item(mut items, "Copy suggested task", "", .Copy(t.clone())) }
+    item(mut items, "Dismiss card", "d", .Dismiss)
+    item(mut items, "Snooze 15 minutes", "s", .Snooze(15))
+    item(mut items, "Snooze 1 hour", "", .Snooze(60))
+    item(mut items, "Snooze 4 hours", "", .Snooze(240))
+    item(mut items, "Mute this thread", "m", .Mute(.Conversation))
+    item(mut items, "Mute ${card.sender_name}", "M", .Mute(.Sender))
+    if original_url(s) is .Some(url) {
+        command(mut items, "Open original message", "o", .OpenUrl(url.clone()))
+    }
+    for e in card.evidence {
+        command(mut items, "Open ${e.label}", "", .OpenUrl(e.url.clone()))
+    }
+    item(mut items, "Show or hide the original message", "i", .Original)
+    item(mut items, "Show or hide the verification trace", "t", .Traces)
+    item(mut items, "Next card", "j", .StepCard(true))
+    item(mut items, "Previous card", "k", .StepCard(false))
+}
+
+/// The items matching the query: substring matches first, then in-order letters.
+priv fn matching(s: State) -> Vec<Item> {
+    let .Some(p) = s.palette else { return [] }
+    let query = std.text.ascii_lower_str(p.query.text.trim())
+    let items = all_items(s, p.settings)
+    if query.len == 0 { return items }
+    let exact: Vec<Item> = []
+    let loose: Vec<Item> = []
+    for i in items {
+        let label = std.text.ascii_lower_str(i.label)
+        if std.text.contains(label, query) {
+            exact.push(i.clone())
+        } else if subsequence(label, query) {
+            loose.push(i.clone())
+        }
+    }
+    for i in loose { exact.push(i.clone()) }
+    item(mut exact, "Search history for “${p.query.text}”", "", .Find(p.query.text.clone()))
+    exact
+}
+
+priv fn subsequence(text: str, query: str) -> bool {
+    let at: u64 = 0
+    for i in 0..text.len {
+        if at >= query.len { return true }
+        if std.text.byte(text, i) == std.text.byte(query, at) { at += 1 }
+    }
+    at >= query.len
+}
+
+priv fn run_item(mut s: State, ix: u64, mut effect: Effect) {
+    let .Some(p) = s.palette else { return }
+    let settings = p.settings
+    let items = matching(s)
+    if ix >= items.len() { return }
+    let chosen = items[ix].clone()
+    s.palette = .None
+    if settings && (chosen.act is .Show(_) | .Find(_)) { open_panel(mut s) }
+    run(mut s, chosen.act, settings, mut effect)
+}
+
+priv fn palette_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, repeat: bool, mut effect: Effect) {
+    let .Some(found) = s.palette else { return }
+    let p = found.clone()
+    let n = matching(s).len()
+    match key {
+        .Escape => { s.palette = .None },
+        .Up => { s.palette = .Some(Palette { ix: if p.ix == 0 { if n == 0 { 0 } else { n - 1 } } else { p.ix - 1 }, ..p.clone() }) },
+        .Down | .Tab => { s.palette = .Some(Palette { ix: if n == 0 { 0 } else { (p.ix + 1) % n }, ..p.clone() }) },
+        .Enter => { if !repeat { run_item(mut s, p.ix, mut effect) } },
+        _ => text_key(mut s, .PaletteField, key, mods, mut effect),
+    }
+}

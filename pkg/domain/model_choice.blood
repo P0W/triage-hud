@@ -1,0 +1,149 @@
+namespace domain;
+
+// Which model each role uses, decided from the Copilot model list alone: no model is named here.
+
+/// The model one role should use.
+@derive(Eq)
+pub struct ModelChoice {
+    /// Empty: name no model, so Copilot uses its default.
+    pub model_id: str = ""
+    pub name: str = ""
+    /// The configured id, when it cannot be used and another was chosen.
+    pub unavailable: Option<str> = .None
+}
+
+/// The configured model if it can be used, otherwise the best one for the role. `excluded` are
+/// ids that have just failed. The Verifier avoids the vendor of the Synthesizer's automatic
+/// choice; use `choose_verifier_model` when that of the model actually used is known.
+pub fn choose_model(role: ModelRole, preferred: str, models: Vec<ModelInfo>, excluded: Vec<str>) -> ModelChoice {
+    let synthesizer: str = match role {
+        .Verifier => choose(.Synthesizer, "", models, excluded, "").model_id,
+        _ => "",
+    }
+    choose(role, preferred, models, excluded, synthesizer)
+}
+
+/// `choose_model` for the Verifier, avoiding the vendor of `synthesizer_model`.
+pub fn choose_verifier_model(
+    preferred: str,
+    synthesizer_model: str,
+    models: Vec<ModelInfo>,
+    excluded: Vec<str>,
+) -> ModelChoice {
+    if synthesizer_model.is_empty() { return choose_model(.Verifier, preferred, models, excluded) }
+    choose(.Verifier, preferred, models, excluded, synthesizer_model)
+}
+
+fn choose(
+    role: ModelRole,
+    preferred: str,
+    models: Vec<ModelInfo>,
+    excluded: Vec<str>,
+    avoid_vendor_of: str,
+) -> ModelChoice {
+    let wanted: str = preferred.trim().clone()
+    // Without a list there is nothing to judge a configured id by.
+    if models.is_empty() && !wanted.is_empty() && !is_excluded(excluded, wanted) {
+        return ModelChoice { model_id: wanted.clone(), name: wanted }
+    }
+    let avoided: str = ""
+    for m in models {
+        if m.id == avoid_vendor_of { avoided = vendor_key(m) }
+    }
+    let best: Option<u64> = .None
+    let best_rank: u64 = 0
+    for i in 0..models.len() {
+        if !eligible(models[i], role, excluded) { continue }
+        if models[i].id == wanted {
+            return ModelChoice { model_id: wanted.clone(), name: models[i].name.clone() }
+        }
+        let rank = rank_of(models[i], role, avoided)
+        if best.is_none() || rank < best_rank {
+            best = .Some(i)
+            best_rank = rank
+        }
+    }
+    let unavailable: Option<str> = if wanted.is_empty() { .None } else { .Some(wanted) }
+    match best {
+        .Some(i) => ModelChoice { model_id: models[i].id.clone(), name: models[i].name.clone(), unavailable },
+        .None => ModelChoice { unavailable },
+    }
+}
+
+fn is_excluded(excluded: Vec<str>, id: str) -> bool {
+    for x in excluded {
+        if x == id { return true }
+    }
+    false
+}
+
+fn uses_tools(role: ModelRole) -> bool {
+    match role {
+        .Specialist(_) => true,
+        _ => false,
+    }
+}
+
+/// Entries without a category (the service's routing alias among them) are not models to choose.
+fn eligible(m: ModelInfo, role: ModelRole, excluded: Vec<str>) -> bool {
+    category_rank(m.category, role) < 3
+        && m.policy_state != "disabled"
+        && !m.utility
+        && (m.tool_calls || !uses_tools(role))
+        && !is_excluded(excluded, m.id)
+}
+
+/// 0 for the category the role wants most; 3 for no known category.
+fn category_rank(category: str, role: ModelRole) -> u64 {
+    let order: [str; 3] = match role {
+        .Triage | .SameRequest => ["lightweight", "versatile", "powerful"],
+        .Planner | .Specialist(_) | .Refine => ["versatile", "powerful", "lightweight"],
+        .Synthesizer | .Verifier => ["powerful", "versatile", "lightweight"],
+    }
+    if category == order[0] { return 0 }
+    if category == order[1] { return 1 }
+    if category == order[2] { return 2 }
+    3
+}
+
+/// The vendor as a family to compare; empty for an unknown or experimental one.
+fn vendor_key(m: ModelInfo) -> str {
+    match m.vendor {
+        .Some(vendor) => {
+            let key = std.text.ascii_lower_str(vendor)
+            if key == "experimental" { "" } else { key }
+        },
+        .None => "",
+    }
+}
+
+fn price_level(price: str) -> u64 {
+    match price {
+        "low" => 0,
+        "medium" => 1,
+        "high" => 2,
+        "very_high" => 3,
+        _ => 8,
+    }
+}
+
+/// Lower is better; equal ranks keep the service's order. In order of weight: category, another
+/// vendor than `avoided`, enabled by policy, not experimental, fewer warnings, price.
+fn rank_of(m: ModelInfo, role: ModelRole, avoided: str) -> u64 {
+    let vendor = vendor_key(m)
+    let same_vendor: u64 = if !avoided.is_empty() && (vendor.is_empty() || vendor == avoided) { 1 } else { 0 }
+    let not_enabled: u64 = if m.policy_state == "enabled" { 0 } else { 1 }
+    let experimental: u64 = match m.vendor {
+        .Some(v) => if std.text.ascii_lower_str(v) == "experimental" { 1 } else { 0 },
+        .None => 0,
+    }
+    let warnings = if m.warnings > 99 { 99 } else { m.warnings }
+    let target: u64 = match role {
+        .Triage | .SameRequest => 0,
+        .Planner | .Specialist(_) | .Refine => 1,
+        .Synthesizer | .Verifier => 2,
+    }
+    let price = price_level(m.price_category)
+    let distance = if price > target { price - target } else { target - price }
+    ((((category_rank(m.category, role) * 2 + same_vendor) * 2 + not_enabled) * 2 + experimental) * 100 + warnings) * 16 + distance
+}

@@ -1,0 +1,31 @@
+namespace domain;
+
+@derive(Copy, Eq)
+pub enum PresentationState { Available, BusyScreenShareOrFullscreen, FocusAssistActive }
+
+/// What the overlay currently shows.
+@derive(Copy, Eq)
+pub enum View { Hidden, Orb, Panel }
+
+/// Why the overlay is being updated, which decides whether it may open or close.
+@derive(Copy, Eq)
+pub enum Reveal {
+    /// The user asked to see the Panel, even while presenting.
+    Open
+    /// Cards or availability changed: open for waiting Cards, otherwise step back.
+    IfNeeded
+    /// Only the contents changed, so an open Panel stays open and a closed one stays closed.
+    Keep
+    /// The user put the Panel away.
+    Collapse
+}
+
+@derive(Eq)
+pub struct TrayState {
+    pub tooltip: str
+    pub paused: bool
+}
+
+/// Input from the tray, the hotkey or the Orb.
+@derive(Copy, Eq)
+pub enum ShellEvent { TrayOpen, TrayCheckNow, TrayTogglePause, TraySettings, TrayQuit, Hotkey, OrbClicked }

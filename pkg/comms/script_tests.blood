@@ -1,0 +1,185 @@
+namespace comms;
+
+// A scripted `McpTransport` reproducing the response envelopes and rejections observed from
+// the live Work IQ server, so no test reaches Microsoft.
+
+struct Rule {
+    prefix: str
+    status: u32
+    data: str
+}
+
+struct Call {
+    tool: str
+    arguments: str
+}
+
+struct Script {
+    rules: Vec<Rule> = []
+    write_result: str = "{\"content\":[],\"isError\":false}"
+    write_fails: Option<domain.AppError> = .None
+    tools: Vec<str> = []
+    fetched: Vec<str> = []
+    writes: Vec<Call> = []
+    /// What a reply in a thread returns; `.None` for a chat without threads.
+    thread_answer: Option<str> = .None
+    thread_fails: Option<domain.AppError> = .None
+    threads: Vec<str> = []
+}
+
+fn new_script() -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script {})
+}
+
+/// Serves `data` for every fetched URL starting with `prefix`; the first match wins.
+fn serve(script: view std.sync.Shared<std.sync.Mutex<Script>>, prefix: str, data: str) {
+    script.with_mutex(|mut s: Script| { s.rules.push(Rule { prefix: prefix.clone(), status: 200, data: data.clone() }) })
+}
+
+fn refuse(script: view std.sync.Shared<std.sync.Mutex<Script>>, prefix: str, status: u32) {
+    script.with_mutex(|mut s: Script| { s.rules.push(Rule { prefix: prefix.clone(), status, data: "null" }) })
+}
+
+fn answer_writes(script: view std.sync.Shared<std.sync.Mutex<Script>>, result: str) {
+    script.with_mutex(|mut s: Script| { s.write_result = result.clone() })
+}
+
+fn fetched_urls(script: view std.sync.Shared<std.sync.Mutex<Script>>) -> Vec<str> {
+    script.with_mutex(|mut s: Script| -> Vec<str> { s.fetched.clone() })
+}
+
+fn written(script: view std.sync.Shared<std.sync.Mutex<Script>>) -> Vec<str> {
+    script.with_mutex(|mut s: Script| -> Vec<str> {
+        let out: Vec<str> = []
+        for c in s.writes { out.push("${c.tool} ${c.arguments}") }
+        out
+    })
+}
+
+priv fn rejected(status: u32) -> str {
+    "{\"data\":null,\"error\":{\"error\":{\"code\":\"Simulated\"}},\"statusCode\":${status}}"
+}
+
+priv fn fetch_one(s: Script, url: str) -> str {
+    if url.contains("getAllMessages") { return rejected(412) }
+    if url.contains("+00:00") { return rejected(400) }
+    if url.contains("$$filter=conversationId") && url.contains("$$orderby") { return rejected(400) }
+    for rule in s.rules {
+        if url.starts_with(rule.prefix) {
+            if rule.status != 200 { return rejected(rule.status) }
+            return "{\"data\":${rule.data},\"statusCode\":200}"
+        }
+    }
+    rejected(404)
+}
+
+priv fn fetch(mut s: Script, arguments_json: str) -> Result<str, domain.AppError> {
+    let urls: Vec<str> = []
+    if parse_json(arguments_json) is .Some(args) {
+        for u in list_at(args, "entityUrls") {
+            if u.as_str() is .Some(url) { urls.push(url.clone()) }
+        }
+    }
+    let results = ""
+    let all_failed = true
+    for url in urls {
+        s.fetched.push(url.clone())
+        let result = fetch_one(s, url)
+        if result.ends_with("\"statusCode\":200}") { all_failed = false }
+        if results.len() > 0 { results.push(",") }
+        results.push(result)
+    }
+    let raw = "{\"content\":[],\"isError\":${all_failed},\"structuredContent\":{\"results\":[${results}]}}"
+    if all_failed { return .Err(domain.AppError.McpToolError { server: "workiq", detail: raw }) }
+    .Ok(raw)
+}
+
+fn release_script(move script: std.sync.Shared<std.sync.Mutex<Script>>) {
+    std.sync.Shared.release_mutex_with(move script) { move _ => () }
+}
+
+pub layer McpTransport.Scripted(move script: std.sync.Shared<std.sync.Mutex<Script>>): ports.McpTransport {
+    defer release_script(move script)
+
+    fn list_tools(server: domain.McpServer, timeout: std.time.Duration) -> Vec<str> fails { domain.AppError } {
+        script.with_mutex(|mut s: Script| -> Vec<str> { s.tools.clone() })
+    }
+
+    fn call_tool(server: domain.McpServer, tool: str, arguments_json: str, timeout: std.time.Duration, within: Option<std.time.Duration>) -> str fails { domain.AppError } {
+        let outcome = script.with_mutex(|mut s: Script| -> Result<str, domain.AppError> {
+            if tool == "fetch" || tool == "workiq_fetch_override" { return fetch(mut s, arguments_json) }
+            if tool == "wit_work_item" {
+                s.fetched.push(arguments_json.clone())
+                return .Ok(s.write_result.clone())
+            }
+            s.writes.push(Call { tool: tool.clone(), arguments: arguments_json.clone() })
+            if s.write_fails is .Some(e) { return .Err(e.clone()) }
+            .Ok(s.write_result.clone())
+        })
+        match outcome {
+            .Ok(result) => result.clone(),
+            .Err(e) => fail e.clone(),
+        }
+    }
+
+    fn close() -> () {}
+}
+
+/// Chats with threads, answering as the script says.
+pub layer TeamsThreads.Scripted(move script: std.sync.Shared<std.sync.Mutex<Script>>): ports.TeamsThreads {
+    defer release_script(move script)
+
+    fn reply(service_url: str, chat_id: str, message_id: str, thread_root_id: Option<str>, html: str) -> Option<str> fails { domain.AppError } {
+        let outcome = script.with_mutex(|mut s: Script| -> Result<Option<str>, domain.AppError> {
+            s.threads.push("$service_url $chat_id $message_id ${thread_root_id ?? "-"} $html")
+            if s.thread_fails is .Some(e) { return .Err(e.clone()) }
+            .Ok(s.thread_answer.clone())
+        })
+        match outcome {
+            .Ok(id) => id.clone(),
+            .Err(e) => fail e.clone(),
+        }
+    }
+}
+
+/// Chats without threads.
+pub layer TeamsThreads.Absent: ports.TeamsThreads {
+    fn reply(service_url: str, chat_id: str, message_id: str, thread_root_id: Option<str>, html: str) -> Option<str> fails { domain.AppError } { .None }
+}
+
+layer TestHost = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live, TeamsThreads.Absent }
+
+/// Settings pointing at an `mcp.json` with a `workiq` and an `ado` server.
+fn test_settings(dir: str, ado_args: str) -> domain.Settings needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "mcp.json")
+    let text = "{\"mcpServers\":{\"workiq\":{\"command\":\"workiq\",\"args\":[\"mcp\"]},\"ado\":{\"command\":\"npx\",\"args\":${ado_args}}}}"
+    std.sys.Fs.write_atomic(path, text)?
+    domain.Settings { mcp: domain.McpSettings { ghcp_mcp_config_path: path } }
+}
+
+fn remove_dir(move dir: std.r#test.TempDir) needs { std.sys.Fs } {
+    let _ = try dir.close()
+}
+
+const TEST_TEAMS_API: str = "https://teams.microsoft.com/api/chatsvc/emea/v1"
+
+fn configure_workiq(server_key: str, overrides: Vec<domain.NameValue>) needs { ports.WorkIq, std.sys.Fs, std.sys.Env } fails { domain.AppError, std.sys.IoError } {
+    configure_workiq_at(server_key, overrides, TEST_TEAMS_API)?
+}
+
+fn configure_workiq_at(server_key: str, overrides: Vec<domain.NameValue>, teams_api_url: str) needs { ports.WorkIq, std.sys.Fs, std.sys.Env } fails { domain.AppError, std.sys.IoError } {
+    let dir = std.r#test.TempDir.new()?
+    defer remove_dir(move dir)
+    let settings = test_settings(dir.path(), "[]")?
+    settings.mcp.workiq_server_key = server_key.clone()
+    settings.mcp.tool_overrides = overrides.clone()
+    settings.replies.teams_api_url = teams_api_url.clone()
+    ports.WorkIq.configure(settings)?
+}
+
+fn configure_ado(args: str) needs { ports.Ado, std.sys.Fs, std.sys.Env } fails { domain.AppError, std.sys.IoError } {
+    let dir = std.r#test.TempDir.new()?
+    defer remove_dir(move dir)
+    let settings = test_settings(dir.path(), args)?
+    ports.Ado.configure(settings)?
+}

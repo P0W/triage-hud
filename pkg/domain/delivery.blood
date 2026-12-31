@@ -1,0 +1,60 @@
+namespace domain;
+
+@derive(Eq)
+pub struct StaleCheck {
+    pub is_stale: bool
+    /// Set when the thread could not be checked, so `is_stale` is unknown.
+    pub check_error: Option<str>
+    pub latest_user_reply_snippet: Option<str>
+    pub replied_at: Option<std.time.Timestamp>
+}
+
+@derive(Copy, Eq)
+pub enum AttemptState { Started, Sent, Failed, Unconfirmed }
+
+/// Written before any external call; if it cannot be written, nothing is sent.
+@derive(Eq)
+pub struct SendAttempt {
+    pub action_id: str
+    pub card_id: str
+    pub card_revision: u64
+    pub started_at: std.time.Timestamp
+    pub finished_at: Option<std.time.Timestamp>
+    pub state: AttemptState = .Started
+    pub remote_id: Option<str>
+    pub error: Option<str>
+}
+
+@derive(Eq)
+pub struct ActionResult {
+    pub action_id: str
+    pub status: ActionStatus
+    pub remote_result_id: Option<str>
+    pub error_message: Option<str>
+}
+
+@derive(Eq)
+pub struct ExecutionReport {
+    pub card_id: str
+    pub card_status: CardStatus
+    pub paused_comms_due_to_ado_failure: bool
+    pub results: Vec<ActionResult>
+}
+
+/// Where a remote id came from, for recognising the app's own writes later.
+@derive(Copy, Eq)
+pub enum SentKind { Teams, Outlook, AdoPr, AdoWorkItem }
+
+pub fn SentKind.name(k: SentKind) -> str {
+    match k { .Teams => "teams", .Outlook => "outlook", .AdoPr => "ado_pr", .AdoWorkItem => "ado_work_item" }
+}
+
+@derive(Eq)
+pub struct SentRecord {
+    pub kind: SentKind
+    pub remote_id: str
+    pub conversation_key: str
+    /// Kept to recognise a reply that returned no id (sender, Conversation, text and time).
+    pub text: str
+    pub sent_at: std.time.Timestamp
+}

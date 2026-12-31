@@ -1,0 +1,399 @@
+namespace copilot;
+
+// JSON-RPC over `Content-Length` frames with the one CLI child. Frames are never logged:
+// some carry account data and credentials.
+
+const MAX_FRAME_BYTES: u64 = 32 * 1024 * 1024
+/// How long one read may hold the connection lock.
+const READ_SLICE_NS: u64 = 5_000_000
+/// How long a waiter leaves the lock free between reads.
+const IDLE_MILLIS: i64 = 2
+
+/// The child and its unmatched traffic, shared by every session.
+pub struct Conn {
+    pub launch: Launch = Launch {}
+    /// Empty until started, and again after the child is lost.
+    pub kids: Vec<std.sys.IoChild> = []
+    /// Changes whenever the child is dropped, so its sessions notice.
+    pub generation: u64 = 0
+    pub next_id: u64 = 0
+    pub input: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Frames not yet written, and since when the child has taken none of them.
+    pub outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub stalled_since: u64 = 0
+    pub waiting: Vec<u64> = []
+    pub replies: Vec<Reply> = []
+    pub inboxes: Vec<Inbox> = []
+    /// The model list as last read, and when; 0 means read it again.
+    pub models: Vec<domain.ModelInfo> = []
+    pub models_at: u64 = 0
+    /// Models that failed, passed over until the list is next renewed.
+    pub excluded: Vec<str> = []
+    /// Changes when the list is forgotten, so that a read begun before then is not kept.
+    pub models_epoch: u64 = 0
+    /// Sessions whose deletion failed, to try again.
+    pub undeleted: Vec<Undeleted> = []
+}
+
+pub struct Undeleted {
+    pub session_id: str
+    pub tries: u64
+}
+
+pub struct Reply {
+    pub id: u64
+    pub outcome: Outcome
+}
+
+/// What the server answered: the result as JSON text, or its error with the error's `data`.
+pub enum Outcome {
+    Result(str)
+    Failed { code: i64, message: str, details: str }
+}
+
+pub struct Inbox {
+    pub session_id: str
+    pub events: Vec<str> = []
+}
+
+/// Why a request got no result.
+pub enum Failure {
+    TimedOut
+    /// The child exited, was shut down, or spoke something else.
+    Lost
+    Rpc { code: i64, message: str, details: str }
+}
+
+pub fn Failure.describe(f: Failure) -> str {
+    match f {
+        .TimedOut => "timed out",
+        .Lost => "the Copilot CLI exited",
+        .Rpc { message, details, .. } => safe_reason(std.json.Value.parse(details) ?? std.json.Value.from_u64(0), message),
+    }
+}
+
+/// Drop the child; every outstanding request and session on it fails.
+pub fn lose(mut c: Conn) needs { std.sys.Process } {
+    loop {
+        let child = try { c.kids.pop()? } catch { std.NotFound { .. } => break }
+        child.abort()
+    }
+    c.generation += 1
+    c.input = std.bytes.Bytes.new()
+    c.outbox = std.bytes.Bytes.new()
+    c.waiting.clear()
+    c.replies.clear()
+    renew_models(mut c)
+}
+
+/// Forget the model list and what had failed.
+pub fn renew_models(mut c: Conn) {
+    c.models.clear()
+    c.models_at = 0
+    c.excluded.clear()
+    c.models_epoch += 1
+}
+
+/// Cancels `scope` unless `done` is cancelled within `within` nanoseconds. `forked` tells it
+/// apart from a pool that, out of workers, runs it inline before the work it is to watch.
+priv fn watchdog(
+    scope: std.tasks.CancelToken,
+    forked: std.tasks.CancelSource,
+    done: std.tasks.CancelSource,
+    within: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let runs = forked.token().wait_timeout(1_000_000_000) && !done.token().wait_timeout(within)
+    if runs { scope.cancel() }
+    runs
+}
+
+/// One write. POSIX writes never block. A Windows write blocks until the child has taken it
+/// all, with the connection locked, so a watchdog cancels it after `within` nanoseconds.
+fn write_once(mut c: Conn, within: u64) -> u64 needs { std.tasks.Tasks } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) { return c.kids[0].write_some(c.outbox.view_of())? }
+    let forked = std.tasks.CancelSource.new()
+    let done = std.tasks.CancelSource.new()
+    let wrote = scope {
+        let token = std.tasks.scope_token()
+        let timer = fork { watchdog(token, forked, done, within) }
+        forked.cancel()
+        let wrote: Option<u64> = try { .Some(c.kids[0].write_some(c.outbox.view_of())?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        done.cancel()
+        let _ = timer.join_ok()
+        wrote
+    }
+    forked.close()
+    done.close()
+    match wrote {
+        .Some(n) => n,
+        .None => fail std.sys.io(std.sys.IoKind.TimedOut, "copilot"),
+    }
+}
+
+/// Write what the child will take of what is queued. A child that takes nothing for too long
+/// is stopped.
+fn flush(mut c: Conn) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let allowance = c.launch.write_timeout_ms * 1_000_000
+    while !c.outbox.is_empty() {
+        let stalled = std.sys.Clock.now() - c.stalled_since
+        let left = if stalled < allowance { allowance - stalled } else { 1_000_000 }
+        let wrote: u64 = try { write_once(mut c, left)? } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0 } else {
+                lose(mut c)
+                fail Failure.Lost
+            },
+        }
+        if wrote == 0 {
+            if std.sys.Clock.now() - c.stalled_since >= allowance {
+                lose(mut c)
+                fail Failure.Lost
+            }
+            return
+        }
+        c.outbox.consume(wrote)
+        c.stalled_since = std.sys.Clock.now()
+    }
+}
+
+/// Queue one frame and write what can be written now; `pump` carries on with the rest, so
+/// nobody waits for a child that has stopped reading while holding the connection.
+fn write_message(mut c: Conn, body: str) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    if c.kids.is_empty() { fail Failure.Lost }
+    if c.outbox.is_empty() { c.stalled_since = std.sys.Clock.now() }
+    c.outbox.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    c.outbox.push_str(body)
+    flush(mut c)?
+}
+
+fn stop_waiting(mut c: Conn, id: u64) {
+    for i in 0..c.waiting.len() {
+        if c.waiting[i] == id {
+            let _ = c.waiting.remove(i) ?? 0
+            break
+        }
+    }
+}
+
+/// Give up on a request: its reply, if it still comes, is dropped.
+pub fn forget(mut c: Conn, id: u64) {
+    stop_waiting(mut c, id)
+    let _ = take_outcome(mut c, id)
+}
+
+/// Send one request and return its id; `params` is JSON text.
+pub fn send(mut c: Conn, method: str, params: str) -> u64 needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    c.next_id += 1
+    let id = c.next_id
+    c.waiting.push(id)
+    write_message(mut c, "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${std.json.encode(method)},\"params\":${params}}")?
+    id
+}
+
+/// Send a reply whose answer nothing waits for.
+pub fn post(mut c: Conn, method: str, params: str) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let id = send(mut c, method, params)?
+    stop_waiting(mut c, id)
+}
+
+/// The body of the next whole frame, `.None` until one has arrived.
+fn next_frame(mut input: std.bytes.Bytes) -> Option<std.bytes.Bytes> fails { Failure } {
+    let bytes = input.view_of()
+    let end: u64 = 0
+    let found = for i in 0..bytes.len() {
+        if i + 4 <= bytes.len() && bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n' {
+            end = i
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        if bytes.len() > 4096 { fail Failure.Lost }
+        return .None
+    }
+    let length: Option<u64> = .None
+    for line in std.text.from_utf8_lossy(bytes[..end]).split("\r\n") {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-length:") {
+            // An unreadable length counts as oversized.
+            length = .Some(std.num.parse_u64(lower["content-length:".len()..].trim()) ?? (MAX_FRAME_BYTES + 1))
+        }
+    }
+    let .Some(length) = length else { fail Failure.Lost }
+    if length > MAX_FRAME_BYTES { fail Failure.Lost }
+    let start = end + 4
+    if bytes.len() - start < length { return .None }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(bytes[start..start + length])
+    input.consume(start + length)
+    .Some(body)
+}
+
+fn member_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn dispatch(mut c: Conn, body: [u8]) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let message = try { std.json.Value.parse_bytes(body)? } catch { std.json.Bad { .. } => fail Failure.Lost }
+    let method = member_str(message, "method")
+    if method.len() > 0 {
+        match message.get_view("id") {
+            // Every server-to-client request is for a feature the session config turns off.
+            .Some(id) => write_message(mut c, "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"error\":{\"code\":-32601,\"message\":\"Unhandled method\"}}")?,
+            .None => if method == "account.authChanged" {
+                renew_models(mut c)
+            } else if method == "session.event" {
+                if message.get_view("params") is .Some(params) && params.get_view("event") is .Some(event) {
+                    let session_id = member_str(params, "sessionId")
+                    for i in 0..c.inboxes.len() {
+                        if c.inboxes[i].session_id == session_id { c.inboxes[i].events.push(event.encode()) }
+                    }
+                }
+            },
+        }
+        return
+    }
+    let .Some(id_value) = message.get_view("id") else { return }
+    let .Some(id) = id_value.as_u64() else { return }
+    let expected = false
+    for i in 0..c.waiting.len() {
+        if c.waiting[i] == id { expected = true }
+    }
+    if !expected { return }
+    let outcome = match message.get_view("error") {
+        .Some(error) => {
+            let code: i64 = match error.get_view("code") {
+                .Some(v) => v.as_i64() ?? 0,
+                .None => 0,
+            }
+            let details: str = match error.get_view("data") {
+                .Some(data) => data.encode(),
+                .None => "",
+            }
+            Outcome.Failed { code, message: member_str(error, "message"), details }
+        },
+        .None => match message.get_view("result") {
+            .Some(result) => Outcome.Result(result.encode()),
+            .None => Outcome.Result("null"),
+        },
+    }
+    c.replies.push(Reply { id, outcome })
+}
+
+/// Read what has arrived, waiting at most one slice, and file each message.
+pub fn pump(mut c: Conn) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    if c.kids.is_empty() { fail Failure.Lost }
+    flush(mut c)?
+    let read: Option<u64> = try { .Some(c.kids[0].read_stdout_within(mut c.input, READ_SLICE_NS)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) },
+    }
+    // With nothing new, a write may still have taken frames in.
+    if read is .Some(n) && n == 0 {
+        lose(mut c)
+        fail Failure.Lost
+    }
+    loop {
+        let filed = try {
+            match next_frame(mut c.input)? {
+                .Some(body) => {
+                    dispatch(mut c, body.view_of())?
+                    true
+                },
+                .None => false,
+            }
+        } catch {
+            e => {
+                lose(mut c)
+                fail e
+            },
+        }
+        if !filed { break }
+    }
+}
+
+fn take_outcome(mut c: Conn, id: u64) -> Option<Outcome> {
+    for i in 0..c.replies.len() {
+        if c.replies[i].id == id {
+            let reply = try { c.replies.remove(i)? } catch { std.NotFound { .. } => break }
+            stop_waiting(mut c, id)
+            return .Some(reply.outcome)
+        }
+    }
+    .None
+}
+
+/// Events waiting for a session and, once it has arrived, the answer to request `id`.
+pub struct Step {
+    pub events: Vec<str> = []
+    pub outcome: Option<Outcome> = .None
+}
+
+/// One turn of a waiter: take what is already filed, reading more first when there is nothing.
+pub fn step(mut c: Conn, generation: u64, session_id: str, id: u64) -> Step
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { Failure }
+{
+    if c.generation != generation { fail Failure.Lost }
+    let outcome = take_outcome(mut c, id)
+    if outcome.is_none() {
+        pump(mut c)?
+        outcome = take_outcome(mut c, id)
+    }
+    let events: Vec<str> = []
+    for i in 0..c.inboxes.len() {
+        if c.inboxes[i].session_id == session_id {
+            for e in c.inboxes[i].events { events.push(e.clone()) }
+            c.inboxes[i].events.clear()
+        }
+    }
+    Step { events, outcome }
+}
+
+/// Wait out the gap between two steps.
+pub fn idle() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(IDLE_MILLIS))
+}
+
+pub fn deadline(timeout_secs: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + timeout_secs * 1_000_000_000
+}
+
+/// The result of request `id`, for requests that bring no events.
+pub fn await_reply(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, generation: u64, id: u64, until: u64) -> str
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { Failure }
+{
+    loop {
+        let next = conn.with_mutex(|mut c: Conn| -> Step { step(mut c, generation, "", id)? })
+        if next.outcome is .Some(outcome) { return result_of(outcome)? }
+        if std.sys.Clock.now() >= until {
+            conn.with_mutex(|mut c: Conn| { forget(mut c, id) })
+            fail Failure.TimedOut
+        }
+        idle()
+    }
+}
+
+pub fn result_of(outcome: Outcome) -> str fails { Failure } {
+    match outcome {
+        .Result(raw) => raw.clone(),
+        .Failed { code, message, details } => fail Failure.Rpc { code, message: message.clone(), details: details.clone() },
+    }
+}
+
+/// Send `method` on the current child and wait for its result.
+pub fn call(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, generation: u64, method: str, params: str, timeout_secs: u64) -> str
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { Failure }
+{
+    let id = conn.with_mutex(|mut c: Conn| -> u64 {
+        if c.generation != generation { fail Failure.Lost }
+        send(mut c, method, params)?
+    })
+    await_reply(conn, generation, id, deadline(timeout_secs))?
+}

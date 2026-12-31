@@ -1,0 +1,85 @@
+namespace store;
+
+// Thin typed helpers over bsqlite. Its errors become `AppError.Db` here.
+
+priv fn db_error(e: bsqlite.Error) -> domain.AppError { domain.AppError.Db("$e") }
+
+priv fn run(mut d: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> u64 needs { std.sys.Fs } fails { domain.AppError } {
+    try { d.exec_params(sql, params.view_of())?.to_u64() } catch { e => fail db_error(e) }
+}
+
+priv fn script(mut d: bsqlite.Database, sql: str) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    try { let _ = d.exec(sql)? } catch { e => fail db_error(e) }
+}
+
+priv fn select(mut d: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowSet needs { std.sys.Fs } fails { domain.AppError } {
+    try { d.query_params(sql, params.view_of())? } catch { e => fail db_error(e) }
+}
+
+priv fn begin(mut d: bsqlite.Database) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    script(mut d, "BEGIN IMMEDIATE")?
+}
+
+priv fn commit(mut d: bsqlite.Database) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    script(mut d, "COMMIT")?
+}
+
+/// For `errdefer`: the failure that got us here matters more than a failed rollback.
+priv fn rollback(mut d: bsqlite.Database) needs { std.sys.Fs } {
+    if d.is_in_transaction() {
+        let _ = try { let _ = d.exec("ROLLBACK")? }
+    }
+}
+
+priv fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+priv fn int(i: i64) -> bsqlite.OwnedVal { .Int(i) }
+
+priv fn flag(b: bool) -> bsqlite.OwnedVal { .Int(if b { 1 } else { 0 }) }
+
+priv fn time(t: std.time.Timestamp) -> bsqlite.OwnedVal { .Int(t.ns) }
+
+priv fn maybe_text(o: Option<str>) -> bsqlite.OwnedVal {
+    match o { .Some(s) => bsqlite.OwnedVal.text(s), .None => .Null }
+}
+
+priv fn maybe_time(o: Option<std.time.Timestamp>) -> bsqlite.OwnedVal {
+    match o { .Some(t) => .Int(t.ns), .None => .Null }
+}
+
+priv fn opt_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn str_at(rows: bsqlite.RowSet, row: u64, col: u64) -> str { opt_str(rows, row, col) ?? "" }
+
+priv fn opt_int(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+priv fn int_at(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 { opt_int(rows, row, col) ?? 0 }
+
+priv fn time_at(rows: bsqlite.RowSet, row: u64, col: u64) -> std.time.Timestamp { timestamp(int_at(rows, row, col)) }
+
+priv fn opt_time(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<std.time.Timestamp> {
+    match opt_int(rows, row, col) {
+        .Some(ns) => .Some(timestamp(ns)),
+        .None => .None,
+    }
+}
+
+priv fn first_column(rows: bsqlite.RowSet) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rows.len() { out.push(str_at(rows, i, 0)) }
+    out
+}
+
+priv fn lesser(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn smaller(a: i64, b: i64) -> i64 { if a < b { a } else { b } }

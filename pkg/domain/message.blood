@@ -1,0 +1,96 @@
+namespace domain;
+
+/// The app a Message came from.
+@derive(Copy, Eq)
+pub enum Source { Teams, Outlook }
+
+pub fn Source.name(s: Source) -> str {
+    match s { .Teams => "teams", .Outlook => "outlook" }
+}
+
+pub fn Source.from_name(s: str) -> Option<Source> {
+    match s {
+        "teams" => .Some(Source.Teams),
+        "outlook" => .Some(Source.Outlook),
+        _ => .None,
+    }
+}
+
+@derive(Eq)
+pub struct Participant {
+    pub name: str
+    pub email: str
+}
+
+pub const SNIPPET_CHARS: u64 = 400
+
+/// The first `max` characters (not bytes) of `s`.
+pub fn truncate_chars(s: str, max: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xC0) != 0x80 {
+            if seen == max { return s[..i].clone() }
+            seen += 1
+        }
+    }
+    s.clone()
+}
+
+/// One inbound mail or chat post from someone else or from the user.
+@derive(Eq)
+pub struct Message {
+    pub source: Source
+    pub message_id: str
+    pub conversation_id: str
+    pub thread_root_id: Option<str>
+    pub sender: Participant
+    /// Where the sender asked for replies to go; empty when replies go to the sender.
+    pub reply_to: Vec<Participant> = []
+    pub to_recipients: Vec<Participant> = []
+    pub cc_recipients: Vec<Participant> = []
+    pub mentions: Vec<Participant> = []
+    pub is_direct_one_on_one: bool = false
+    pub is_channel_wide_mention: bool = false
+    pub is_from_bot: bool = false
+    pub has_auto_submitted_header: bool = false
+    pub subject_or_channel: str
+    pub body_plain: str
+    pub received_at: std.time.Timestamp
+    pub web_url: Option<str> = .None
+}
+
+pub fn Message.snippet(m: Message) -> str {
+    truncate_chars(m.body_plain.trim(), SNIPPET_CHARS)
+}
+
+/// The Messages of one Conversation that are considered together, oldest first.
+@derive(Eq)
+pub struct Batch {
+    pub source: Source
+    pub conversation_id: str
+    pub messages: Vec<Message>
+    pub combined_text: str
+    pub latest_received_at: std.time.Timestamp
+}
+
+/// `.None` for no messages; otherwise sorts them oldest first and joins their trimmed bodies.
+pub fn Batch.from_messages(move messages: Vec<Message>) -> Option<Batch> {
+    if messages.is_empty() { return .None }
+    messages.sort_by { a, b => a.received_at.ns.cmp(b.received_at.ns) }
+    let combined: str = ""
+    for m in messages {
+        let body = m.body_plain.trim()
+        if body.len() > 0 {
+            if combined.len() > 0 { combined.push("\n") }
+            combined.push(body)
+        }
+    }
+    let source = messages[0].source
+    let conversation_id = messages[0].conversation_id.clone()
+    let latest = messages[messages.len() - 1].received_at
+    .Some(Batch { source, conversation_id, messages, combined_text: combined, latest_received_at: latest })
+}
+
+pub fn Batch.snippet(b: Batch) -> str {
+    truncate_chars(b.combined_text, SNIPPET_CHARS)
+}

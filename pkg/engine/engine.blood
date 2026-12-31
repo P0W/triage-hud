@@ -1,0 +1,315 @@
+namespace engine;
+
+priv const SIGN_IN_TO_MONITOR: str = "Set your work email in Settings to start monitoring"
+
+struct Session {
+    paths: Paths
+    log_level: LogLevel = .Info
+    log_problem: Option<str> = .None
+    action_jobs: Vec<ActionJob> = []
+    monitoring: Monitoring = Monitoring {}
+    settings: domain.Settings
+    settings_error: Option<str>
+    first_run: bool
+    style_md: str
+    health: domain.DaemonHealth
+    view: domain.View = .Hidden
+    models: Vec<domain.ModelInfo> = []
+    refining: Vec<str> = []
+    /// Ids of Actions being opened as drafts.
+    drafting: Vec<str> = []
+    profile: Option<domain.UserSettings> = .None
+    finding_profile: bool = false
+    stale_warning: Option<api.StaleWarning> = .None
+    execution_report: Option<domain.ExecutionReport> = .None
+    report_seq: u64 = 0
+    mcp_report: Option<domain.McpHealthReport> = .None
+    org_sync: Option<domain.OrgSyncSummary> = .None
+    syncing_org: bool = false
+    probing: bool = false
+    /// The user asked for the running connection test, so say when it finishes.
+    announce_probe: bool = false
+    audit: Vec<domain.AuditEntry> = []
+    audit_error: Option<str> = .None
+    search_hits: Vec<domain.SearchHit> = []
+    search_query: str = ""
+    history_cards: Vec<api.HistoryCard> = []
+    mutes: Vec<domain.Mute> = []
+    notice: Option<api.Notice> = .None
+    notices: u64 = 0
+    revision: u64 = 0
+}
+
+fn notify(mut s: Session, code: str, message: str) {
+    s.notices += 1
+    s.notice = .Some(api.Notice { seq: s.notices, code: code.clone(), message: message.clone(), card_id: .None })
+}
+
+fn report(mut s: Session, e: domain.AppError) needs { std.sys.Fs, std.sys.Clock } {
+    diagnose(mut s, .Failure(e.code()))
+    s.health.last_error = .Some(e.message())
+    notify(mut s, e.code(), e.message())
+}
+
+/// The Card a Command acts on, so a notice it raises can name it.
+priv fn card_of(command: api.Command) -> Option<str> {
+    match command {
+        .UpdateDraft { card_id, .. } => .Some(card_id.clone()),
+        .RefineDraft { card_id, .. } => .Some(card_id.clone()),
+        .DraftReply { card_id, .. } => .Some(card_id.clone()),
+        .ExecuteActions { card_id, .. } => .Some(card_id.clone()),
+        .DismissCard { card_id } => .Some(card_id.clone()),
+        .SnoozeCard { card_id, .. } => .Some(card_id.clone()),
+        .MuteCardSource { card_id, .. } => .Some(card_id.clone()),
+        .ReopenCard { card_id, .. } => .Some(card_id.clone()),
+        _ => .None,
+    }
+}
+
+priv fn refresh_health(mut s: Session) needs { ports.Copilot, ports.WorkIq, ports.Ado } {
+    s.health.copilot_auth = ports.Copilot.auth_status()
+    s.health.workiq_ok = ports.WorkIq.health().connected
+    s.health.ado_ok = ports.Ado.health().connected
+}
+
+/// Apply the view rules, move Cards between queued and presented, update the tray, publish an
+/// Update and wake the UI.
+priv fn publish(mut s: Session, reveal: domain.Reveal, updates: std.sync.Channel<api.Update>)
+    needs { ports.Store, ports.Shell, std.sys.Clock }
+    fails { domain.AppError }
+{
+    let now = std.sys.Clock.wall()
+    let cards = ports.Store.active_cards()?
+    let presentation = ports.Shell.presentation_state()
+    let suppressed = is_suppressed(s.settings, presentation)
+    let previous = s.view
+    let changed = presentation != s.health.presentation_state
+    let intent = if changed && reveal == domain.Reveal.Keep { domain.Reveal.IfNeeded } else { reveal }
+    s.view = choose_view(intent, previous, suppressed, !cards.is_empty(), s.settings.overlay.show_orb)
+    let moved = false
+    for c in cards {
+        if s.view == domain.View.Panel && c.status == domain.CardStatus.Queued {
+            moved = ports.Store.transition_card(c.id, .Queued, .Presented, now)? || moved
+        } else if s.view != domain.View.Panel && suppressed && c.status == domain.CardStatus.Presented {
+            moved = ports.Store.transition_card(c.id, .Presented, .Queued, now)? || moved
+        }
+    }
+    let cards = if moved { ports.Store.active_cards()? } else { cards }
+    s.health.presentation_state = presentation
+    ports.Shell.set_tray(domain.TrayState { tooltip: tray_tooltip(cards.len(), suppressed), paused: s.health.paused })
+    s.revision += 1
+    let health = s.health.clone()
+    if health.last_error is .None { health.last_error = s.log_problem.clone() }
+    let update = api.Update {
+        revision: s.revision,
+        view: s.view,
+        cards,
+        health,
+        settings: s.settings.clone(),
+        settings_error: s.settings_error.clone(),
+        first_run: s.first_run,
+        profile: s.profile.clone(),
+        style_md: s.style_md.clone(),
+        handled_quietly: ports.Store.count_handled_quietly(local_day(now))?,
+        was_hidden: previous != domain.View.Panel,
+        models: s.models.clone(),
+        model_use: model_choices(s.settings.models, s.models),
+        mcp_report: s.mcp_report.clone(),
+        org_sync: s.org_sync.clone(),
+        audit: s.audit.clone(),
+        audit_error: s.audit_error.clone(),
+        search_hits: s.search_hits.clone(),
+        search_query: s.search_query.clone(),
+        history_cards: s.history_cards.clone(),
+        mutes: s.mutes.clone(),
+        last_poll: s.monitoring.last_poll.clone(),
+        checking: s.monitoring.checking,
+        progress: s.monitoring.progress.clone(),
+        stale_warning: s.stale_warning.clone(),
+        execution_report: s.execution_report.clone(),
+        report_seq: s.report_seq,
+        refining: s.refining.clone(),
+        notice: s.notice.clone(),
+    }
+    let _ = updates.send(move update)
+    ports.Shell.wake_ui()
+}
+
+/// Returns how the view may change after the command, or `.None` to stop the Engine.
+priv fn handle(mut s: Session, command: api.Command) -> Option<domain.Reveal>
+    needs { ports.Store, ports.Shell, ports.Copilot, ports.WorkIq, ports.Ado, std.sys.Clock, std.sys.Fs }
+    fails { domain.AppError }
+{
+    match command {
+        .ListCards | .GetSettings | .GetStyle => .Some(domain.Reveal.Keep),
+        .OpenOverlay => .Some(domain.Reveal.Open),
+        .HideOverlay => .Some(domain.Reveal.Collapse),
+        .SetPaused(paused) => {
+            ports.Store.set_paused(paused)?
+            s.health.paused = paused
+            .Some(domain.Reveal.Keep)
+        },
+        .GetHealth | .GetCopilotAuthStatus => {
+            refresh_health(mut s)
+            .Some(domain.Reveal.Keep)
+        },
+        .ReconnectCopilot => {
+            s.health.copilot_auth = ports.Copilot.reconnect()
+            .Some(domain.Reveal.Keep)
+        },
+        .ListModels => {
+            s.models = ports.Copilot.list_models()?
+            .Some(domain.Reveal.Keep)
+        },
+        .CopyText(text) => {
+            ports.Shell.set_clipboard(text)?
+            .Some(domain.Reveal.Keep)
+        },
+        .Quit => .None,
+        .UpdateDraft { .. } | .RefineDraft { .. } | .DraftReply { .. } | .ExecuteActions { .. } => .Some(handle_sending(mut s, command)?),
+        .DismissCard { .. } | .SnoozeCard { .. } | .MuteCardSource { .. } | .ReopenCard { .. } | .OpenUrl(_) | .PollNow => {
+            .Some(handle_monitoring(mut s, command)?)
+        },
+        .SaveSettings(_) | .SaveStyle(_) | .TestMcpConnections | .RefreshOrgHierarchy | .QueryAudit(_) | .ListMutes
+            | .RemoveMute(_) | .SearchHistory(_) => .Some(handle_admin(mut s, command)?),
+    }
+}
+
+/// Start up, publish the first Update, then serve Commands until `Quit` or the channel closes.
+/// Meant for a background task; every Update is followed by `ports.Shell.wake_ui`.
+pub fn run(move instance: Instance, commands: std.sync.Channel<api.Command>, updates: std.sync.Channel<api.Update>)
+    needs { ports.Store, ports.Shell, ports.Copilot, ports.WorkIq, ports.Ado, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { domain.AppError }
+{
+    let s = Session {
+        paths: instance.paths.clone(),
+        log_level: log_level(instance.log_filter),
+        settings: instance.settings.clone(),
+        settings_error: instance.settings_error.clone(),
+        first_run: instance.first_run,
+        style_md: instance.style_md.clone(),
+        health: domain.DaemonHealth {
+            copilot_auth: domain.CopilotAuthStatus { account_login: .None, error_hint: .None },
+            last_poll_at: .None,
+            last_error: .None,
+        },
+    }
+    defer instance.release()
+
+    maintain_logs(mut s, std.sys.Clock.wall())
+    diagnose(mut s, .Started)
+    if s.settings_error is .Some(_) { diagnose(mut s, .Failure("CONFIG_ERROR")) }
+    try { start_and_serve(mut s, commands, updates)? } catch {
+        e => {
+            diagnose(mut s, .Failure(e.code()))
+            fail e
+        },
+    }
+    diagnose(mut s, .Stopped)
+}
+
+priv fn start_and_serve(mut s: Session, commands: std.sync.Channel<api.Command>, updates: std.sync.Channel<api.Update>)
+    needs { ports.Store, ports.Shell, ports.Copilot, ports.WorkIq, ports.Ado, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { domain.AppError }
+{
+    defer {
+        if ports.Copilot.shutdown() is .Some(e) { diagnose(mut s, .Failure(e.code())) }
+    }
+    ports.Store.recover_interrupted_work(std.sys.Clock.wall())?
+    ports.Store.prune(s.settings.retention, std.num.max(s.settings.polling.wake_lookback_minutes, CATCH_UP_MINUTES), std.sys.Clock.wall())?
+    s.health.paused = ports.Store.is_paused()?
+    let reveal = if s.first_run { domain.Reveal.Open } else { domain.Reveal.IfNeeded }
+    publish(mut s, reveal, updates)?
+    try { ports.Shell.set_hotkey(s.settings.overlay.hotkey)? } catch { e => report(mut s, e) }
+    try { ports.WorkIq.configure(s.settings)? } catch { e => report(mut s, e) }
+    try { ports.Ado.configure(s.settings)? } catch { e => report(mut s, e) }
+    refresh_health(mut s)
+    try { maybe_sync_org(mut s)? } catch { e => report(mut s, e) }
+    find_profile(mut s)
+    start_probe(mut s)
+    publish(mut s, .Keep, updates)?
+    serve(mut s, commands, updates)?
+}
+
+/// Only this task sees Session and Store. Workers get immutable jobs and return data, never
+/// borrowing the loop's state or holding a transaction across a network call.
+priv fn serve(mut s: Session, commands: std.sync.Channel<api.Command>, updates: std.sync.Channel<api.Update>)
+    needs { ports.Store, ports.Shell, ports.Copilot, ports.WorkIq, ports.Ado, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { domain.AppError }
+{
+    let jobs = std.sync.Channel.unbounded<Job>()
+    defer jobs.close_drain({ move _ => () })
+    let events = std.sync.Channel.unbounded<WorkerEvent>()
+    defer events.close_drain({ move _ => () })
+    // Dropping the last Sink closes its Channel. Keep the producer alive between Investigations.
+    let sender = events.sink()
+    defer sender.release()
+    let timer = timers(s.settings.polling)
+    let closing = false
+    let outstanding: u64 = 0
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        defer workers.drain_with({ move task => std.tasks.Task.join_ok(move task) })
+        let reveal: Option<domain.Reveal> = .None
+        loop {
+            let count = schedule(mut s, jobs, closing)?
+            if count > 0 { diagnose(mut s, .Scheduled(count)) }
+            for _ in 0..count {
+                let worker = fork { work(jobs, sender) }
+                workers.push_linear(move worker)
+            }
+            outstanding += count
+            if count > 0 && reveal is .None { reveal = .Some(.Keep) }
+            if reveal is .Some(r) { publish(mut s, r, updates)? }
+            if closing && outstanding == 0 { break }
+            let i: u64 = 0
+            while i < workers.len() {
+                if workers[i].is_finished() {
+                    let task = workers.swap_remove(i) catch { std.NotFound => break }
+                    std.tasks.Task.join_ok(move task)
+                } else { i += 1 }
+            }
+
+            reveal = .None
+            let raised = s.notices
+            let card_id: Option<str> = .None
+            let wait = if events.len() > 0 { 0u64 } else { wait_ns(timer, s, outstanding > 0) }
+            if !closing {
+                match commands.recv_timeout(wait) {
+                    .Ok(command) => {
+                        card_id = card_of(command)
+                        reveal = handle(mut s, command) catch {
+                            e => {
+                                report(mut s, e)
+                                .Some(domain.Reveal.Keep)
+                            },
+                        }
+                        if reveal is .None { closing = true }
+                    },
+                    .Err(.Closed) => closing = true,
+                    .Err(.Timeout) => {},
+                }
+            }
+            if reveal is .None && outstanding > 0 {
+                let timeout: u64 = if closing { 1_000_000_000 } else { 0 }
+                if events.recv_timeout(timeout) is .Ok(event) {
+                    if !(event is .Progress(_)) { outstanding -= 1 }
+                    if event is .Acted(done) { card_id = action_card_id(done) }
+                    let r = finish_work(mut s, event) catch {
+                        e => {
+                            report(mut s, e)
+                            domain.Reveal.Keep
+                        },
+                    }
+                    reveal = .Some(r)
+                }
+            }
+            if s.notices > raised && s.notice is .Some(n) {
+                s.notice = .Some(api.Notice { card_id, ..n.clone() })
+            }
+            if !closing && on_timer(mut s, mut timer)? is .Some(intent) {
+                if reveal is .None || reveal == .Some(domain.Reveal.Keep) { reveal = .Some(intent) }
+            }
+        }
+    }
+}

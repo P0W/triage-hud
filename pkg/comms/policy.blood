@@ -1,0 +1,153 @@
+namespace comms;
+
+// The boundary between read-only research tools and the human-approved writes. Every tool call
+// Comms makes passes through `enforce`.
+
+@derive(Copy, Eq)
+enum Access { Read, Write }
+
+fn access_name(a: Access) -> str {
+    match a { .Read => "ReadOnly", .Write => "WriteApproved" }
+}
+
+fn kind_name(k: domain.McpServerKind) -> str {
+    match k { .WorkIq => "WorkIq", .Ado => "Ado" }
+}
+
+/// Names are matched exactly: the ADO server pairs each read tool with a `_write` twin, so
+/// guessing from prefixes would let writes through. `.None` means denied.
+fn classify(kind: domain.McpServerKind, tool: str) -> Option<Access> {
+    let name = std.text.ascii_lower_str(tool.trim().clone())
+    let found: Option<Access> = match kind {
+        .WorkIq => match name {
+            "fetch" | "ask" | "get_schema" | "search_paths" => .Some(Access.Read),
+            "do_action" => .Some(Access.Write),
+            _ => .None,
+        },
+        .Ado => match name {
+            "repo_pull_request_thread_write" | "wit_work_item_comment_write" => .Some(Access.Write),
+            "advsec_alerts" | "core_list_project_teams" | "core_list_projects" | "pipelines_build"
+            | "pipelines_build_log" | "pipelines_definition" | "pipelines_run" | "repo_branch" | "repo_file"
+            | "repo_pull_request" | "repo_pull_request_thread" | "repo_repository" | "repo_search_commits"
+            | "search_code" | "search_wiki" | "search_workitem" | "wiki" | "wit_backlog" | "wit_query"
+            | "wit_work_item" | "wit_work_item_attachment" | "work" => .Some(Access.Read),
+            _ => .None,
+        },
+    }
+    found
+}
+
+/// A tool name is a write unless it is a reviewed read, so the transport only sends it again when
+/// it was certainly not processed.
+fn is_known_read(tool: str) -> bool {
+    classify(.WorkIq, tool) == .Some(Access.Read) || classify(.Ado, tool) == .Some(Access.Read)
+}
+
+/// Whether `tool` with `arguments_json` is permitted under `mode`.
+fn enforce(kind: domain.McpServerKind, tool: str, arguments_json: str, mode: Access) -> () fails { domain.AppError } {
+    let class = classify(kind, tool)
+    if class == .Some(Access.Read) { return }
+    if class == .Some(Access.Write) && mode == .Write { return validate_write_args(tool, arguments_json)? }
+    let classified = if class == .Some(Access.Write) { "WriteApproved" } else { "Denied" }
+    fail domain.AppError.McpPolicyViolation {
+        tool: tool.clone(),
+        context: "${kind_name(kind)}::${access_name(mode)} (classified as ${classified})",
+    }
+}
+
+priv fn string_arg(args: std.json.Value, name: str) -> str {
+    match args.get_view(name) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// The write tools are generic, so their arguments decide what they do. Only replying to a
+/// message, drafting that reply, and adding ADO comments are allowed. Posting to a chat without
+/// naming the message answered is not.
+priv fn validate_write_args(tool: str, arguments_json: str) -> () fails { domain.AppError } {
+    let name = std.text.ascii_lower_str(tool.trim().clone())
+    let args = try { std.json.Value.parse(arguments_json)? } catch {
+        std.json.Bad { .. } => fail domain.AppError.McpPolicyViolation { tool: name.clone(), context: "Unreadable arguments" },
+    }
+    let allowed = false
+    let checked = ""
+    match name {
+        "do_action" => {
+            checked = string_arg(args, "actionUrl")
+            if path_segments(checked) is .Some(s) && s.len() == 4 {
+                let mail = s[0] == "me" && s[1] == "messages" && (s[3] == "reply" || s[3] == "replyAll" || s[3] == "createReply" || s[3] == "createReplyAll")
+                allowed = mail || (s[0] == "chats" && s[2] == "messages" && s[3] == "replyWithQuote")
+            }
+        },
+        "repo_pull_request_thread_write" => {
+            checked = string_arg(args, "action")
+            allowed = checked == "create"
+        },
+        "wit_work_item_comment_write" => {
+            checked = string_arg(args, "action")
+            allowed = checked == "add"
+        },
+        _ => {},
+    }
+    if !allowed {
+        fail domain.AppError.McpPolicyViolation {
+            tool: "${name}(${checked})",
+            context: "Outside the allowed reply and comment operations",
+        }
+    }
+}
+
+/// Splits a relative path, rejecting anything the server could resolve to a different endpoint.
+fn path_segments(path: str) -> Option<Vec<str>> {
+    if !path.starts_with("/") { return .None }
+    let segments: Vec<str> = []
+    let start: u64 = 1
+    for i in 1..path.len() + 1 {
+        if i < path.len() {
+            let b = path.byte(i)
+            if b == '?' || b == '#' || b == '%' || b == '\\' || b <= ' ' || b == 127 { return .None }
+            if b != '/' { continue }
+        }
+        let segment = path[start..i].clone()
+        if segment == "" || segment == "." || segment == ".." { return .None }
+        segments.push(segment)
+        start = i + 1
+    }
+    // Unicode space characters could also be trimmed or split by the server.
+    for c in unicode_spaces() {
+        if path.contains(c) { return .None }
+    }
+    .Some(segments)
+}
+
+priv fn unicode_spaces() -> Vec<str> {
+    let out: Vec<str> = [
+        "\u{85}", "\u{a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}",
+        "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}",
+        "\u{3000}",
+    ]
+    out
+}
+
+/// The reviewed read tools among `tools`.
+fn read_tools(kind: domain.McpServerKind, tools: Vec<str>) -> Vec<str> {
+    tools_with(kind, tools, .Read)
+}
+
+fn write_tools(kind: domain.McpServerKind, tools: Vec<str>) -> Vec<str> {
+    tools_with(kind, tools, .Write)
+}
+
+priv fn tools_with(kind: domain.McpServerKind, tools: Vec<str>, access: Access) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tools {
+        if classify(kind, t) == .Some(access) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// The tool for `operation`, honoring a configured override. The policy gate still checks it.
+fn tool_name(settings: domain.McpSettings, operation: str, fallback: str) -> str {
+    settings.tool_override(operation) ?? fallback.clone()
+}

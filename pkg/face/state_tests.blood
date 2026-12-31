@@ -1,0 +1,768 @@
+namespace face;
+
+priv fn opened(scene: str) -> State {
+    match demo(scene) {
+        .Some(s) => s,
+        .None => State {},
+    }
+}
+
+priv fn top_row(s: State) -> u64 {
+    match s.form {
+        .Some(f) => f.top,
+        .None => 999,
+    }
+}
+
+priv fn press(mut s: State, key: ui.KeyIn, mods: ui.Mods) {
+    let _ = handle(mut s, .Key { key, mods, repeat: false, settings: false })
+}
+
+priv fn send_keys(mut s: State) {
+    press(mut s, .Enter, ui.Mods { cmd: true })
+    let _ = settle(mut s)
+}
+
+priv fn typed(mut s: State, text: str) {
+    let _ = handle(mut s, .Typed { text: text.clone(), settings: false })
+}
+
+priv fn sends(outbox: Vec<api.Command>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for c in outbox {
+        if c is .ExecuteActions { card_id, revision, force_if_stale: _ } { out.push((card_id.clone(), revision)) }
+    }
+    out
+}
+
+priv fn saves(outbox: Vec<api.Command>) -> Vec<(str, u64, str)> {
+    let out: Vec<(str, u64, str)> = []
+    for c in outbox {
+        if c is .UpdateDraft { card_id: _, revision, action_id, draft, enabled: _ } {
+            out.push((action_id.clone(), revision, draft.clone()))
+        }
+    }
+    out
+}
+
+/// Publish the current snapshot again after `change` edited its first Card.
+priv fn republish(mut s: State, revision: u64, text: str, summary: str, notice: Option<api.Notice>) {
+    let assert .Some(u) = s.update
+    let cards: Vec<domain.Card> = []
+    for c in u.cards {
+        if c.id != "card-pipeline" {
+            cards.push(c.clone())
+            continue
+        }
+        let actions: Vec<domain.Action> = []
+        for a in c.actions {
+            if a.id == "a-reply" { actions.push(domain.Action { current_draft: text.clone(), ..a.clone() }) }
+            else { actions.push(a.clone()) }
+        }
+        cards.push(domain.Card { revision, summary: summary.clone(), actions, ..c.clone() })
+    }
+    s.receive(api.Update { revision: u.revision + 1, cards, notice: notice.clone(), ..u.clone() })
+}
+
+priv fn summary_of(s: State) -> str {
+    match selected(s) {
+        .Some(c) => c.summary.clone(),
+        .None => "",
+    }
+}
+
+priv fn draft_text(s: State) -> str {
+    match selected(s) {
+        .Some(c) => {
+            let (text, _) = effective(s, c, c.actions[0])
+            text
+        },
+        .None => "",
+    }
+}
+
+test "first run shows just Settings and typing goes straight to work email" {
+    let s = State {}
+    let u = demo_update("empty")
+    u.first_run = true
+    u.settings = domain.Settings {}
+    s.receive(move u)
+    assert s.settings_open && s.surface() == .Hidden
+    let _ = handle(mut s, .Typed { text: "me@example.org", settings: true })
+    save_settings(mut s)
+    assert s.outbox.any({ c => c is .SaveSettings(saved) && saved.user.email == "me@example.org" && saved.monitor_only })
+    close_settings(mut s)
+    assert s.surface() == .QuietPanel
+}
+
+test "every text setting on every tab has somewhere to type" {
+    let s = opened("general")
+    let assert .Some(f) = s.form
+    for tab in TABS {
+        for c in tab_controls(s, tab) {
+            if c.kind != .Field && c.kind != .Area || c.key == "audit" || c.key == "style" { continue }
+            if !f.texts.any({ t => t.key == c.key }) { assert c.key == "has a text box" }
+        }
+    }
+}
+
+/// The user saved on first run when the signed-in account arrives after `typed_email` was typed.
+priv fn signed_in(typed_email: str) -> str {
+    let s = State {}
+    let u = demo_update("empty")
+    u.first_run = true
+    u.settings = domain.Settings {}
+    s.receive(u.clone())
+    if !typed_email.is_empty() { let _ = handle(mut s, .Typed { text: typed_email.clone(), settings: true }) }
+    s.receive(api.Update { revision: u.revision + 1, profile: .Some(domain.UserSettings { display_name: "Alex", email: "alex@contoso.com" }), ..u.clone() })
+    assert !s.outbox.any({ c => c is .SaveSettings(_) })
+    save_settings(mut s)
+    let saved = ""
+    for c in s.outbox { if c is .SaveSettings(v) { saved = "${v.user.email} ${v.user.display_name}" } }
+    saved
+}
+
+test "a signed-in user is filled in on first run, without replacing what was typed" {
+    assert signed_in("") == "alex@contoso.com Alex"
+    assert signed_in("me@example.org") == "me@example.org "
+}
+
+test "Reply asks once for a draft, selects it, and still needs approval" {
+    let s = opened("review")
+    let effect = Effect {}
+    run(mut s, .Reply, false, mut effect)
+    run(mut s, .Reply, false, mut effect)
+    assert s.outbox.len() == 1 && s.outbox[0] is .DraftReply { card_id, revision: _ } && card_id == "card-review"
+    let assert .Some(u) = s.update
+    let next = demo_update("reply")
+    next.revision = u.revision + 1
+    s.receive(move next)
+    assert s.replying is .None && s.outbox.len() == 1
+    assert selected_action(s) is .Some(a) && a.id == "card-review-reply"
+    // The button is gone, so a second reply cannot be started.
+    run(mut s, .Reply, false, mut effect)
+    assert s.outbox.len() == 1
+    send_keys(mut s)
+    assert sends(s.outbox).is_empty()
+    send_keys(mut s)
+    assert sends(s.outbox).len() == 1
+}
+
+test "a refused Reply can be tried again" {
+    let s = opened("review")
+    let effect = Effect {}
+    run(mut s, .Reply, false, mut effect)
+    let assert .Some(u) = s.update
+    let refused = api.Notice { seq: s.notice_seen + 1, code: "STALE_REVISION", message: "Changed", card_id: .Some("card-review") }
+    s.receive(api.Update { revision: u.revision + 1, notice: .Some(refused), ..u.clone() })
+    run(mut s, .Reply, false, mut effect)
+    assert s.outbox.len() == 2
+}
+
+test "sending takes two deliberate presses, and a held key is not the second" {
+    let s = opened("home")
+    send_keys(mut s)
+    assert sends(s.outbox).is_empty()
+    let _ = handle(mut s, .Key { key: .Enter, mods: ui.Mods { cmd: true }, repeat: true, settings: false })
+    assert sends(s.outbox).is_empty()
+    send_keys(mut s)
+    let sent = sends(s.outbox)
+    assert sent.len() == 1
+    assert sent[0].0 == "card-pipeline" && sent[0].1 == 3
+    s.outbox.clear()
+    send_keys(mut s)
+    send_keys(mut s)
+    assert sends(s.outbox).is_empty()
+}
+
+test "moving on, losing focus or a changed card cancels an armed send" {
+    let s = opened("armed")
+    assert s.intent is .Some(_)
+    let _ = handle(mut s, .FocusLost)
+    assert s.intent is .None
+
+    send_keys(mut s)
+    typed(mut s, "j")
+    send_keys(mut s)
+    assert sends(s.outbox).is_empty()
+
+    let t = opened("armed")
+    let text = draft_text(t)
+    republish(mut t, 4, text, "Something else now.", .None)
+    send_keys(mut t)
+    assert sends(t.outbox).is_empty()
+}
+
+test "send, dismiss and hide keys stay inside a draft" {
+    let s = opened("home")
+    typed(mut s, "e")
+    assert s.focus is .Draft(_)
+    s.outbox.clear()
+    send_keys(mut s)
+    send_keys(mut s)
+    typed(mut s, "d")
+    assert s.intent is .None
+    for c in s.outbox { assert !(c is .ExecuteActions { .. } | .DismissCard { .. } | .HideOverlay) }
+    assert std.text.ends_with(draft_text(s), "d")
+    press(mut s, .Escape, ui.Mods {})
+    assert s.focus is .Nav
+    for c in s.outbox { assert !(c is .HideOverlay) }
+}
+
+test "an edit is saved first, then approved at the revision that includes it" {
+    let s = opened("home")
+    typed(mut s, "e")
+    typed(mut s, " Thanks.")
+    press(mut s, .Escape, ui.Mods {})
+    let first = saves(s.outbox)
+    assert first.len() == 1 && first[0].1 == 3
+    let text = first[0].2.clone()
+    send_keys(mut s)
+    send_keys(mut s)
+    assert sends(s.outbox).is_empty()
+    let summary = summary_of(s)
+    republish(mut s, 4, text, summary, .None)
+    let sent = sends(s.outbox)
+    assert sent.len() == 1 && sent[0].1 == 4
+}
+
+test "an edit is never approved when the card changed or the save was refused" {
+    let s = opened("home")
+    typed(mut s, "e")
+    typed(mut s, "!")
+    press(mut s, .Escape, ui.Mods {})
+    let text = saves(s.outbox)[0].2.clone()
+    send_keys(mut s)
+    send_keys(mut s)
+    // The save landed along with a change the user has not seen.
+    republish(mut s, 4, text, "A new request.", .None)
+    assert sends(s.outbox).is_empty()
+
+    let t = opened("home")
+    typed(mut t, "e")
+    typed(mut t, "?")
+    press(mut t, .Escape, ui.Mods {})
+    send_keys(mut t)
+    send_keys(mut t)
+    let summary = summary_of(t)
+    republish(mut t, 3, "Server text", summary,
+        .Some(api.Notice { seq: 9, code: "SAVE_FAILED", message: "disk full", card_id: .Some("card-pipeline") }))
+    assert sends(t.outbox).is_empty()
+    assert t.intent is .None
+    assert std.text.ends_with(draft_text(t), "?")
+}
+
+test "an unrelated notice does not fail a save that is on its way" {
+    let s = opened("home")
+    typed(mut s, "e")
+    typed(mut s, "!")
+    press(mut s, .Escape, ui.Mods {})
+    let summary = summary_of(s)
+    let original = match selected(s) {
+        .Some(c) => c.actions[0].current_draft.clone(),
+        .None => "",
+    }
+    republish(mut s, 3, original, summary, .Some(api.Notice { seq: 9, code: "MCP_FAILED", message: "offline", card_id: .None }))
+    assert save_state(s, "card-pipeline", "a-reply") == .Some("Saving…")
+}
+
+test "a report identical to the last one still ends the send and is shown" {
+    let s = opened("home")
+    let failed = domain.ExecutionReport {
+        card_id: "card-pipeline", card_status: .PartiallyExecuted, paused_comms_due_to_ado_failure: false,
+        results: [domain.ActionResult {
+            action_id: "a-reply", status: .Failed, remote_result_id: .None, error_message: .Some("Timed out."),
+        }],
+    }
+    for seq in [1u64, 2] {
+        s.outbox.clear()
+        send_keys(mut s)
+        send_keys(mut s)
+        assert sends(s.outbox).len() == 1
+        assert s.sending == .Some("card-pipeline")
+        let assert .Some(u) = s.update
+        s.receive(api.Update {
+            revision: u.revision + 1, execution_report: .Some(failed.clone()), report_seq: seq, ..u.clone()
+        })
+        assert s.sending is .None && s.report_shown
+        s.report_shown = false
+    }
+}
+
+test "a Panel beside the pointer stays inside the work area of its display" {
+    let size = ui.Size.new(500.0, 400.0)
+    let work: [f32; 4] = [0.0, 0.0, 1920.0, 1040.0]
+    let near = beside_pointer((100.0, 200.0), work, size, 20.0)
+    assert near.0 == 120.0 && near.1 == 220.0
+    let corner = beside_pointer((1900.0, 1030.0), work, size, 20.0)
+    assert corner.0 == 1400.0 && corner.1 == 620.0
+    let small: [f32; 4] = [-800.0, 0.0, 400.0, 300.0]
+    let tight = beside_pointer((-500.0, 100.0), small, size, 20.0)
+    assert tight.0 == -780.0 && tight.1 == 20.0
+
+    let x11 = logical_pointer((3000, 800), (960.0, 0.0), 2.0, false)
+    assert x11.0 == 1500.0 && x11.1 == 400.0
+    let windows = logical_pointer((2120, 300), (1920.0, 0.0), 2.0, true)
+    assert windows.0 == 2020.0 && windows.1 == 150.0
+}
+
+test "Up and Down move the caret without starting a drag" {
+    let s = opened("editing")
+    let w = panel_scene()
+    // Any handled click puts the keyboard on the Panel, as in the app.
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scene)
+    let assert .Some(r) = w.rect_of(ui.Id.root().child("root").child("panel").child("header").child("pause"))
+    input(mut s, mut w, .Down { x: r.x + 4.0, y: r.y + 4.0 })
+    input(mut s, mut w, .Up { x: r.x + 4.0, y: r.y + 4.0 })
+    let assert .Some(before) = editor_of(s, .DraftField("a-reply"))
+    input(mut s, mut w, .Key { key: .Up, mods: ui.Mods {} })
+    let assert .Some(after) = editor_of(s, .DraftField("a-reply"))
+    assert after.caret != before.caret
+    assert !s.dragging
+}
+
+test "Enter never opens results for an earlier search" {
+    let s = opened("search")
+    s.hit_ix = 0
+    s.search = editor_with("pipelines", false)
+    press(mut s, .Enter, ui.Mods {})
+    assert s.screen == .Search
+    s.search = editor_with("pipeline", false)
+    press(mut s, .Enter, ui.Mods {})
+    assert s.screen == .Home
+}
+
+test "dismissing a card moves to the next one, not the first" {
+    let s = opened("home")
+    let assert .Some(current) = s.update
+    let u = current.clone()
+    assert u.cards.len() >= 3
+    show_card(mut s, .Some(u.cards[1].id.clone()))
+    let kept: Vec<domain.Card> = [u.cards[0].clone(), u.cards[2].clone()]
+    s.receive(api.Update { revision: u.revision + 1, cards: kept, ..u.clone() })
+    assert s.card_id == .Some(u.cards[2].id.clone())
+}
+
+test "dismiss and quit wait for edits to be saved, and a failed save is never dropped silently" {
+    let s = opened("home")
+    typed(mut s, "e")
+    typed(mut s, "!")
+    press(mut s, .Escape, ui.Mods {})
+    let text = saves(s.outbox)[0].2.clone()
+    typed(mut s, "d")
+    shell_event(mut s, .TrayQuit)
+    for c in s.outbox { assert !(c is .DismissCard { .. } | .Quit) }
+    let summary = summary_of(s)
+    republish(mut s, 4, text, summary, .None)
+    let dismissed = false
+    let quit = false
+    for c in s.outbox {
+        if c is .DismissCard { .. } { dismissed = true }
+        if c is .Quit { quit = true }
+    }
+    assert dismissed && quit
+
+    let t = opened("home")
+    typed(mut t, "e")
+    typed(mut t, "?")
+    press(mut t, .Escape, ui.Mods {})
+    let original = summary_of(t)
+    typed(mut t, "d")
+    republish(mut t, 3, "Server text", original,
+        .Some(api.Notice { seq: 9, code: "SAVE_FAILED", message: "disk full", card_id: .Some("card-pipeline") }))
+    for c in t.outbox { assert !(c is .DismissCard { .. }) }
+    assert t.refused_note is .Some(_)
+    typed(mut t, "d")
+    let again = false
+    for c in t.outbox {
+        if c is .DismissCard { .. } { again = true }
+    }
+    assert again
+}
+
+test "a full command queue keeps the rest in order" {
+    let channel = std.sync.Channel.new<api.Command>(1)
+    let outbox: Vec<api.Command> = [.PollNow, .GetHealth, .Quit]
+    flush_outbox(mut outbox, channel)
+    assert outbox.len() == 2 && outbox[0] is .GetHealth
+    assert channel.try_recv() is .Ok { value: .PollNow }
+    flush_outbox(mut outbox, channel)
+    assert outbox.len() == 1 && outbox[0] is .Quit
+    channel.close()
+    channel.close_drain({ move _ => () })
+}
+
+test "the hotkey focuses the panel, and an app-shown panel waits for a click" {
+    let s = opened("home")
+    assert s.surface() == .QuietPanel
+    shell_event(mut s, .Hotkey)
+    assert s.outbox[0] is .HideOverlay
+    let t = opened("orb_needs")
+    shell_event(mut t, .Hotkey)
+    assert t.outbox[0] is .OpenOverlay && t.focus_wanted
+    let c = opened("home")
+    let _ = handle(mut c, .Do { act: .Original, settings: false })
+    assert c.surface() == .Panel
+}
+
+test "the orb shows the most urgent state" {
+    let u = demo_update("problem")
+    assert orb_state(u) == .Trouble
+    let u = demo_update("live")
+    assert orb_state(u) == .NeedsYou(.High)
+    let busy = api.Update { cards: [], checking: true, ..demo_update("live") }
+    assert orb_state(busy) is .Investigating(_)
+    let paused = demo_update("orb_paused")
+    assert orb_state(api.Update { checking: true, ..paused }) == .Checking
+    assert orb_state(demo_update("orb_paused")) == .Paused
+    assert orb_state(demo_update("orb_idle")) == .Idle
+}
+
+test "the palette finds commands by words or letters and runs the chosen one" {
+    let s = opened("home")
+    press(mut s, .Char { ch: 107u32 }, ui.Mods { cmd: true })
+    typed(mut s, "snz")
+    assert matching(s)[0].label == "Snooze 15 minutes"
+    press(mut s, .Enter, ui.Mods {})
+    assert s.palette is .None
+    let snoozed = false
+    for c in s.outbox {
+        if c is .SnoozeCard { card_id: _, minutes: 15 } { snoozed = true }
+    }
+    assert snoozed
+}
+
+test "the palette steps between actions on the same card without approving it" {
+    let s = opened("armed")
+    for (query, ix) in [("next action", 1u64), ("previous action", 0u64)] {
+        press(mut s, .Char { ch: 107u32 }, ui.Mods { cmd: true })
+        typed(mut s, query)
+        press(mut s, .Enter, ui.Mods {})
+        assert s.card_id == .Some("card-pipeline") && s.action_ix == ix
+        assert s.intent is .None && sends(s.outbox).is_empty()
+    }
+}
+
+test "the palette focuses a setting across tabs without changing it and Settings reopens" {
+    let s = opened("home")
+    let ctrl = ui.Mods { ctrl: true }
+    press(mut s, .Char { ch: 107u32 }, ctrl)
+    typed(mut s, "keep logs")
+    press(mut s, .Enter, ui.Mods {})
+    let assert .Some(f) = s.form
+    assert s.settings_open && f.tab == .Monitoring && !f.dirty && f.top > 0
+    assert tab_controls(s, f.tab)[f.focus].key == "retention.logs_days"
+    let _ = handle(mut s, .Key { key: .Escape, mods: ui.Mods {}, repeat: false, settings: true })
+    assert !s.settings_open && s.form is .None
+    press(mut s, .Char { ch: 44u32 }, ctrl)
+    assert s.settings_open && s.form is .Some(reopened) && reopened.tab == .General
+}
+
+test "the palette can cancel a stale warning and cannot act on a hidden card" {
+    let s = opened("stale")
+    let assert .Some(card) = selected(s)
+    open_palette(mut s, false)
+    typed(mut s, "cancel stale")
+    press(mut s, .Enter, ui.Mods {})
+    assert stale_for(s, card) is .None && s.intent is .None
+    typed(mut s, "v")
+    open_palette(mut s, false)
+    assert !matching(s).any({ item => item.act is .Arm { .. } | .Dismiss })
+    typed(mut s, "back to requests")
+    press(mut s, .Enter, ui.Mods {})
+    assert s.screen == .Home && sends(s.outbox).is_empty()
+}
+
+test "palette send still needs the second press" {
+    let s = opened("home")
+    let _ = handle(mut s, .Do { act: .OpenPalette, settings: false })
+    typed(mut s, "approve")
+    press(mut s, .Enter, ui.Mods {})
+    assert sends(s.outbox).is_empty()
+    assert s.intent is .Some(_)
+    send_keys(mut s)
+    assert sends(s.outbox).len() == 1
+}
+
+test "editing or moving the caret cancels an armed send" {
+    let s = opened("armed")
+    typed(mut s, "e")
+    assert s.intent is .None
+    let _ = handle(mut s, .Do { act: .Arm { force: false }, settings: false })
+    assert s.intent is .Some(_)
+    press(mut s, .Left, ui.Mods {})
+    assert s.intent is .None
+}
+
+test "a focus loss in the same batch as the second press cancels it" {
+    let s = opened("armed")
+    press(mut s, .Enter, ui.Mods { cmd: true })
+    let _ = handle(mut s, .FocusLost)
+    let _ = settle(mut s)
+    assert sends(s.outbox).is_empty()
+}
+
+test "Ctrl+Enter confirms a send anyway armed from the palette" {
+    let s = opened("stale")
+    let _ = handle(mut s, .Do { act: .Arm { force: true }, settings: false })
+    send_keys(mut s)
+    let forced = false
+    for c in s.outbox {
+        if c is .ExecuteActions { card_id: _, revision: _, force_if_stale: true } { forced = true }
+    }
+    assert forced
+}
+
+test "a new approval attempt shows a cancelled stale warning again" {
+    let s = opened("stale")
+    let assert .Some(card) = selected(s)
+    let _ = handle(mut s, .Do { act: .CancelStale, settings: false })
+    assert stale_for(s, card) is .None
+    send_keys(mut s)
+    assert stale_for(s, card) is .Some(_)
+}
+
+test "settings lists take commas or new lines, and bad values are not saved" {
+    let list = split_list("a, b\n\n c ,^x{1,3}$")
+    assert list.len() == 4 && list[2] == "c" && list[3] == "^x{1,3}$"
+
+    let s = opened("monitoring")
+    let assert .Some(f) = s.form
+    let texts: Vec<FieldText> = []
+    for t in f.texts {
+        if t.key == "polling.interval_secs" { texts.push(FieldText { key: t.key.clone(), editor: editor_with("5", false) }) }
+        else { texts.push(t.clone()) }
+    }
+    s.form = .Some(Form { texts, ..f.clone() })
+    save_settings(mut s)
+    for c in s.outbox { assert !(c is .SaveSettings(_)) }
+    let assert .Some(after) = s.form
+    assert after.errors.len() == 1
+}
+
+test "a save confirmation does not discard what was typed after sending it" {
+    let s = opened("monitoring")
+    let assert .Some(f) = s.form
+    let texts: Vec<FieldText> = []
+    for t in f.texts {
+        if t.key == "polling.interval_secs" { texts.push(FieldText { key: t.key.clone(), editor: editor_with("120", false) }) }
+        else { texts.push(t.clone()) }
+    }
+    s.form = .Some(Form { texts, dirty: true, ..f.clone() })
+    save_settings(mut s)
+    let saved: Option<domain.Settings> = .None
+    for c in s.outbox {
+        if c is .SaveSettings(x) { saved = .Some(x.clone()) }
+    }
+    let .Some(sent) = saved else { assert false; return }
+    let assert .Some(g) = s.form
+    let at: u64 = 0
+    let controls = tab_controls(s, g.tab)
+    for i in 0..controls.len() {
+        if controls[i].key == "polling.interval_secs" { at = i }
+    }
+    set_form_editor(mut s, at, editor_with("300", false), true)
+
+    let assert .Some(u) = s.update
+    let notice = api.Notice { seq: 5, code: "SETTINGS_SAVED", message: "Saved", card_id: .None }
+    s.update = .Some(api.Update { settings: sent, notice: .Some(notice.clone()), ..u.clone() })
+    refresh_form(mut s, .Some(notice))
+    let assert .Some(after) = s.form
+    assert after.dirty
+    let .Some(e) = field_editor(after, "polling.interval_secs") else { assert false; return }
+    assert e.text == "300"
+}
+
+test "model choices offer only usable models from the Copilot list" {
+    let s = opened("models")
+    let found = options(s, "models.planner_model")
+    assert found[0].0 == ""
+    assert found.len() > 1
+    for (value, _) in found {
+        assert value != "zephyr-classic"
+    }
+}
+
+test "copy waits for the window and a failed cut leaves the draft intact" {
+    let s = opened("home")
+    typed(mut s, "c")
+    assert s.copy_wanted is .Some(_) && s.flash is .None
+    assert copied(mut s, true) is .None && s.flash == .Some("Copied")
+    typed(mut s, "e")
+    let before = draft_text(s)
+    assert before.len > 0
+    press(mut s, .Char { ch: 97u32 }, ui.Mods { ctrl: true })
+    press(mut s, .Char { ch: 120u32 }, ui.Mods { ctrl: true })
+    assert s.copy_wanted is .Some(request) && request.text == before
+    assert draft_text(s) == before
+    send_keys(mut s)
+    assert s.intent is .None && sends(s.outbox).is_empty()
+    assert copied(mut s, false) is .None && s.flash == .Some("Copy failed")
+    assert draft_text(s) == before && saves(s.outbox).is_empty()
+}
+
+test "cut removes only the selection the clipboard received" {
+    let s = opened("home")
+    typed(mut s, "e")
+    let before = draft_text(s)
+    let ctrl = ui.Mods { ctrl: true }
+    press(mut s, .Char { ch: 97u32 }, ctrl)
+    press(mut s, .Char { ch: 120u32 }, ctrl)
+    press(mut s, .End, ctrl)
+    let assert .Some(stale) = copied(mut s, true)
+    let _ = handle(mut s, stale)
+    assert draft_text(s) == before
+    press(mut s, .Char { ch: 97u32 }, ctrl)
+    press(mut s, .Char { ch: 120u32 }, ctrl)
+    let assert .Some(msg) = copied(mut s, true)
+    let effect = handle(mut s, msg)
+    assert draft_text(s) == "" && effect.timer is .Some(_)
+}
+
+test "a paste lands where it was asked for, and holds approval until it does" {
+    let s = opened("home")
+    typed(mut s, "e")
+    press(mut s, .End, ui.Mods { ctrl: true })
+    let before = draft_text(s)
+    press(mut s, .Char { ch: 118u32 }, ui.Mods { ctrl: true })
+    typed(mut s, "!")
+    press(mut s, .Escape, ui.Mods {})
+    send_keys(mut s)
+    assert s.intent is .None
+    let .Some(msg) = paste(mut s, "PASTED") else { assert false; return }
+    let _ = handle(mut s, msg)
+    let i = draft_index(s, "card-pipeline", "a-reply")
+    let .Some(at) = i else { assert false; return }
+    assert s.drafts[at].editor.text == "${before}PASTED!"
+}
+
+test "keyboard focus keeps the focused setting in view" {
+    let s = opened("monitoring")
+    let last = tab_controls(s, .Monitoring).len() - 3
+    key_focus(mut s, last)
+    assert top_row(s) > 0
+    key_focus(mut s, 0)
+    assert top_row(s) == 0
+}
+
+priv fn panel_scene() -> ui.Scene<Msg> {
+    let size = opened("home").panel_size()
+    let w = ui.Scene.new<Msg>(size.w, size.h)
+    w.prefer(.Instant)
+    w
+}
+
+test "opening from the tray keeps a quiet HUD compact and expands for commands" {
+    let s = opened("empty")
+    shell_event(mut s, .TrayOpen)
+    assert s.focus_wanted && s.outbox[0] is .OpenOverlay
+    let small = s.panel_size()
+    open_palette(mut s, false)
+    assert s.panel_size().h > small.h
+    assert small.h < opened("home").panel_size().h
+}
+
+test "the Panel arrows page through one Card at a time and disarm approval" {
+    let s = opened("home")
+    let w = panel_scene()
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scene)
+    let original = s.card_id.clone()
+    for key in ["next", "previous"] {
+        let assert .Some(r) = w.rect_of(ui.Id.root().child("root").child("panel").child("header").child(key))
+        send_keys(mut s)
+        input(mut s, mut w, .Down { x: r.x + 8.0, y: r.y + 8.0 })
+        input(mut s, mut w, .Up { x: r.x + 8.0, y: r.y + 8.0 })
+        assert (s.card_id == original) == (key == "previous")
+        assert s.intent is .None && sends(s.outbox).is_empty()
+    }
+}
+
+/// Deliver one input to the drawn Panel, redrawing first as the app would.
+priv fn input(mut s: State, mut w: ui.Scene<Msg>, ev: ui.Input) {
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scene)
+    w.input_with(mut s, ev, draw_scene, |mut a: State, move m: Msg, move c: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+        update(mut a, move m, mut c)
+        c
+    })
+}
+
+/// The centre of the footer's send button as currently drawn.
+priv fn approve_point(mut s: State, mut w: ui.Scene<Msg>) -> (f32, f32) {
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scene)
+    let .Some(card) = selected(s) else { return (-1.0, -1.0) }
+    let key = send_key("approve", card, print_of(s, card))
+    let id = ui.Id.root().child("root").child("panel").child("footer").child(key)
+    let .Some(r) = w.rect_of(id) else { return (-1.0, -1.0) }
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+test "a press on a send button never approves content that replaced it" {
+    let s = opened("home")
+    let w = panel_scene()
+    let (x, y) = approve_point(mut s, mut w)
+    assert x >= 0.0
+    input(mut s, mut w, .Down { x, y })
+    let text = draft_text(s)
+    republish(mut s, 4, text, "Something else now.", .None)
+    input(mut s, mut w, .Up { x, y })
+    assert sends(s.outbox).is_empty()
+    assert s.intent is .None
+
+    let (x2, y2) = approve_point(mut s, mut w)
+    input(mut s, mut w, .Down { x: x2, y: y2 })
+    input(mut s, mut w, .Up { x: x2, y: y2 })
+    let sent = sends(s.outbox)
+    assert sent.len() == 1 && sent[0].1 == 4
+}
+
+test "approval is refused when the revision it was drawn for is gone" {
+    let s = opened("home")
+    let assert .Some(card) = selected(s)
+    let print = print_of(s, card)
+    republish(mut s, 4, draft_text(s), summary_of(s), .None)
+    let _ = handle(mut s, .Do { act: .Approve { card_id: card.id.clone(), print, revision: 3, force: false }, settings: false })
+    assert sends(s.outbox).is_empty()
+}
+
+test "Enter or Space on a focused send button still takes two presses" {
+    let keys: [ui.KeyIn; 2] = [.Enter, .Space]
+    for key in keys {
+        let s = opened("home")
+        let w = panel_scene()
+        let (x, y) = approve_point(mut s, mut w)
+        assert x >= 0.0
+        input(mut s, mut w, .Down { x, y })
+        input(mut s, mut w, .Up { x: 2.0, y: 2.0 })
+        input(mut s, mut w, .Key { key, mods: ui.Mods {} })
+        assert sends(s.outbox).is_empty()
+        input(mut s, mut w, .Key { key: .Enter, mods: ui.Mods { cmd: true } })
+        assert sends(s.outbox).is_empty()
+    }
+}
+
+test "the opacity slider previews on the Panel, stays in range and reverts unless saved" {
+    let s = opened("home")
+    let saved = panel_opacity(s)
+    open_settings(mut s, .Overlay)
+    let _ = handle(mut s, .Do { act: .Slide { key: "overlay.opacity_percent", value: 30 }, settings: true })
+    assert panel_opacity(s) == 0.3
+    close_settings(mut s)
+    assert panel_opacity(s) == saved
+
+    let _ = handle(mut s, .Do { act: .FocusSetting { tab: .Overlay, key: "overlay.opacity_percent" }, settings: true })
+    for _ in 0..30 { let _ = handle(mut s, .Key { key: .Left, mods: ui.Mods {}, repeat: false, settings: true }) }
+    assert panel_opacity(s) == 0.2
+    for _ in 0..30 { let _ = handle(mut s, .Key { key: .Right, mods: ui.Mods {}, repeat: false, settings: true }) }
+    assert panel_opacity(s) == 1.0
+
+    save_settings(mut s)
+    let sent: u32 = 0
+    for c in s.outbox {
+        if c is .SaveSettings(settings) { sent = settings.overlay.opacity_percent }
+    }
+    assert sent == 100
+}

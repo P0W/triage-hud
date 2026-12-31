@@ -1,0 +1,99 @@
+namespace native;
+
+/// Thread-safe wake of the ui event loop (`hud_shim.c`).
+pub shareable extern service Wake {
+    fn ui() = "hud_wake_ui"
+}
+
+/// The pointer in physical screen pixels (`hud_shim.c`). Zero where the platform cannot say.
+pub shareable extern service Pointer {
+    fn read(mut xy: [i32]) -> u64 = "hud_pointer"
+}
+
+/// The notification icon belongs to the UI thread, not to a short-lived Panel or Orb.
+pub shareable extern service Tray {
+    fn start() -> u32 = "hud_tray_start"
+    fn stop() = "hud_tray_stop"
+    fn set(tooltip: [u8], paused: u32) = "hud_tray_set"
+    fn next() -> u32 = "hud_tray_next"
+    fn hotkey(mods: u32, key: u32) -> u32 = "hud_tray_hotkey"
+    fn presentation() -> u32 = "hud_presentation"
+    fn alert(message: [u8]) = "hud_alert"
+}
+
+pub shareable extern service Desktop {
+    @target(os = "windows")
+    fn open_url(url: [u8]) -> u32 = "hud_open_url"
+    @target(os = "windows")
+    fn copy_text(text: [u8]) -> u32 = "hud_copy_text"
+}
+
+pub layer Shell.Os: ports.Shell needs { Wake, Tray, Desktop } {
+    fn wake_ui() -> () { Wake.ui() }
+    fn set_tray(state: domain.TrayState) -> () { Tray.set(state.tooltip, if state.paused { 1u32 } else { 0u32 }) }
+    fn presentation_state() -> domain.PresentationState {
+        match Tray.presentation() {
+            1 => .BusyScreenShareOrFullscreen,
+            2 => .FocusAssistActive,
+            _ => .Available,
+        }
+    }
+    fn set_hotkey(hotkey: str) -> () fails { domain.AppError } {
+        if !std.os.windows() { return }
+        let .Some((mods, key)) = shortcut(hotkey) else {
+            fail domain.AppError.Config("Use Ctrl, Alt, Shift or Win with a letter, digit or Space, for example Alt+Shift+Space")
+        }
+        if Tray.hotkey(mods, key) == 0 { fail domain.AppError.Platform("Could not register $hotkey. Choose a different shortcut in Settings.") }
+    }
+    fn set_clipboard(text: str) -> () fails { domain.AppError } {
+        if std.os.target() is .Windows {
+            if Desktop.copy_text(text) == 0 { fail domain.AppError.Platform("Could not copy text. Try again.") }
+        } else { fail domain.AppError.Platform("Copy text from an open HUD window.") }
+    }
+    fn open_url(url: str) -> () fails { domain.AppError } {
+        if std.os.target() is .Windows {
+            if Desktop.open_url(url) == 0 { fail domain.AppError.Platform("Could not open the link. Check your default browser.") }
+        } else { fail domain.AppError.Platform("Opening evidence links requires Windows.") }
+    }
+    fn take_event() -> Option<domain.ShellEvent> {
+        match Tray.next() {
+            1 => .Some(.TrayOpen),
+            2 => .Some(.TrayCheckNow),
+            3 => .Some(.TrayTogglePause),
+            4 => .Some(.TraySettings),
+            5 => .Some(.TrayQuit),
+            6 => .Some(.Hotkey),
+            _ => .None,
+        }
+    }
+}
+
+priv fn shortcut(text: str) -> Option<(u32, u32)> {
+    let mods = 0u32
+    let key = 0u32
+    for word in std.text.split(text, "+") {
+        let part = std.text.ascii_lower_str(word.trim())
+        match part {
+            "alt" => mods = mods | 1u32,
+            "ctrl" | "control" => mods = mods | 2u32,
+            "shift" => mods = mods | 4u32,
+            "win" => mods = mods | 8u32,
+            _ => {
+                if key != 0 { return .None }
+                if part == "space" { key = 32u32 }
+                else if part.len() == 1 && std.text.is_ascii_alnum(part.byte(0)) {
+                    let b = part.byte(0).to_u32()
+                    key = if b >= 97 { b - 32u32 } else { b }
+                } else { return .None }
+            },
+        }
+    }
+    if mods == 0 || key == 0 { return .None }
+    .Some((mods, key))
+}
+
+test "a global shortcut needs modifiers and exactly one key" {
+    assert shortcut("Alt+Shift+Space") == .Some((5u32, 32u32))
+    assert shortcut("ctrl + h") == .Some((2u32, 72u32))
+    assert shortcut("Ctrl+H+K") is .None && shortcut("Space") is .None && shortcut("Win+") is .None
+}

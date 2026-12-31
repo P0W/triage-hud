@@ -1,0 +1,425 @@
+namespace store;
+
+priv fn two_step_card() -> domain.Card {
+    domain.Card {
+        actions: [pr_comment("act-1", 42, "Fixed"), domain.Action { sort_order: 1, ..teams_reply("act-2", "conv-1", "Done") }],
+        ..sample_card()
+    }
+}
+
+priv fn send(action_id: str, remote: str) -> () needs { ports.Store } fails { domain.AppError } {
+    ports.Store.record_send_attempt(attempt(action_id, 1))?
+    ports.Store.record_delivery(delivery(action_id, .Sent, .Some(remote.clone()), .None), .Some(sent(remote, at(2))), audit_of("action_executed", "{}", at(2)), at(2))?
+}
+
+test "a send cut off by a crash becomes Unconfirmed and is never repeated" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(two_step_card())?
+            let _ = ports.Store.claim_card_for_execution("card-1", 1, at(1))?
+            ports.Store.record_send_attempt(attempt("act-1", 1))?
+            assert load("card-1")?.actions[0].status == .Sending
+            let attempts = ports.Store.send_attempts("card-1")?
+            assert attempts.len() == 1 && attempts[0].state == .Started && attempts[0].finished_at is .None
+        }
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.recover_interrupted_work(at(5))?
+            ports.Store.recover_interrupted_work(at(6))?
+            let card = load("card-1")?
+            assert card.status == .PartiallyExecuted && card.revision == 2
+            let cut = card.actions[0].clone()
+            assert cut.status == .Unconfirmed && !cut.enabled && cut.unticked_by_app
+            assert (cut.error_message ?? "").contains("may have been posted")
+            assert card.actions[1].status == .Pending && card.actions[1].enabled
+            let attempts = ports.Store.send_attempts("card-1")?
+            assert attempts.len() == 1 && attempts[0].state == .Unconfirmed && attempts[0].finished_at == .Some(at(5))
+
+            let refused = false
+            try { ports.Store.record_send_attempt(attempt("act-1", 2))? } catch { e => match e { .CardBusy => { refused = true }, _ => { fail e } } }
+            assert refused
+
+            // Ticking it again is the user's explicit retry.
+            assert ports.Store.update_action_draft("card-1", 2, "act-1", "Fixed", true, at(7))? == 3
+            assert !load("card-1")?.actions[0].unticked_by_app
+            let _ = ports.Store.claim_card_for_execution("card-1", 3, at(8))?
+            ports.Store.record_send_attempt(attempt("act-1", 3))?
+            assert ports.Store.send_attempts("card-1")?.len() == 2
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "restarting at each comment and reply boundary never reuses the original approval" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        for cut in 0..5 {
+            let dir = scratch()
+            provide { Store.Sqlite(db_in(dir)) } {
+                ports.Store.insert_card(two_step_card())?
+                let _ = ports.Store.claim_card_for_execution("card-1", 1, at(1))?
+                // A crash just before a call and one just after it have the same durable attempt.
+                if cut == 1 { ports.Store.record_send_attempt(attempt("act-1", 1))? }
+                if cut >= 2 { send("act-1", "comment")? }
+                if cut == 3 { ports.Store.record_send_attempt(attempt("act-2", 1))? }
+                if cut == 4 { send("act-2", "reply")? }
+            }
+            provide { Store.Sqlite(db_in(dir)) } {
+                ports.Store.recover_interrupted_work(at(5))?
+                let card = load("card-1")?
+                let comment: domain.ActionStatus = if cut == 0 { .Pending } else if cut == 1 { .Unconfirmed } else { .Sent }
+                let reply: domain.ActionStatus = if cut < 3 { .Pending } else if cut == 3 { .Unconfirmed } else { .Sent }
+                assert card.actions[0].status == comment && card.actions[1].status == reply
+                let stale = try ports.Store.claim_card_for_execution("card-1", 1, at(6))
+                assert stale is .Err(.StaleRevision { .. })
+                assert refusal(attempt("act-1", 1)) == "CARD_BUSY"
+                assert refusal(attempt("act-2", 1)) == "CARD_BUSY"
+                assert ports.Store.send_attempts("card-1")?.len() == (cut + 1) / 2
+            }
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}
+
+test "recovery closes an attempt left open on a Card that was already released" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(two_step_card())?
+            let _ = ports.Store.claim_card_for_execution("card-1", 1, at(1))?
+            ports.Store.record_send_attempt(attempt("act-2", 1))?
+            ports.Store.set_card_status("card-1", .Presented, at(2))?
+            ports.Store.recover_interrupted_work(at(5))?
+            let card = load("card-1")?
+            assert card.status == .Presented && card.actions[1].status == .Unconfirmed
+            assert ports.Store.send_attempts("card-1")?[0].state == .Unconfirmed
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+priv fn refusal(a: domain.SendAttempt) -> str needs { ports.Store } {
+    try {
+        ports.Store.record_send_attempt(a)?
+        "recorded"
+    } catch {
+        e => e.code(),
+    }
+}
+
+test "only the approval holding the Card can record a send, and only for a ticked Action" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            let card = two_step_card()
+            ports.Store.insert_card(domain.Card {
+                actions: [card.actions[0].clone(), card.actions[1].clone(), domain.Action { sort_order: 2, enabled: false, ..teams_reply("act-3", "conv-1", "No") }],
+                ..card.clone()
+            })?
+            assert refusal(attempt("act-1", 1)) == "CARD_BUSY"
+            // A status alone is not a claim.
+            ports.Store.set_card_status("card-1", .Executing, at(1))?
+            assert refusal(attempt("act-1", 1)) == "CARD_BUSY"
+            ports.Store.set_card_status("card-1", .Queued, at(1))?
+
+            let _ = ports.Store.claim_card_for_execution("card-1", 1, at(1))?
+            assert refusal(attempt("act-1", 2)) == "STALE_REVISION"
+            assert refusal(attempt("act-3", 1)) == "SECURITY_VIOLATION"
+            assert ports.Store.send_attempts("card-1")?.is_empty()
+
+            // Deliveries bump the revision; the claim keeps the approved one.
+            send("act-1", "c-9")?
+            assert load("card-1")?.revision == 2
+            assert refusal(attempt("act-2", 2)) == "STALE_REVISION"
+            assert refusal(attempt("act-2", 1)) == "recorded"
+            ports.Store.record_delivery(delivery("act-2", .Failed, .None, .Some("403")), .None, audit_of("action_failed", "{}", at(3)), at(3))?
+            // One attempt per approval: trying again needs a new claim.
+            assert refusal(attempt("act-2", 1)) == "CARD_BUSY"
+            assert ports.Store.send_attempts("card-1")?.len() == 2
+
+            ports.Store.set_card_status("card-1", .PartiallyExecuted, at(4))?
+            assert refusal(attempt("act-2", 1)) == "CARD_BUSY"
+            let approved = load("card-1")?.revision
+            let _ = ports.Store.claim_card_for_execution("card-1", approved, at(5))?
+            assert refusal(attempt("act-2", 1)) == "STALE_REVISION"
+            assert refusal(attempt("act-2", approved)) == "recorded"
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+priv fn delivery_refused(action_id: str, status: domain.ActionStatus) -> bool needs { ports.Store } fails { domain.AppError } {
+    try {
+        ports.Store.record_delivery(delivery(action_id, status, .None, .None), .None, audit_of("late", "{}", at(9)), at(9))?
+        false
+    } catch {
+        e => match e { .Db(_) => true, _ => { fail e } },
+    }
+}
+
+priv fn change_refused(action_id: str, status: domain.ActionStatus) -> bool needs { ports.Store } fails { domain.AppError } {
+    try {
+        ports.Store.set_action_status(action_id, status, .None, .None, at(9))?
+        false
+    } catch {
+        e => match e { .Db(_) => true, _ => { fail e } },
+    }
+}
+
+test "Sent is final, and a result that was not attempted never replaces a send" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(two_step_card())?
+            let _ = ports.Store.claim_card_for_execution("card-1", 1, at(1))?
+            // No send without a recorded attempt, and no result without a send.
+            for status in [domain.ActionStatus.Sending, .Sent, .Failed, .Unconfirmed] { assert change_refused("act-1", status)? }
+
+            ports.Store.record_send_attempt(attempt("act-1", 1))?
+            for status in [domain.ActionStatus.Held, .Pending, .Sending] {
+                assert delivery_refused("act-1", status)?
+                assert change_refused("act-1", status)?
+            }
+            ports.Store.record_delivery(delivery("act-1", .Sent, .Some("c-9"), .None), .None, audit_of("action_executed", "{}", at(2)), at(2))?
+            for status in [domain.ActionStatus.Pending, .Sending, .Sent, .Failed, .Unconfirmed, .Held] {
+                assert delivery_refused("act-1", status)?
+                assert change_refused("act-1", status)?
+            }
+            assert load("card-1")?.actions[0].remote_result_id == .Some("c-9")
+
+            ports.Store.record_send_attempt(attempt("act-2", 1))?
+            ports.Store.record_delivery(delivery("act-2", .Unconfirmed, .None, .None), .None, audit_of("action_unconfirmed", "{}", at(3)), at(3))?
+            assert delivery_refused("act-2", .Held)? && delivery_refused("act-2", .Pending)?
+            assert load("card-1")?.actions[1].status == .Unconfirmed
+
+            // Ticked again by the user, it may be Held like any unsent reply.
+            ports.Store.set_card_status("card-1", .PartiallyExecuted, at(4))?
+            let _ = ports.Store.update_action_draft("card-1", load("card-1")?.revision, "act-2", "Done", true, at(5))?
+            assert !delivery_refused("act-2", .Held)?
+            assert load("card-1")?.actions[1].status == .Held
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a delivery records the attempt, the Action, the sent id and the audit entry together" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(two_step_card())?
+            let _ = ports.Store.claim_card_for_execution("card-1", 1, at(1))?
+            send("act-1", "c-9")?
+            let card = load("card-1")?
+            assert card.revision == 2 && card.status == .Executing
+            let done = card.actions[0].clone()
+            assert done.status == .Sent && done.remote_result_id == .Some("c-9") && done.executed_at == .Some(at(2))
+            let attempts = ports.Store.send_attempts("card-1")?
+            assert attempts[0].state == .Sent && attempts[0].remote_id == .Some("c-9") && attempts[0].finished_at == .Some(at(2))
+            assert ports.Store.sent_records(.Teams)?.len() == 1
+            let log = ports.Store.query_audit(everything())?
+            assert log.len() == 1 && log[0].event_type == "action_executed"
+
+            // The reply is held: nothing was attempted for it.
+            ports.Store.record_delivery(delivery("act-2", .Held, .None, .Some("Held: the comment failed")), .None, audit_of("action_held", "{}", at(3)), at(3))?
+            assert load("card-1")?.actions[1].status == .Held
+
+            let refused = false
+            try { ports.Store.record_send_attempt(attempt("act-1", 2))? } catch { e => match e { .CardBusy => { refused = true }, _ => { fail e } } }
+            assert refused
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "failed and ambiguous deliveries keep their error, and an ambiguous one is unticked" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(two_step_card())?
+            let _ = ports.Store.claim_card_for_execution("card-1", 1, at(1))?
+            ports.Store.record_send_attempt(attempt("act-1", 1))?
+            ports.Store.record_delivery(delivery("act-1", .Failed, .None, .Some("403")), .None, audit_of("action_failed", "{}", at(2)), at(2))?
+            let failed = load("card-1")?.actions[0].clone()
+            assert failed.status == .Failed && failed.enabled && failed.executed_at is .None
+            assert failed.error_message == .Some("403")
+
+            ports.Store.record_send_attempt(attempt("act-2", 1))?
+            ports.Store.record_delivery(delivery("act-2", .Unconfirmed, .None, .Some("timed out")), .None, audit_of("action_unconfirmed", "{}", at(3)), at(3))?
+            let unsure = load("card-1")?.actions[1].clone()
+            assert unsure.status == .Unconfirmed && !unsure.enabled && unsure.unticked_by_app
+            let attempts = ports.Store.send_attempts("card-1")?
+            assert attempts[0].state == .Failed && attempts[0].error == .Some("403")
+            assert attempts[1].state == .Unconfirmed
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a delivery that cannot be written in full changes nothing" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(two_step_card())?
+            let _ = ports.Store.claim_card_for_execution("card-1", 1, at(1))?
+            ports.Store.record_send_attempt(attempt("act-1", 1))?
+        }
+        {
+            let db = bsqlite.Database.open_rw(db_in(dir))?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TRIGGER boom BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'disk full'); END")?
+        }
+        provide { Store.Sqlite(db_in(dir)) } {
+            let errors: u64 = 0
+            try {
+                ports.Store.record_delivery(delivery("act-1", .Sent, .Some("c-9"), .None), .Some(sent("c-9", at(2))), audit_of("action_executed", "{}", at(2)), at(2))?
+            } catch { e => match e { .Db(_) => { errors += 1 }, _ => { fail e } } }
+            // Without a recorded attempt nothing may be reported as sent.
+            try {
+                ports.Store.record_delivery(delivery("act-2", .Sent, .Some("m"), .None), .None, audit_of("action_executed", "{}", at(2)), at(2))?
+            } catch { e => match e { .Db(_) => { errors += 1 }, _ => { fail e } } }
+            assert errors == 2
+            let card = load("card-1")?
+            assert card.revision == 1 && card.actions[0].status == .Sending && card.actions[1].status == .Pending
+            assert ports.Store.send_attempts("card-1")?[0].state == .Started
+            assert ports.Store.sent_records(.Teams)?.is_empty()
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "an attempt for an unknown Action is not recorded, so nothing may be sent" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(two_step_card())?
+            let errors: u64 = 0
+            try { ports.Store.record_send_attempt(attempt("nope", 1))? } catch { e => match e { .ActionNotFound(_) => { errors += 1 }, _ => { fail e } } }
+            try { ports.Store.finish_send_attempt("act-1", .Sent, .None, .None, at(2))? } catch { e => match e { .Db(_) => { errors += 1 }, _ => { fail e } } }
+            assert errors == 2
+            assert ports.Store.send_attempts("card-1")?.is_empty()
+
+            let _ = ports.Store.claim_card_for_execution("card-1", 1, at(1))?
+            ports.Store.record_send_attempt(attempt("act-1", 1))?
+            ports.Store.finish_send_attempt("act-1", .Failed, .None, .Some("no"), at(2))?
+            assert ports.Store.send_attempts("card-1")?[0].state == .Failed
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "an expired partly sent Card reopens with its Action states after pruning and a restart" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(two_step_card())?
+            let _ = ports.Store.claim_card_for_execution("card-1", 1, at(1))?
+            send("act-1", "c-9")?
+            ports.Store.set_card_status("card-1", .PartiallyExecuted, at(3))?
+            assert ports.Store.expire_old_cards(72, days(4))? == 1
+            ports.Store.prune(domain.RetentionSettings { records_days: 30, audit_days: 90 }, 1440, days(400))?
+        }
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.recover_interrupted_work(days(400))?
+            let card = load("card-1")?
+            assert card.status == .Expired && card.actions.len() == 2 && card.traces.len() == 1
+            ports.Store.reopen_expired_card("card-1", card.revision, days(400))?
+            let reopened = load("card-1")?
+            assert reopened.status == .PartiallyExecuted
+            assert reopened.actions[0].status == .Sent && reopened.actions[0].remote_result_id == .Some("c-9")
+            assert reopened.actions[1].status == .Pending
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+priv fn with_action(id: str, status: domain.CardStatus) -> domain.Card {
+    domain.Card { id: id.clone(), status, actions: [teams_reply("${id}-a", "conv-1", "x")], traces: [], sources: [], ..sample_card() }
+}
+
+priv fn with_states(id: str, status: domain.CardStatus, states: Vec<domain.ActionStatus>) -> domain.Card {
+    let actions: Vec<domain.Action> = []
+    for i in 0..states.len() {
+        actions.push(domain.Action { sort_order: i.to_u32(), status: states[i], ..teams_reply("${id}-${i}", "conv-1", "x") })
+    }
+    domain.Card { id: id.clone(), status, actions, traces: [], sources: [], ..sample_card() }
+}
+
+test "retention keeps a partly sent Card and its attempts whatever its status says" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(two_step_card())?
+            let _ = ports.Store.claim_card_for_execution("card-1", 1, at(1))?
+            send("act-1", "c-9")?
+            ports.Store.record_send_attempt(attempt("act-2", 1))?
+            ports.Store.record_delivery(delivery("act-2", .Failed, .None, .Some("403")), .None, audit_of("action_failed", "{}", at(3)), at(3))?
+            ports.Store.set_card_status("card-1", .PartiallyExecuted, at(3))?
+            ports.Store.dismiss_card("card-1", at(4))?
+
+            ports.Store.insert_card(with_states("unsent", .Dismissed, [.Sent, .Pending]))?
+            ports.Store.insert_card(with_states("held", .Executed, [.Sent, .Held]))?
+            ports.Store.insert_card(with_states("complete", .Dismissed, [.Sent, .Sent]))?
+            ports.Store.insert_card(with_states("nothing-went", .Dismissed, [.Failed, .Held]))?
+            let choice = with_states("left-unticked", .Executed, [.Sent, .Pending])
+            ports.Store.insert_card(domain.Card { actions: [choice.actions[0].clone(), domain.Action { enabled: false, ..choice.actions[1].clone() }], ..choice.clone() })?
+
+            ports.Store.prune(domain.RetentionSettings { records_days: 30, audit_days: 90 }, 1440, days(400))?
+            for id in ["card-1", "unsent", "held"] { assert load(id)?.actions.len() == 2 }
+            assert ports.Store.send_attempts("card-1")?.len() == 2
+            for id in ["complete", "nothing-went", "left-unticked"] { assert ports.Store.card(id)? is .None }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "retention removes finished history but never pending, open, partly sent or Unconfirmed rows" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            
+            for spec in [
+                ("queued", domain.CardStatus.Queued), ("presented", domain.CardStatus.Presented),
+                ("snoozed", domain.CardStatus.Snoozed), ("executing", domain.CardStatus.Executing),
+                ("partly", domain.CardStatus.PartiallyExecuted), ("dismissed", domain.CardStatus.Dismissed),
+                ("executed", domain.CardStatus.Executed), ("expired", domain.CardStatus.Expired),
+            ] {
+                let (id, status) = spec
+                ports.Store.insert_card(with_action(id, status))?
+            }
+            ports.Store.insert_card(with_states("unsure-dismissed", .Dismissed, [.Unconfirmed]))?
+            ports.Store.insert_card(with_states("part-expired", .Expired, [.Sent]))?
+
+            assert ports.Store.enqueue_message(message("waiting", at(0)), at(0))?
+            let done = domain.Message { body_plain: "zebra crossing", ..message("done", at(0)) }
+            assert ports.Store.enqueue_message(done, at(0))?
+            ports.Store.finish_messages(batch_of([done]), .DroppedByTriage, .Some("social"), at(0))?
+            ports.Store.record_sent(sent("r-1", at(0)))?
+            ports.Store.append_audit(audit_of("card_created", "{\"note\":\"walrus\"}", at(0)))?
+
+            // Inside both limits nothing goes.
+            ports.Store.prune(domain.RetentionSettings { records_days: 30, audit_days: 90 }, 1440, days(29))?
+            assert load("dismissed")?.actions.len() == 1
+            assert ports.Store.sent_records(.Teams)?.len() == 1
+            assert hit_ids("zebra")? == ["done"]
+
+            // The wake lookback outlasts the retention setting.
+            ports.Store.prune(domain.RetentionSettings { records_days: 30, audit_days: 90 }, 60 * 24 * 60, days(45))?
+            assert ports.Store.card("dismissed")? is .None
+            assert ports.Store.sent_records(.Teams)?.len() == 1
+            assert !ports.Store.enqueue_message(message("done", at(0)), days(45))?
+            assert ports.Store.query_audit(everything())?.len() == 1
+
+            ports.Store.prune(domain.RetentionSettings { records_days: 30, audit_days: 90 }, 1440, days(91))?
+            for id in ["dismissed", "executed", "expired"] { assert ports.Store.card(id)? is .None }
+            for id in ["queued", "presented", "snoozed", "executing", "partly", "unsure-dismissed", "part-expired"] {
+                assert load(id)?.actions.len() == 1
+            }
+            assert ports.Store.sent_records(.Teams)?.is_empty()
+            assert ports.Store.query_audit(everything())?.is_empty()
+            assert hit_ids("zebra")?.is_empty() && hit_ids("walrus")?.is_empty()
+            assert ports.Store.enqueue_message(message("done", at(0)), days(91))?
+            assert !ports.Store.enqueue_message(message("waiting", at(0)), days(91))?
+            assert ids(ports.Store.take_due_messages(days(91), 10)?).contains("waiting")
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

@@ -1,0 +1,82 @@
+namespace copilot;
+
+// The app's own work-item-scope rules. Facts come from Azure DevOps by id; `.None` means
+// unknown, which never puts a work item out of scope.
+
+fn same_email(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a.trim(), b.trim())
+}
+
+fn area_matches(area_paths: Vec<str>, area_path: str) -> bool {
+    let normalized = std.text.ascii_lower_str(area_path.trim())
+    for allowed in area_paths {
+        let prefix = std.text.ascii_lower_str(allowed.trim())
+        if prefix.len() > 0 && (normalized == prefix || normalized.starts_with("${prefix}\\")) { return true }
+    }
+    false
+}
+
+pub fn evaluate_scope(scope: domain.ScopeContext, facts: domain.WorkItemFacts) -> domain.WorkItemScopeVerdict {
+    let id = facts.work_item_id
+    let area_path = match facts.area_path {
+        .Some(path) => path.clone(),
+        .None => "",
+    }
+    let assignee: str = match facts.assigned_to_email {
+        .Some(email) => email.trim().clone(),
+        .None => "",
+    }
+    let verdict = domain.WorkItemScopeVerdict {
+        work_item_id: id,
+        area_path: area_path.clone(),
+        assigned_to_email: facts.assigned_to_email.clone(),
+        in_scope: true,
+        area_match: true,
+        assignee_in_org: true,
+        reason: "ADO scoping is disabled in config; work item treated as in-scope.",
+    }
+    if !scope.enabled { return verdict }
+
+    let has_areas = !scope.area_paths.is_empty()
+    let has_leader = scope.org_leader_email.trim().len() > 0
+    let area_unknown = has_areas && area_path.trim().len() == 0
+    let area_match = !has_areas || area_unknown || area_matches(scope.area_paths, area_path)
+
+    let org_unknown = false
+    let assignee_in_org = true
+    if has_leader {
+        if assignee.len() == 0 {
+            // No assignee to judge: the area path decides.
+            org_unknown = area_unknown || !has_areas
+            assignee_in_org = area_match
+        } else {
+            let member = false
+            for email in scope.org_member_emails {
+                if same_email(email, assignee) { member = true }
+            }
+            org_unknown = !member && !scope.hierarchy_complete
+            assignee_in_org = member || org_unknown
+        }
+    }
+
+    let in_scope = if !has_areas {
+        assignee_in_org
+    } else if !has_leader || assignee.len() == 0 {
+        area_match
+    } else {
+        area_match && assignee_in_org
+    }
+
+    let reason = if in_scope && (area_unknown || org_unknown) {
+        "Work item #$id is treated as IN SCOPE: what is unknown about it never causes a skip (area_match=$area_match, assignee_in_org=$assignee_in_org)."
+    } else if in_scope {
+        "Work item #$id is IN SCOPE (area_match=$area_match, assignee_in_org=$assignee_in_org)."
+    } else if !area_match && !assignee_in_org {
+        "Work item #$id is OUT OF SCOPE: area path '$area_path' is outside configured area_paths and assignee is outside ${scope.org_leader_name}'s org."
+    } else if !area_match {
+        "Work item #$id is OUT OF SCOPE: area path '$area_path' does not match configured area_paths."
+    } else {
+        "Work item #$id is OUT OF SCOPE: assignee '$assignee' is outside ${scope.org_leader_name}'s reporting hierarchy."
+    }
+    domain.WorkItemScopeVerdict { in_scope, area_match, assignee_in_org, reason, ..verdict }
+}

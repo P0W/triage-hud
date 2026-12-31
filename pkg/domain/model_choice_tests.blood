@@ -1,0 +1,84 @@
+namespace domain;
+
+priv fn model(id: str, vendor: str, category: str, price: str, policy: str) -> ModelInfo {
+    ModelInfo { id: id.clone(), name: id.clone(), vendor: .Some(vendor.clone()), category: category.clone(), price_category: price.clone(), policy_state: policy.clone() }
+}
+
+/// Shaped like a real list: a routing alias, several vendors, entries without a policy, a
+/// disabled one, a utility one, an experimental one and one without tool calls.
+priv fn catalog() -> Vec<ModelInfo> {
+    [
+        ModelInfo { id: "router", name: "Auto", vendor: .None },
+        model("off-power", "Alpha", "powerful", "high", "disabled"),
+        model("new-power", "Beta", "powerful", "very_high", ""),
+        ModelInfo { warnings: 1, ..model("warned-power", "Alpha", "powerful", "high", "enabled") },
+        model("lab-power", "Experimental", "powerful", "high", "enabled"),
+        model("a-mid", "Alpha", "versatile", "medium", "enabled"),
+        model("a-power", "Alpha", "powerful", "high", "enabled"),
+        model("a-small", "Alpha", "lightweight", "low", "enabled"),
+        model("b-power", "Beta", "powerful", "medium", "enabled"),
+        model("b-mid", "Beta", "versatile", "low", "enabled"),
+        ModelInfo { utility: true, ..model("tiny-utility", "Beta", "lightweight", "low", "enabled") },
+    ]
+}
+
+priv fn pick(role: ModelRole, preferred: str, excluded: Vec<str>) -> str {
+    choose_model(role, preferred, catalog(), excluded).model_id
+}
+
+test "each role takes the best eligible model of the category it prefers" {
+    assert pick(.Triage, "", []) == "a-small"
+    assert pick(.SameRequest, "", []) == "a-small"
+    assert pick(.Planner, "", []) == "a-mid"
+    assert pick(.Refine, "", []) == "a-mid"
+    assert pick(.Specialist(.PrReview), "", []) == "a-mid"
+    // Not the disabled, warned, experimental or unconfigured ones listed before it.
+    assert pick(.Synthesizer, "", []) == "a-power"
+}
+
+test "the verifier takes another vendor than the synthesizer within the same category" {
+    assert pick(.Verifier, "", []) == "b-power"
+    assert choose_verifier_model("", "b-power", catalog(), []).model_id == "a-power"
+    // With no other vendor among the powerful ones, the category still wins.
+    let alpha: Vec<ModelInfo> = [model("a-power", "Alpha", "powerful", "high", "enabled"), model("b-mid", "Beta", "versatile", "low", "enabled")]
+    assert choose_model(.Verifier, "", alpha, []).model_id == "a-power"
+}
+
+test "a configured model is used when it can be, and otherwise reported and replaced" {
+    let kept = choose_model(.Planner, "new-power", catalog(), [])
+    assert kept.model_id == "new-power" && kept.unavailable is .None
+    for wanted in ["off-power", "no-such-model", "router", "tiny-utility"] {
+        let choice = choose_model(.Synthesizer, wanted, catalog(), [])
+        assert choice.model_id == "a-power" && choice.unavailable == .Some(wanted.clone())
+    }
+    let failed = choose_model(.Planner, "new-power", catalog(), ["new-power"])
+    assert failed.model_id == "a-mid" && failed.unavailable == .Some("new-power")
+}
+
+test "specialists need a model that can call tools" {
+    let models: Vec<ModelInfo> = [
+        ModelInfo { tool_calls: false, ..model("mute", "Alpha", "versatile", "medium", "enabled") },
+        model("handy", "Alpha", "powerful", "high", "enabled"),
+    ]
+    assert choose_model(.Specialist(.CodeSearch), "", models, []).model_id == "handy"
+    assert choose_model(.Planner, "", models, []).model_id == "mute"
+}
+
+test "failed models are passed over until none is left" {
+    let excluded: Vec<str> = []
+    let order: Vec<str> = []
+    loop {
+        let next = choose_model(.Planner, "", catalog(), excluded).model_id
+        if next.is_empty() { break }
+        order.push(next.clone())
+        excluded.push(next)
+    }
+    assert order == ["a-mid", "b-mid", "b-power", "a-power", "warned-power", "lab-power", "new-power", "a-small"]
+}
+
+test "without a list the configured id is sent, else no model" {
+    assert choose_model(.Planner, "mine", [], []).model_id == "mine"
+    assert choose_model(.Planner, "", [], []).model_id == ""
+    let gone = choose_model(.Planner, "mine", [], ["mine"])
+    assert gone.model_id == "" && gone.unavailable == .Some("mine")
+}

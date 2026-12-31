@@ -1,0 +1,81 @@
+namespace comms;
+
+// JSON-RPC framing and how failures are classified, shared by both transports.
+
+const PROTOCOL_VERSION: str = "2025-03-26"
+const CLIENT_VERSION: str = "0.1.0"
+const MAX_ERROR_DETAIL: u64 = 4000
+
+/// JSON-RPC codes that mean the request was rejected without running.
+priv fn is_refusal(code: i64) -> bool {
+    code == -32700 || code == -32600 || code == -32601 || code == -32602 || code == -32002
+}
+
+fn initialize_params() -> str {
+    "{\"protocolVersion\":\"${PROTOCOL_VERSION}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"triage-hud\",\"version\":\"${CLIENT_VERSION}\"}}"
+}
+
+fn request_line(id: u64, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${std.json.encode(method)},\"params\":${params}}"
+}
+
+fn notification_line(method: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":${std.json.encode(method)}}"
+}
+
+/// Valid JSON re-encoded on one line, as the newline-framed transport needs.
+fn compact_json(text: str) -> str fails { domain.AppError } {
+    let value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail domain.AppError.Serde("tool arguments are not valid JSON"),
+    }
+    value.encode()
+}
+
+enum Reply {
+    /// Some other message: a notification, a server request or a late reply.
+    Unrelated,
+    Result(str),
+    Failed { code: i64, detail: str },
+}
+
+fn read_reply(message: str, id: u64) -> Reply fails { std.json.Bad } {
+    let value = std.json.Value.parse(message)?
+    if !value.is_object() || value.get_view("method") is .Some(_) { return .Unrelated }
+    let ours = match value.get_view("id") {
+        .Some(v) => if v.is_null() { value.get_view("error") is .Some(_) } else { v.as_u64() == .Some(id) },
+        .None => value.get_view("error") is .Some(_),
+    }
+    if !ours { return .Unrelated }
+    if value.get_view("error") is .Some(error) && !error.is_null() {
+        let code: i64 = match error.get_view("code") {
+            .Some(c) => c.as_i64() ?? 0,
+            .None => 0,
+        }
+        return .Failed { code, detail: error.encode() }
+    }
+    match value.get_view("result") {
+        .Some(result) => .Result(result.encode()),
+        .None => .Result("null"),
+    }
+}
+
+fn error_from_reply(server: str, code: i64, detail: str, write: bool) -> domain.AppError {
+    if write && !is_refusal(code) {
+        return domain.AppError.McpUnconfirmed { server: server.clone(), detail: bounded(detail) }
+    }
+    domain.AppError.McpToolError { server: server.clone(), detail: bounded(detail) }
+}
+
+/// The request went out but no usable answer came back.
+fn unanswered(server: str, write: bool, detail: str) -> domain.AppError {
+    if write { return domain.AppError.McpUnconfirmed { server: server.clone(), detail: bounded(detail) } }
+    domain.AppError.McpTransient { server: server.clone(), detail: bounded(detail) }
+}
+
+fn transient(server: str, detail: str) -> domain.AppError {
+    domain.AppError.McpTransient { server: server.clone(), detail: bounded(detail) }
+}
+
+fn bounded(detail: str) -> str {
+    domain.truncate_chars(detail, MAX_ERROR_DETAIL)
+}

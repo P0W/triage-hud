@@ -1,0 +1,182 @@
+namespace store;
+
+// Send attempts, delivery results and crash recovery.
+
+priv const CUT_OFF: str = "Triage HUD closed while sending this. It may have been posted, so check before retrying."
+
+priv fn attempt_state_name(s: domain.AttemptState) -> str {
+    match s {
+        .Started => "started",
+        .Sent => "sent",
+        .Failed => "failed",
+        .Unconfirmed => "unconfirmed",
+    }
+}
+
+priv fn attempt_state_from(name: str) -> domain.AttemptState {
+    match name {
+        "sent" => .Sent,
+        "failed" => .Failed,
+        "started" => .Started,
+        _ => .Unconfirmed,
+    }
+}
+
+priv struct ActionState {
+    card_id: str
+    status: domain.ActionStatus
+    enabled: bool
+    unticked_by_app: bool
+}
+
+priv fn action_state(mut d: bsqlite.Database, action_id: str) -> ActionState needs { std.sys.Fs } fails { domain.AppError } {
+    let rows = select(mut d, "SELECT card_id, status, enabled, unticked_by_app FROM actions WHERE id = ?1", [text(action_id)])?
+    if rows.len() == 0 { fail domain.AppError.ActionNotFound(action_id.clone()) }
+    ActionState {
+        card_id: str_at(rows, 0, 0),
+        status: domain.ActionStatus.from_name(str_at(rows, 0, 1)),
+        enabled: int_at(rows, 0, 2) == 1,
+        unticked_by_app: int_at(rows, 0, 3) == 1,
+    }
+}
+
+/// Sending is only reached by recording a send attempt, and only a send in flight has an outcome.
+/// Nothing leaves Sent.
+priv fn check_step(from: domain.ActionStatus, to: domain.ActionStatus, enabled: bool) -> () fails { domain.AppError } {
+    let legal = match to {
+        .Sent | .Failed | .Unconfirmed => from == domain.ActionStatus.Sending,
+        .Held | .Pending => match from {
+            .Pending | .Held | .Failed => true,
+            // Only once the user has ticked it again, having checked whether it was posted.
+            .Unconfirmed => enabled,
+            .Sending | .Sent => false,
+        },
+        .Sending => false,
+    }
+    if !legal { fail domain.AppError.Db("an Action cannot go from ${from.name()} to ${to.name()}") }
+}
+
+/// A send may only be recorded by the approval holding the Card, for the revision it approved.
+priv fn expect_claim(mut d: bsqlite.Database, card_id: str, revision: u64) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let rows = select(mut d, "SELECT status, claimed_revision FROM cards WHERE id = ?1", [text(card_id)])?
+    let claimed = match opt_int(rows, 0, 1) {
+        .Some(r) => r.to_u64(),
+        .None => fail domain.AppError.CardBusy,
+    }
+    if domain.CardStatus.from_name(str_at(rows, 0, 0)) != domain.CardStatus.Executing { fail domain.AppError.CardBusy }
+    expect_revision(card_id, claimed, revision)?
+}
+
+priv fn record_attempt_op(mut d: bsqlite.Database, a: domain.SendAttempt) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    begin(mut d)?
+    errdefer rollback(mut d)
+    let action = action_state(mut d, a.action_id)?
+    if action.card_id != a.card_id { fail domain.AppError.ActionNotFound(a.action_id.clone()) }
+    // Sent, in flight, or possibly posted and not re-ticked: writing again could duplicate it.
+    if action.status == domain.ActionStatus.Sent || action.status == domain.ActionStatus.Sending || action.unticked_by_app { fail domain.AppError.CardBusy }
+    if !action.enabled { fail domain.AppError.SecurityViolation("Action ${a.action_id} is not ticked") }
+    expect_claim(mut d, a.card_id, a.card_revision)?
+    // One attempt per approval, so a failed send is only tried again under a new claim.
+    if select(mut d, "SELECT 1 FROM send_attempts WHERE card_id = ?1 AND action_id = ?2 AND card_revision = ?3",
+        [text(a.card_id), text(a.action_id), int(a.card_revision.to_i64())])?.len() > 0 { fail domain.AppError.CardBusy }
+    let _ = run(mut d, "INSERT INTO send_attempts (action_id, card_id, card_revision, started_at, state) VALUES (?1, ?2, ?3, ?4, 'started')",
+        [text(a.action_id), text(a.card_id), int(a.card_revision.to_i64()), time(a.started_at)])?
+    let _ = run(mut d, "UPDATE actions SET status = 'sending', error_message = NULL WHERE id = ?1", [text(a.action_id)])?
+    commit(mut d)?
+}
+
+priv fn finish_attempt(mut d: bsqlite.Database, action_id: str, state: domain.AttemptState, remote_id: Option<str>, error: Option<str>, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let rows = select(mut d, "SELECT MAX(id) FROM send_attempts WHERE action_id = ?1 AND state = 'started'", [text(action_id)])?
+    let id = match opt_int(rows, 0, 0) {
+        .Some(id) => id,
+        .None => fail domain.AppError.Db("no open send attempt for Action ${action_id}"),
+    }
+    let _ = run(mut d, "UPDATE send_attempts SET state = ?2, remote_id = ?3, error = ?4, finished_at = ?5 WHERE id = ?1",
+        [int(id), text(attempt_state_name(state)), maybe_text(remote_id), maybe_text(error), time(now)])?
+}
+
+priv fn send_attempts_op(mut d: bsqlite.Database, card_id: str) -> Vec<domain.SendAttempt> needs { std.sys.Fs } fails { domain.AppError } {
+    let rows = select(mut d, "SELECT action_id, card_revision, started_at, finished_at, state, remote_id, error FROM send_attempts WHERE card_id = ?1 ORDER BY id", [text(card_id)])?
+    let out: Vec<domain.SendAttempt> = []
+    for i in 0..rows.len() {
+        out.push(domain.SendAttempt {
+            action_id: str_at(rows, i, 0),
+            card_id: card_id.clone(),
+            card_revision: int_at(rows, i, 1).to_u64(),
+            started_at: time_at(rows, i, 2),
+            finished_at: opt_time(rows, i, 3),
+            state: attempt_state_from(str_at(rows, i, 4)),
+            remote_id: opt_str(rows, i, 5),
+            error: opt_str(rows, i, 6),
+        })
+    }
+    out
+}
+
+/// Runs inside the caller's transaction.
+priv fn write_action_status(mut d: bsqlite.Database, action_id: str, status: domain.ActionStatus, remote_result_id: Option<str>, error_message: Option<str>, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let executed_at: Option<std.time.Timestamp> = if status == domain.ActionStatus.Sent { .Some(now) } else { .None }
+    let _ = run(mut d, "UPDATE actions SET status = ?2, remote_result_id = ?3, error_message = ?4, executed_at = ?5 WHERE id = ?1",
+        [text(action_id), text(status.name()), maybe_text(remote_result_id), maybe_text(error_message), maybe_time(executed_at)])?
+    if status == domain.ActionStatus.Unconfirmed {
+        let _ = run(mut d, "UPDATE actions SET unticked_by_app = CASE WHEN enabled = 1 THEN 1 ELSE unticked_by_app END, enabled = 0 WHERE id = ?1", [text(action_id)])?
+    }
+}
+
+priv fn set_action_status_op(mut d: bsqlite.Database, action_id: str, status: domain.ActionStatus, remote_result_id: Option<str>, error_message: Option<str>, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    begin(mut d)?
+    errdefer rollback(mut d)
+    let action = action_state(mut d, action_id)?
+    check_step(action.status, status, action.enabled)?
+    write_action_status(mut d, action_id, status, remote_result_id, error_message, now)?
+    bump_revision(mut d, action.card_id, now)?
+    commit(mut d)?
+}
+
+priv fn delivery_op(mut d: bsqlite.Database, result: domain.ActionResult, sent: Option<domain.SentRecord>, audit: domain.AuditEntry, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    begin(mut d)?
+    errdefer rollback(mut d)
+    let action = action_state(mut d, result.action_id)?
+    check_step(action.status, result.status, action.enabled)?
+    let finished: Option<domain.AttemptState> = match result.status {
+        .Sent => .Some(domain.AttemptState.Sent),
+        .Failed => .Some(domain.AttemptState.Failed),
+        .Unconfirmed => .Some(domain.AttemptState.Unconfirmed),
+        // Nothing was attempted for these.
+        .Held | .Pending => .None,
+        .Sending => fail domain.AppError.Db("a delivery cannot still be sending"),
+    }
+    match finished {
+        .Some(state) => finish_attempt(mut d, result.action_id, state, result.remote_result_id, result.error_message, now)?,
+        .None => {},
+    }
+    write_action_status(mut d, result.action_id, result.status, result.remote_result_id, result.error_message, now)?
+    match sent {
+        .Some(record) => record_sent_row(mut d, record)?,
+        .None => {},
+    }
+    append_audit_row(mut d, audit)?
+    bump_revision(mut d, action.card_id, now)?
+    commit(mut d)?
+}
+
+priv fn recover_op(mut d: bsqlite.Database, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    begin(mut d)?
+    errdefer rollback(mut d)
+    let _ = run(mut d, "UPDATE pending SET next_attempt_at = 0 WHERE next_attempt_at IS NULL", [])?
+    let cut = select(mut d, "SELECT id, card_id FROM actions WHERE status = 'sending'
+        OR (status <> 'sent' AND id IN (SELECT action_id FROM send_attempts WHERE state = 'started'))", [])?
+    let touched: Vec<str> = []
+    for i in 0..cut.len() {
+        write_action_status(mut d, str_at(cut, i, 0), .Unconfirmed, .None, .Some(CUT_OFF.clone()), now)?
+        let card_id = str_at(cut, i, 1)
+        if !touched.contains(card_id) { touched.push(card_id) }
+    }
+    let _ = run(mut d, "UPDATE send_attempts SET state = 'unconfirmed', finished_at = ?1 WHERE state = 'started'", [time(now)])?
+    for id in first_column(select(mut d, "SELECT id FROM cards WHERE status = 'executing'", [])?) {
+        let _ = run(mut d, "UPDATE cards SET status = 'partially_executed', updated_at = ?2 WHERE id = ?1", [text(id), time(now)])?
+        if !touched.contains(id) { touched.push(id.clone()) }
+    }
+    for card_id in touched { bump_revision(mut d, card_id, now)? }
+    commit(mut d)?
+}

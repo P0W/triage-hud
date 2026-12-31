@@ -1,0 +1,136 @@
+namespace brain;
+
+// One Copilot request per role, with its prompts, model setting, limits and tool grant.
+// An empty model setting means the client chooses.
+
+/// How long a model answering without tools may go quiet.
+const QUIET_SECS: u64 = 600
+
+fn plain_request(role: domain.ModelRole, model: str, system_prompt: str, user_prompt: str) -> domain.CompletionRequest {
+    domain.CompletionRequest {
+        role,
+        model: model.clone(),
+        system_prompt: system_prompt.clone(),
+        user_prompt: user_prompt.clone(),
+        grant: .None,
+        max_tool_turns: 1,
+        timeout_secs: QUIET_SECS,
+    }
+}
+
+pub fn triage_request(settings: domain.Settings, style_md: str, batch: domain.Batch, named_in: Option<domain.Message>, thread_context: Vec<str>) -> domain.CompletionRequest {
+    plain_request(
+        .Triage,
+        settings.models.triage_model,
+        triage_system_prompt(settings.user.display_name, settings.user.email, style_md),
+        triage_user_prompt(batch, named_in, thread_context),
+    )
+}
+
+/// The one retry for a Triage reply that didn't parse.
+pub fn triage_repair_request(first: domain.CompletionRequest) -> domain.CompletionRequest {
+    plain_request(
+        first.role,
+        first.model,
+        first.system_prompt,
+        "${first.user_prompt}\n\nIMPORTANT: Your previous reply was not valid JSON. Return ONLY the raw JSON object.",
+    )
+}
+
+pub fn same_request_request(settings: domain.Settings, new: domain.Card, open: Vec<domain.Card>) -> domain.CompletionRequest {
+    plain_request(.SameRequest, settings.models.triage_model, same_request_system_prompt(), same_request_user_prompt(new, open))
+}
+
+pub fn planner_request(settings: domain.Settings, batch: domain.Batch, triage: domain.TriageDecision) -> domain.CompletionRequest {
+    plain_request(.Planner, settings.models.planner_model, planner_system_prompt(settings.ado_scope, settings.agents.local_checks), planner_user_prompt(batch, triage))
+}
+
+/// A script may work this long without printing anything.
+const LOCAL_CHECK_QUIET_SECS: u64 = 1800
+
+/// `ThreadContext` reads through Work IQ, the others through Azure DevOps; only
+/// `WorkItemScope` gets the app's scope tool. `LocalCheck` gets both servers and the shell.
+pub fn specialist_request(
+    settings: domain.Settings,
+    batch: domain.Batch,
+    task: domain.SpecialistTask,
+    workiq: Option<domain.McpAttachment>,
+    ado: Option<domain.McpAttachment>,
+    scope: domain.ScopeContext,
+) -> domain.CompletionRequest {
+    let attachment = if task.role == .ThreadContext { workiq } else { ado }
+    let servers: Vec<domain.McpAttachment> = []
+    if attachment is .Some(a) { servers.push(a.clone()) }
+    let local = task.role == .LocalCheck
+    if local && workiq is .Some(a) { servers.push(a.clone()) }
+    let grant: domain.ToolGrant = if local {
+        .LocalCheck { servers }
+    } else if task.role == .WorkItemScope {
+        .WorkItemScope { servers, scope: scope.clone() }
+    } else if servers.is_empty() {
+        .None
+    } else {
+        .ReadOnly { servers }
+    }
+    domain.CompletionRequest {
+        role: .Specialist(task.role),
+        model: settings.models.specialist_model.clone(),
+        system_prompt: specialist_system_prompt(task.role, settings.ado_scope),
+        user_prompt: "The user: ${settings.user.display_name} <${settings.user.email}>\n${specialist_user_prompt(batch, task)}",
+        grant,
+        max_tool_turns: settings.agents.max_specialist_tool_turns,
+        timeout_secs: if local { std.num.max(LOCAL_CHECK_QUIET_SECS, settings.agents.specialist_timeout_secs) } else { settings.agents.specialist_timeout_secs },
+    }
+}
+
+/// The one retry for a Specialist reply that didn't parse. It repeats no research.
+fn specialist_repair_request(first: domain.CompletionRequest, reply: str) -> domain.CompletionRequest {
+    plain_request(
+        first.role,
+        first.model,
+        first.system_prompt,
+        "Your report was not valid JSON. Return the same report as ONLY the raw JSON object. Add nothing that is not in it.\n\n<report>\n$reply\n</report>",
+    )
+}
+
+pub fn synthesizer_request(
+    settings: domain.Settings,
+    style_md: str,
+    batch: domain.Batch,
+    reports: Vec<domain.SpecialistReport>,
+    feedback: Vec<str>,
+) -> domain.CompletionRequest {
+    plain_request(
+        .Synthesizer,
+        settings.models.synthesizer_model,
+        synthesizer_system_prompt(style_md, settings.ado_scope),
+        synthesizer_user_prompt(batch, reports, feedback),
+    )
+}
+
+/// `synthesizer_model` is the model that wrote the Card, so the Verifier can use another vendor.
+pub fn verifier_request(
+    settings: domain.Settings,
+    batch: domain.Batch,
+    reports: Vec<domain.SpecialistReport>,
+    card: domain.Card,
+    synthesizer_model: str,
+) -> domain.CompletionRequest {
+    let request = plain_request(
+        .Verifier,
+        settings.models.verifier_model,
+        verifier_system_prompt(settings.ado_scope, settings.agents),
+        verifier_user_prompt(batch, reports, card),
+    )
+    domain.CompletionRequest { differ_from: synthesizer_model.clone(), ..request }
+}
+
+/// The reply is the new draft itself; trim it.
+pub fn refine_request(settings: domain.Settings, style_md: str, card: domain.Card, current_draft: str, instruction: str) -> domain.CompletionRequest {
+    plain_request(
+        .Refine,
+        settings.models.refine_model,
+        refine_system_prompt(style_md),
+        refine_user_prompt(card, current_draft, instruction),
+    )
+}

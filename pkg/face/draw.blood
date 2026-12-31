@@ -1,0 +1,392 @@
+namespace face;
+
+/// Width of an editor's text inside the Panel, matching the card layout.
+priv fn editor_width(s: State) -> f32 {
+    panel_width(s) - 28.0 - 2.0 - 24.0 - 2.0 - 20.0 - 2.0 - 20.0
+}
+
+priv fn panel_width(s: State) -> f32 {
+    let width = match s.update {
+        .Some(u) => u.settings.overlay.width_px,
+        .None => domain.OverlaySettings {}.width_px,
+    }
+    std.num.min(std.num.max(width, 360u32), 4000u32).to_u64().to_f32()
+}
+
+/// How much of the desktop the Panel's background hides, from 0 to 1. Text stays solid.
+/// Open Settings preview their unsaved value.
+priv fn panel_opacity(s: State) -> f32 {
+    let percent = if s.form is .Some(f) { f.values.overlay.opacity_percent }
+        else if s.update is .Some(u) { u.settings.overlay.opacity_percent }
+        else { domain.OverlaySettings {}.opacity_percent }
+    std.num.min(percent, domain.MAX_OPACITY_PERCENT).to_u64().to_f32() / 100.0
+}
+
+/// A quiet tray check needs only a status strip. Leave room for warnings and the palette.
+pub fn State.panel_size(s: State) -> ui.Size {
+    let width = panel_width(s)
+    let .Some(u) = s.update else { return ui.Size.new(width, 136.0) }
+    if s.screen == .Home && u.cards.is_empty() && s.palette is .None && !s.report_shown &&
+        !(s.notice_shown && u.notice is .Some(n) && n.code != "SETTINGS_SAVED" && n.code != "STYLE_SAVED") &&
+        s.refused_note is .None && u.settings_error is .None &&
+        u.settings.is_monitoring_ready() && u.health.last_error is .None &&
+        u.health.copilot_auth.authenticated && u.health.presentation_state == .Available {
+        return ui.Size.new(width, 136.0)
+    }
+    let height = std.num.min(std.num.max(u.settings.overlay.max_height_px, 240u32), 520u32)
+    ui.Size.new(width, height.to_u64().to_f32())
+}
+
+priv fn window_background(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: solid(BASE_TOP), to: solid(BASE), vertical: true }),
+        bg: paint(BASE),
+    })
+}
+
+/// Keys and typed text reach the root, which routes them by the Face's own focus.
+priv fn route_keys(mut v: ui.View<Msg>, settings: bool, move vertical_move: Option<VerticalMove>) {
+    v.on_input(|move ev| -> ui.Reply<Msg> { key_reply(ev, settings, vertical_move) })
+}
+
+priv fn key_reply(ev: ui.InputEvent, settings: bool, vertical_move: Option<VerticalMove>) -> ui.Reply<Msg> {
+    match ev.kind {
+        .Key { key, repeat } => {
+            if key is .Up | .Down && vertical_move is .Some(m) {
+                let at = vertical(m.text, m.lines, m.caret, key is .Down)
+                return .Send(Msg.Caret { field: m.field.clone(), at, select: ev.mods.shift })
+            }
+            .Send(Msg.Key { key, mods: ev.mods, repeat, settings })
+        },
+        .Text { text } => .Send(Msg.Typed { text: text.clone(), settings }),
+        .Composing { text, .. } => .Send(Msg.Composing { text: text.clone(), settings }),
+        _ => .Pass,
+    }
+}
+
+/// A send button. While it holds focus its keys are routed like the Panel's, so Enter or Space
+/// never presses it: sending from the keyboard always takes two presses.
+priv fn send_button(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, enabled: bool, act: Act) {
+    act_button(mut v, key, label, tone, enabled, act)
+    v.on_input_masked(ui.InputMask.of(.Key).with(.Text).with(.Composing), |move ev| -> ui.Reply<Msg> {
+        key_reply(ev, false, .None)
+    })
+}
+
+/// What Up and Down need in a wrapped editor: the drawn lines.
+priv struct VerticalMove {
+    field: FieldRef
+    text: str
+    caret: u64
+    lines: Vec<Line>
+}
+
+priv fn vertical_move(s: State, mut v: ui.View<Msg>, settings: bool, width: f32) -> Option<VerticalMove> {
+    if s.palette is .Some(_) { return .None }
+    let .Some(field) = typing_into(s, settings) else { return .None }
+    let .Some(e) = editor_of(s, field) else { return .None }
+    if !e.multiline { return .None }
+    let f = font(12.5)
+    let lines = wrap_near(e.text, width, e.caret, |t| v.measure_text(t, f))
+    .Some(VerticalMove { field, text: e.text.clone(), caret: e.caret, lines })
+}
+
+/// Draw the Panel for the latest Update.
+pub fn draw_panel(s: State, mut v: ui.View<Msg>) {
+    let opacity = panel_opacity(s)
+    let background = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.from_rgb(0x0C2332u32, opacity),
+            to: ui.Color.from_rgb(0x080E1Bu32, opacity),
+            vertical: true,
+        }),
+        border: wash(CYAN, 0.42), border_w: 1.0, radius: 16.0,
+    })
+    let move_info = vertical_move(s, mut v, false, editor_width(s))
+    v.stack("root", ui.Box { style: background, w: .Fill, h: .Fill }) { v =>
+        let pad = v.style(ui.Style { pad: insets(13.0, 10.0) })
+        v.col("panel", ui.Box { style: pad, w: .Fill, h: .Fill, gap: 6.0 }) { v =>
+            match s.update {
+                .Some(u) => {
+                    header(s, u, mut v)
+                    banners(s, u, mut v)
+                    match s.screen {
+                        .Home => home(s, u, mut v),
+                        .Live => live(s, u, mut v),
+                        .Search => search_screen(s, u, mut v),
+                        .Help => help(mut v),
+                    }
+                },
+                .None => {
+                    let muted = ink(mut v, MUTED, font(13.0))
+                    v.col("starting", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+                        v.text("text", "Starting…", muted)
+                    }
+                },
+            }
+        }
+        if s.palette is .Some(p) && !p.settings { palette_view(s, p, panel_width(s), mut v) }
+    }
+    route_keys(mut v, false, move move_info)
+}
+
+/// A round, quiet button showing only an icon.
+priv fn icon_button(mut v: ui.View<Msg>, key: str, symbol: str, hex: u32, act: Act) {
+    let style = v.style(ui.Style {
+        bg: wash(WHITE, 0.0),
+        hover_bg: wash(WHITE, 0.10),
+        pressed_bg: wash(WHITE, 0.16),
+        radius: 14.0,
+    })
+    v.col(key, ui.Box { style, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { v =>
+        icon(mut v, "icon", symbol, 15.0, hex)
+    }
+    v.on_click(Msg.Do { act: act.clone(), settings: false })
+}
+
+priv fn dot(mut v: ui.View<Msg>, key: str, size: f32, hex: u32) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { c =>
+        disc(mut c, ui.canvas.Pt.new(size * 0.5, size * 0.5), size * 0.5, solid(hex))
+    }
+}
+
+priv fn act_button(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, enabled: bool, act: Act) {
+    let style = button_style(mut v, tone, enabled)
+    v.button_styled(key, label, style, Msg.Do { act: act.clone(), settings: false })
+}
+
+/// A small rounded label.
+priv fn chip(mut v: ui.View<Msg>, key: str, label: str, hex: u32) {
+    let frame = v.style(ui.Style {
+        bg: wash(hex, 0.14),
+        border: wash(hex, 0.28),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: insets(6.0, 2.0),
+    })
+    v.row(key, ui.Box { style: frame, w: .Hug }) { v =>
+        let style = ink(mut v, hex, strong(9.5))
+        v.text("label", label, style)
+    }
+}
+
+priv fn header(s: State, u: api.Update, mut v: ui.View<Msg>) {
+    v.row("header", ui.Box { gap: 3.0, align: .Center, h: .Fixed { pt: 32.0 } }) { v =>
+        let (status, hex) = status_text(u)
+        halo(mut v, "mark", hex)
+        let paging = s.screen == .Home && u.cards.len() > 1
+        v.col("titles", ui.Box { w: .Fill, gap: 1.0 }) { v =>
+            let title = ink(mut v, TEXT, strong(12.5))
+            v.text("title", if u.settings.monitor_only { "Monitor only" } else { "Triage HUD" }, title)
+            let muted = ink(mut v, SOFT, font(10.5))
+            let width = panel_width(s) - (if paging { 320.0 } else { 220.0 })
+            v.text("status", ellipsize(mut v, status, width, font(10.5)), muted)
+        }
+        if paging {
+            icon_button(mut v, "previous", "chevron.left", SOFT, .StepCard(false))
+            let count = ink(mut v, CYAN, mono(11.0))
+            v.text("count", "${card_index(s, u) + 1}/${u.cards.len()}", count)
+            icon_button(mut v, "next", "chevron.right", SOFT, .StepCard(true))
+        }
+        let active = !u.progress.investigations.is_empty()
+        icon_button(mut v, "search", "magnifyingglass", if s.screen == .Search { TEXT } else { SOFT }, .Show(.Search))
+        icon_button(mut v, "live", "waveform.path.ecg", if active { VIOLET } else if s.screen == .Live { TEXT } else { SOFT }, .Show(if s.screen == .Live { .Home } else { .Live }))
+        let paused = u.health.paused
+        icon_button(mut v, "pause", if paused { "play.fill" } else { "pause.fill" }, if paused { MEDIUM } else { SOFT }, .Send(api.Command.SetPaused(!paused)))
+        icon_button(mut v, "settings", "gearshape", SOFT, .OpenSettings(.General))
+        icon_button(mut v, "hide", "xmark", SOFT, .Hide)
+    }
+}
+
+/// A split ring keeps the status visible against a bright desktop.
+priv fn halo(mut v: ui.View<Msg>, key: str, hex: u32) {
+    v.canvas(key, ui.Size { w: 28.0, h: 28.0 }) { c, _ =>
+        let center = ui.canvas.Pt.new(13.0, 14.0)
+        disc(mut c, center, 10.0, tint(hex, 0.18))
+        for start in [0.20f32, 1.77f32, 3.34f32, 4.91f32] {
+            c.arc(center, 10.0, start, start + 1.17, ui.canvas.StrokeStyle { width: 1.4, ink: solid(hex) })
+        }
+        disc(mut c, center, 3.5, solid(hex))
+    }
+}
+
+/// A filled circle, drawn as a thick arc.
+priv fn disc(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, radius: f32, ink: ui.Color) {
+    c.arc(center, radius * 0.5, 0.0, 6.2832, ui.canvas.StrokeStyle { width: radius, ink })
+}
+
+priv fn banner(mut v: ui.View<Msg>, key: str, hex: u32, symbol: str, message: str, action: Option<(str, Act)>, dismiss: Option<Act>) {
+    let frame = accent_layer(mut v, hex, 10.0, insets(10.0, 8.0))
+    v.row(key, ui.Box { style: frame, gap: 8.0, align: .Center }) { v =>
+        icon(mut v, "icon", symbol, 14.0, hex)
+        let text = ink(mut v, TEXT, font(12.0))
+        v.text_box("message", message, .Fill, .Hug, text)
+        if action is .Some((label, act)) {
+            act_button(mut v, "action", label, .Ghost(hex), true, act.clone())
+        }
+        if dismiss is .Some(act) { icon_button(mut v, "dismiss", "xmark", MUTED, act.clone()) }
+    }
+}
+
+priv fn banners(s: State, u: api.Update, mut v: ui.View<Msg>) {
+    if u.settings_error is .Some(error) {
+        banner(mut v, "settings-error", HIGH, "exclamationmark.triangle", "config.toml could not be read, so defaults are in use and it will not be overwritten. $error", .Some(("Settings", .OpenSettings(.General))), .None)
+    } else if !u.settings.is_monitoring_ready() {
+        banner(mut v, "setup", MEDIUM, "person.fill", "Set your work email in Settings to start monitoring", .Some(("Open", .OpenSettings(.General))), .None)
+    }
+    if u.health.copilot_auth.error_hint is .Some(_) && !u.health.copilot_auth.authenticated {
+        banner(mut v, "sign-in", MEDIUM, "person.fill", "Copilot needs attention", .Some(("Connections", .OpenSettings(.Connections))), .None)
+    }
+    if u.health.last_error is .Some(error) {
+        banner(mut v, "problem", HIGH, "exclamationmark.triangle", error, .None, .None)
+    }
+    if u.health.presentation_state != domain.PresentationState.Available {
+        banner(mut v, "presenting", MEDIUM, "eye", "You are presenting or focusing, so Cards are waiting quietly.", .None, .None)
+    }
+    if s.refused_note is .Some(note) {
+        banner(mut v, "unsaved", HIGH, "exclamationmark.triangle", note, .None, .Some(.DismissRefusal))
+    }
+    if s.notice_shown && u.notice is .Some(n) && n.code != "SETTINGS_SAVED" && n.code != "STYLE_SAVED" {
+        banner(mut v, "notice", LOW, "info.circle", n.message, .None, .Some(.DismissNotice))
+    }
+    if s.report_shown && s.report is .Some(report) && s.screen == .Home { report_banner(s, report, mut v) }
+}
+
+/// What happened to each Action of the last send.
+priv fn report_banner(s: State, report: domain.ExecutionReport, mut v: ui.View<Msg>) {
+    let failed = 0u64
+    for r in report.results {
+        if r.status != .Sent { failed += 1 }
+    }
+    let hex = if failed == 0 { OK } else { MEDIUM }
+    let frame = accent_layer(mut v, hex, 10.0, insets(10.0, 8.0))
+    v.col("report", ui.Box { style: frame, gap: 4.0 }) { v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { v =>
+            icon(mut v, "icon", if failed == 0 { "checkmark.circle.fill" } else { "exclamationmark.triangle" }, 14.0, hex)
+            let title = ink(mut v, TEXT, strong(12.0))
+            let sent = report.results.len() - failed
+            let heading = if failed == 0 { "Sent $sent" } else { "Sent $sent, $failed not sent" }
+            v.text_box("title", heading, .Fill, .Hug, title)
+            icon_button(mut v, "dismiss", "xmark", MUTED, .DismissReport)
+        }
+        for i in 0..report.results.len() {
+            let r = report.results[i].clone()
+            let name = label_for(s, r.action_id)
+            let (mark, tone, detail) = match r.status {
+                .Sent => ("✓", OK, ""),
+                .Unconfirmed => ("?", MEDIUM, "It may have been posted anyway, so check before retrying."),
+                .Held => ("‖", MEDIUM, "Paused: an ADO action on this card failed, so nothing was said about it."),
+                .Failed => ("✕", HIGH, r.error_message ?? "Failed"),
+                _ => ("…", MUTED, r.error_message ?? ""),
+            }
+            let line = if detail.len == 0 { "$mark  $name" } else { "$mark  $name — $detail" }
+            let style = ink(mut v, tone, font(11.5))
+            v.row_ix(i, ui.Box {}) { v => v.text_box("line", line, .Fill, .Hug, style) }
+        }
+        if report.paused_comms_due_to_ado_failure {
+            let style = ink(mut v, MEDIUM, font(11.0))
+            v.text_box("paused", "Replies were held back because an Azure DevOps action failed.", .Fill, .Hug, style)
+        }
+    }
+}
+
+priv fn label_for(s: State, action_id: str) -> str {
+    for l in s.labels {
+        if l.action_id == action_id { return l.text.clone() }
+    }
+    if s.update is .Some(u) {
+        for card in u.cards {
+            for l in action_labels(card) {
+                if l.action_id == action_id { return l.text.clone() }
+            }
+        }
+    }
+    "Action"
+}
+
+priv fn help(mut v: ui.View<Msg>) {
+    let keys: [(str, str); 16] = [
+        ("Ctrl+K", "Command palette"),
+        ("j / k · Alt+←→", "Next or previous card"),
+        ("↑ ↓ · Tab · [ ]", "Move between actions"),
+        ("Space", "Include or leave out an action"),
+        ("Enter · e", "Edit the draft"),
+        ("Ctrl+Enter ×2", "Approve and send"),
+        ("r / R", "Shorter · more technical"),
+        ("c / o", "Copy · open the original"),
+        ("i / t", "Original message · trace"),
+        ("s / d", "Snooze 15 min · dismiss"),
+        ("m / M", "Mute thread · mute sender"),
+        ("/ · Ctrl+F", "Search history"),
+        ("v", "Live investigations"),
+        ("p / g", "Pause · check now"),
+        (",", "Settings"),
+        ("Esc", "Step back, then hide"),
+    ]
+    let frame = layer(mut v, 0.04, 0.08, 12.0, insets(16.0, 14.0))
+    v.scroll("help", ui.Box { h: .Fill }) { v =>
+        v.col("sheet", ui.Box { style: frame, gap: 7.0 }) { v =>
+            let title = ink(mut v, TEXT, strong(13.0))
+            v.text("title", "Keyboard", title)
+            for i in 0..16 {
+                let (key, what) = keys[i]
+                v.row_ix(i, ui.Box { gap: 10.0, align: .Center }) { v =>
+                    let k = ink(mut v, SOFT, mono(11.0))
+                    v.text_box("key", key, .Fixed { pt: 140.0 }, .Hug, k)
+                    let w = ink(mut v, MUTED, font(12.0))
+                    v.text_box("what", what, .Fill, .Hug, w)
+                }
+            }
+        }
+    }
+}
+
+priv fn palette_view(s: State, p: Palette, width: f32, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: wash(0x05060Au32, 0.62), pad: insets(24.0, 24.0), radius: 16.0, overlay: true, blocks_input: true })
+    v.col("palette", ui.Box { style: shade, w: .Fill, h: .Fill, align: .Center }) { v =>
+        let sheet = v.style(ui.Style {
+            bg: paint(SURFACE_HI),
+            border: wash(WHITE, 0.14),
+            border_w: 1.0,
+            radius: 14.0,
+            pad: insets(8.0, 8.0),
+            shadow_blur: 30.0,
+            shadow_dy: 12.0,
+            shadow_alpha: 0.5,
+        })
+        let inner = std.f32.min(width - 48.0, 520.0)
+        v.col("sheet", ui.Box { style: sheet, w: .Fixed { pt: inner }, gap: 4.0 }) { v =>
+            let look = EditorLook { accent: LOW, focused: true, placeholder: "Type a command…", size: 13.0 }
+            editor_box(mut v, "query", .PaletteField, p.query, inner - 40.0, look, s.dragging)
+            let items = matching(s)
+            if items.is_empty() {
+                let none = ink(mut v, MUTED, font(12.0))
+                v.text("none", "No matching command", none)
+            }
+            let shown: u64 = if p.settings { 9 } else { ((s.panel_size().h - 140.0) / 34.0).to_u64() }
+            let first = if p.ix >= shown { p.ix - shown + 1 } else { 0 }
+            let last = std.num.min(first + shown, items.len())
+            for i in first..last {
+                let item = items[i].clone()
+                let on = i == p.ix
+                let row = v.style(ui.Style {
+                    bg: wash(LOW, if on { 0.18 } else { 0.0 }),
+                    hover_bg: wash(WHITE, 0.08),
+                    radius: 8.0,
+                    pad: insets(10.0, 6.0),
+                })
+                v.row_ix(i, ui.Box { style: row, gap: 8.0, align: .Center }) { v =>
+                    let label = ink(mut v, if on { TEXT } else { SOFT }, font(12.5))
+                    v.text_box("label", item.label, .Fill, .Hug, label)
+                    if item.hint.len > 0 {
+                        let hint = ink(mut v, FAINT, mono(10.5))
+                        v.text("hint", item.hint, hint)
+                    }
+                }
+                v.on_click(Msg.Do { act: .Run(i), settings: p.settings })
+            }
+            let foot = ink(mut v, FAINT, font(10.5))
+            v.text("foot", "${items.len()} commands · ↑↓ choose · Enter run · Esc close", foot)
+        }
+    }
+}

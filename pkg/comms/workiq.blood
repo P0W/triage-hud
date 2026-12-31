@@ -1,0 +1,563 @@
+namespace comms;
+
+// Work IQ: reads go through `fetch` with Graph-style relative paths, writes through `do_action`.
+// It cannot post inside a Teams thread, so those replies go through `ports.TeamsThreads`.
+
+const MAX_CHAT_PAGES: u64 = 10
+const MAX_LATER_MESSAGE_PAGES: u64 = 9
+const REPLY_CHECK_MESSAGES: u64 = 50
+const MAIL_PER_PAGE: u64 = 25
+const CHAT_MESSAGES_PER_PAGE: u64 = 50
+const MAX_THREAD_PAGES: u64 = 10
+const MAX_THREAD_CHARS: u64 = 60000
+const MAX_THREAD_MESSAGE_CHARS: u64 = 4000
+/// Each chat needs two URLs (messages and members), so this keeps a fetch at 12 URLs.
+const CHATS_PER_FETCH: u64 = 6
+const MAX_ORG_DEPTH: u32 = 6
+const MAX_ORG_MEMBERS: u64 = 2000
+const MAX_REPORT_PAGES: u64 = 20
+/// Opened when Work IQ made the draft without saying where.
+const DRAFTS_LINK: str = "https://outlook.office.com/mail/drafts"
+const OUTLOOK_FIELDS: str = "id,conversationId,from,replyTo,toRecipients,ccRecipients,subject,body,bodyPreview,receivedDateTime,webLink,internetMessageHeaders"
+
+/// One URL's outcome inside a `fetch` batch.
+enum Entity {
+    Data(std.json.Value),
+    Failed { status: Option<u64>, detail: str },
+}
+
+/// Retrying will not help, so the entity can be skipped without losing messages.
+priv fn is_permanent(status: Option<u64>) -> bool {
+    status is .Some(s) && s >= 400 && s < 500 && s != 408 && s != 429
+}
+
+priv fn parse_entity(result: std.json.Value) -> Entity {
+    let status = number_at(result, "statusCode")
+    let failed = present(result, "error") || (status is .Some(s) && s >= 400)
+    if !failed && present(result, "data") && json_at(result, "data") is .Some(data) { return .Data(data.clone()) }
+    let detail: str = if present(result, "error") && json_at(result, "error") is .Some(error) {
+        error.encode()
+    } else if status is .Some(s) {
+        "Work IQ returned no data (status ${s})"
+    } else {
+        "Work IQ returned no data"
+    }
+    .Failed { status, detail }
+}
+
+priv fn url_list(urls: Vec<str>) -> str {
+    let out = "{\"entityUrls\":["
+    for i in 0..urls.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(urls[i]))
+    }
+    out.push("]}")
+    out
+}
+
+/// Work IQ reports failures per URL and only sets `isError` when every URL failed, so each
+/// result is inspected.
+priv fn fetch_entities(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, urls: Vec<str>) -> Vec<Entity>
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let tool = tool_name(settings_of(state), "workiq_fetch", "fetch")
+    let payload: std.json.Value = try { tool_payload(call_read(state, tool, url_list(urls), .None)?) } catch {
+        domain.AppError.McpToolError { server, detail } => {
+            let payload = tool_payload(detail)
+            if !present(payload, "results") { fail domain.AppError.McpToolError { server: server.clone(), detail: bounded(detail) } }
+            payload
+        },
+        e => fail e,
+    }
+    let results = list_at(payload, "results")
+    if results.len() != urls.len() {
+        fail tool_error(state, "Unexpected Work IQ fetch response: expected one result per URL")
+    }
+    let out: Vec<Entity> = []
+    for r in results { out.push(parse_entity(r)) }
+    out
+}
+
+priv fn tool_error(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, detail: str) -> domain.AppError {
+    domain.AppError.McpToolError { server: server_key_of(state), detail: bounded(detail) }
+}
+
+priv fn fetch_entity(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, url: str) -> std.json.Value
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let urls: Vec<str> = [url.clone()]
+    let entities = fetch_entities(state, urls)?
+    match entities[0] {
+        .Data(data) => data.clone(),
+        .Failed { detail, .. } => fail tool_error(state, detail),
+    }
+}
+
+/// Graph `$filter` rejects a `+00:00` offset, because `+` decodes to a space.
+fn graph_timestamp(ts: std.time.Timestamp) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: ts.ns - ts.ns % 1000000000 })
+}
+
+/// Graph rejects `$orderby` unless the sorted property also leads the `$filter`.
+priv fn outlook_conversation_url(conversation_id: str, limit: u64) -> str {
+    let id = std.text.replace(conversation_id, "'", "''")
+    "/me/messages?$$filter=receivedDateTime ge 1900-01-01T00:00:00Z and conversationId eq '${id}'&$$top=${limit}&$$orderby=receivedDateTime desc"
+}
+
+fn workiq_poll_outlook(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, since: std.time.Timestamp, max_items: u64, include_read: bool) -> Vec<domain.Message>
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let unread = if include_read { "" } else { " and isRead eq false" }
+    let url = "/me/mailFolders/inbox/messages?$$filter=receivedDateTime gt ${graph_timestamp(since)}${unread}&$$top=${max_items}&$$orderby=receivedDateTime asc&$$select=${OUTLOOK_FIELDS}"
+    parse_outlook_items(fetch_entity(state, url)?, since)
+}
+
+/// Work IQ only accepts relative paths, but Graph paging links are absolute.
+fn relative_graph_url(link: str) -> str {
+    let versions: Vec<str> = ["/v1.0/", "/beta/"]
+    for version in versions {
+        if find_in(link, version) is .Some(i) { return "/${link[i + version.len()..link.len()]}" }
+    }
+    link.clone()
+}
+
+priv fn next_page_url(page: std.json.Value) -> Option<str> {
+    let .Some(link) = text_at(page, "@odata.nextLink") else { return .None }
+    .Some(relative_graph_url(link))
+}
+
+priv struct ActiveChat {
+    chat: std.json.Value
+    /// Read messages newer than this.
+    since: std.time.Timestamp
+}
+
+/// Chats whose latest message is newer than `since`, and those still unread since
+/// `unread_since`, most recent first. Graph has no delegated "all my messages" endpoint.
+priv fn list_active_chats(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, since: std.time.Timestamp, unread_since: std.time.Timestamp) -> Vec<ActiveChat>
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let url = "/me/chats?$$top=50&$$expand=lastMessagePreview&$$orderby=lastMessagePreview/createdDateTime desc"
+    let active: Vec<ActiveChat> = []
+    for _ in 0..MAX_CHAT_PAGES {
+        let page = fetch_entity(state, url)?
+        for chat in list_at(page, "value") {
+            // Chats without a preview have no messages.
+            let .Some(last) = parse_time(text_at(chat, "lastMessagePreview/createdDateTime") ?? "") else { continue }
+            if last.ns <= since.ns && last.ns <= unread_since.ns { return active }
+            let read = match text_at(chat, "viewpoint/lastMessageReadDateTime") {
+                // A chat never opened has a time in the year 1, too early to parse.
+                .Some(at) => parse_time(at) ?? std.time.Timestamp { ns: 0 },
+                // Nothing is known to be unread.
+                .None => last,
+            }
+            let start = std.num.min(since.ns, std.num.max(read.ns, unread_since.ns))
+            if last.ns > start && text_at(chat, "id") is .Some(_) {
+                active.push(ActiveChat { chat: chat.clone(), since: std.time.Timestamp { ns: start } })
+            }
+        }
+        let .Some(next) = next_page_url(page) else { return active }
+        url = next.clone()
+    }
+    active
+}
+
+/// A busy chat's further pages, up to the limit; older messages are skipped.
+priv fn later_pages(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, first: std.json.Value) -> Vec<std.json.Value>
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let pages: Vec<std.json.Value> = []
+    let next = next_page_url(first)
+    while next is .Some(url) && pages.len() < MAX_LATER_MESSAGE_PAGES {
+        let urls: Vec<str> = [url.clone()]
+        let entities = fetch_entities(state, urls)?
+        match entities[0] {
+            .Data(page) => {
+                next = next_page_url(page)
+                pages.push(page.clone())
+            },
+            .Failed { status, detail } => {
+                if !is_permanent(status) { fail tool_error(state, detail) }
+                break
+            },
+        }
+    }
+    pages
+}
+
+fn workiq_poll_teams(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, since: std.time.Timestamp, unread_since: std.time.Timestamp, max_items: u64) -> Vec<domain.Message>
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let per_chat: u64 = if max_items < 1 { 1 } else if max_items > 50 { 50 } else { max_items }
+    let chats = list_active_chats(state, since, unread_since)?
+
+    let out: Vec<domain.Message> = []
+    let start: u64 = 0
+    while start < chats.len() {
+        let end = if start + CHATS_PER_FETCH < chats.len() { start + CHATS_PER_FETCH } else { chats.len() }
+        let urls: Vec<str> = []
+        for i in start..end {
+            let id = text_at(chats[i].chat, "id") ?? ""
+            urls.push("/chats/${id}/messages?$$top=${per_chat}&$$filter=lastModifiedDateTime gt ${graph_timestamp(chats[i].since)}&$$orderby=lastModifiedDateTime desc")
+            urls.push("/chats/${id}/members")
+        }
+        let results = fetch_entities(state, urls)?
+        for i in start..end {
+            let at = (i - start) * 2
+            read_chat(state, chats[i].chat, results[at], results[at + 1], chats[i].since, mut out)?
+        }
+        start = end
+    }
+    out.sort_by { a, b => a.received_at.ns.cmp(b.received_at.ns) }
+    out
+}
+
+priv fn read_chat(
+    state: view std.sync.Shared<std.sync.Mutex<ClientState>>,
+    chat: std.json.Value,
+    messages: Entity,
+    members: Entity,
+    since: std.time.Timestamp,
+    mut out: Vec<domain.Message>,
+)
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let failures: Vec<Entity> = [messages.clone(), members.clone()]
+    for f in failures {
+        // One unreadable chat must not stop the others.
+        if f is .Failed { status, .. } && is_permanent(status) { return }
+    }
+    // Failing the poll keeps the watermark in place so nothing is lost.
+    for f in failures {
+        if f is .Failed { detail, .. } { fail tool_error(state, detail) }
+    }
+    let .Data(page) = messages else { return }
+    let .Data(people) = members else { return }
+    let emails = member_emails(people)
+    for m in parse_chat_messages(chat, page, emails, since) { out.push(m.clone()) }
+    for later in later_pages(state, page)? {
+        for m in parse_chat_messages(chat, later, emails, since) { out.push(m.clone()) }
+    }
+}
+
+priv fn body_text(item: std.json.Value) -> Option<str> {
+    let preview = text_at(item, "bodyPreview")
+    if preview is .Some(_) { return preview }
+    text_at(item, "body/content")
+}
+
+priv fn item_time(item: std.json.Value) -> str {
+    text_at(item, "receivedDateTime") ?? text_at(item, "createdDateTime") ?? ""
+}
+
+/// System events and deleted posts are not part of the conversation.
+priv fn is_conversation_item(item: std.json.Value) -> bool {
+    let system = text_at(item, "messageType") is .Some(kind) && kind != "message"
+    !system && !present(item, "deletedDateTime")
+}
+
+priv struct Line {
+    at: i64
+    text: str
+}
+
+/// The latest `limit` messages of a Conversation, oldest first. Fewer when the Conversation is
+/// shorter or its text reaches `MAX_THREAD_CHARS`.
+fn workiq_thread_context(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, source: domain.Source, conversation_id: str, limit: u64) -> Vec<str>
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let url: str = match source {
+        // `uniqueBody` leaves out the quoted history; `bodyPreview` stops after 255 characters.
+        .Outlook => "${outlook_conversation_url(conversation_id, std.num.min(limit, MAIL_PER_PAGE))}&$$select=from,receivedDateTime,isDraft,uniqueBody,bodyPreview",
+        .Teams => "/chats/${conversation_id}/messages?$$top=${std.num.min(limit, CHAT_MESSAGES_PER_PAGE)}",
+    }
+    let page = fetch_entity(state, url)?
+    let lines: Vec<Line> = []
+    let chars: u64 = 0
+    let out: Vec<str> = []
+    for _ in 0..MAX_THREAD_PAGES {
+        for item in list_at(page, "value") {
+            if lines.len() >= limit || chars >= MAX_THREAD_CHARS { break }
+            if json_at(item, "isDraft") is .Some(draft) && draft.as_bool() == .Some(true) { continue }
+            if !is_conversation_item(item) { continue }
+            let sender = text_at(item, "from/emailAddress/name") ?? text_at(item, "from/user/displayName")
+                ?? text_at(item, "sender/name") ?? "Unknown"
+            let body = strip_basic_html(text_at(item, "uniqueBody/content") ?? body_text(item) ?? "")
+            if body.len() == 0 { continue }
+            let ts = item_time(item)
+            let at: i64 = match parse_time(ts) {
+                .Some(t) => t.ns,
+                .None => 0,
+            }
+            let text = "[${ts}] ${sender}: ${domain.truncate_chars(body, MAX_THREAD_MESSAGE_CHARS)}"
+            chars += text.len()
+            lines.push(Line { at, text })
+        }
+        if lines.len() >= limit || chars >= MAX_THREAD_CHARS { break }
+        let .Some(next) = next_page_url(page) else { break }
+        // Part of the Conversation is better than none, as long as the reader knows it is a part.
+        page = try { fetch_entity(state, next)? } catch {
+            e => {
+                out.push("(Older messages could not be read: ${e.code()})")
+                break
+            },
+        }
+    }
+    lines.sort_by { a, b => a.at.cmp(b.at) }
+    for l in lines { out.push(l.text.clone()) }
+    out
+}
+
+/// Whether messages newer than `since` may exist beyond this newest-first page.
+priv fn may_have_more_since(page: std.json.Value, since: std.time.Timestamp) -> bool {
+    let items = list_at(page, "value")
+    if items.is_empty() { return false }
+    if items.len() < REPLY_CHECK_MESSAGES && next_page_url(page) is .None { return false }
+    let last = items[items.len() - 1].clone()
+    // Mail is sorted by arrival, but chat messages by last change.
+    let sorted_by = text_at(last, "receivedDateTime") ?? text_at(last, "lastModifiedDateTime")
+        ?? text_at(last, "createdDateTime") ?? ""
+    match parse_time(sorted_by) {
+        .Some(t) => t.ns > since.ns,
+        .None => true,
+    }
+}
+
+/// Whether the user wrote in the Conversation after `since`, to prevent a double reply.
+fn workiq_check_stale(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, source: domain.Source, conversation_id: str, user_email: str, since: std.time.Timestamp) -> domain.StaleCheck
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let me = user_email.trim().clone()
+    if me.len() == 0 {
+        fail domain.AppError.Config("your email is not set in Settings, so your own replies cannot be recognized")
+    }
+    let data = parse_json("null") ?? std.json.Value.from_u64(0)
+    let emails: Vec<domain.NameValue> = []
+    match source {
+        .Outlook => data = fetch_entity(state, outlook_conversation_url(conversation_id, REPLY_CHECK_MESSAGES))?,
+        .Teams => {
+            let urls: Vec<str> = [
+                "/chats/${conversation_id}/messages?$$top=${REPLY_CHECK_MESSAGES}",
+                "/chats/${conversation_id}/members",
+            ]
+            let results = fetch_entities(state, urls)?
+            match results[1] {
+                .Data(members) => emails = member_emails(members),
+                .Failed { detail, .. } => fail tool_error(state, detail),
+            }
+            match results[0] {
+                .Data(messages) => data = messages.clone(),
+                .Failed { detail, .. } => fail tool_error(state, detail),
+            }
+        },
+    }
+
+    for item in list_at(data, "value") {
+        if json_at(item, "isDraft") is .Some(draft) && draft.as_bool() == .Some(true) { continue }
+        if !is_conversation_item(item) { continue }
+        let from_chat: str = match text_at(item, "from/user/id") {
+            .Some(id) => email_of(emails, id) ?? "",
+            .None => "",
+        }
+        let sender = text_at(item, "from/emailAddress/address") ?? from_chat
+        let .Some(at) = parse_time(item_time(item)) else { continue }
+        if at.ns <= since.ns || !std.text.eq_ignore_ascii_case(sender, me) { continue }
+        let snippet: Option<str> = match body_text(item) {
+            .Some(body) => .Some(strip_basic_html(body)),
+            .None => .None,
+        }
+        return domain.StaleCheck { is_stale: true, check_error: .None, latest_user_reply_snippet: snippet, replied_at: .Some(at) }
+    }
+
+    if may_have_more_since(data, since) {
+        fail tool_error(state, "the conversation has too many new messages to check them all")
+    }
+    domain.StaleCheck { is_stale: false, check_error: .None, latest_user_reply_snippet: .None, replied_at: .None }
+}
+
+priv fn known(members: Vec<domain.OrgMember>, email: str) -> bool {
+    for m in members {
+        if m.email == email { return true }
+    }
+    false
+}
+
+/// Direct and indirect reports of the leader, breadth first. `complete` is false when a limit
+/// cut the walk short or a lookup below the leader failed.
+fn workiq_org_hierarchy(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, leader_email: str, leader_name: str) -> domain.OrgHierarchy
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let leader = std.text.ascii_lower_str(leader_email.trim().clone())
+    let name = if leader_name.len() == 0 { leader.clone() } else { leader_name.clone() }
+    let members: Vec<domain.OrgMember> = []
+    members.push(domain.OrgMember { email: leader, name, manager_email: .None, depth: 0 })
+    let complete = true
+    let next: u64 = 0
+    while next < members.len() {
+        let manager = members[next].clone()
+        next += 1
+        // Breadth first, so every later member is just as deep.
+        if manager.depth >= MAX_ORG_DEPTH || members.len() >= MAX_ORG_MEMBERS {
+            complete = false
+            break
+        }
+        let read: Result<bool, domain.AppError> = try {
+            .Ok(add_reports(state, manager, mut members)?)
+        } catch {
+            e => .Err(e),
+        }
+        match read {
+            .Ok(all) => if !all { complete = false },
+            .Err(e) => {
+                // Without the leader's reports the result would wrongly be an org of one.
+                if manager.depth == 0 { fail e.clone() }
+                complete = false
+            },
+        }
+    }
+    domain.OrgHierarchy { members, complete }
+}
+
+/// Adds `manager`'s direct reports; false when some were left out.
+priv fn add_reports(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, manager: domain.OrgMember, mut members: Vec<domain.OrgMember>) -> bool
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let url = "/users/${manager.email}/directReports?$$select=displayName,mail,userPrincipalName"
+    for _ in 0..MAX_REPORT_PAGES {
+        let page = fetch_entity(state, url)?
+        for person in list_at(page, "value") {
+            let address = text_at(person, "mail") ?? text_at(person, "userPrincipalName") ?? ""
+            let email = std.text.ascii_lower_str(address.trim().clone())
+            if email.len() == 0 || known(members, email) { continue }
+            if members.len() >= MAX_ORG_MEMBERS { return false }
+            members.push(domain.OrgMember {
+                email: email.clone(),
+                name: text_at(person, "displayName") ?? email.clone(),
+                manager_email: .Some(manager.email.clone()),
+                depth: manager.depth + 1,
+            })
+        }
+        let .Some(next) = next_page_url(page) else { return true }
+        url = next.clone()
+    }
+    false
+}
+
+/// The signed-in user.
+fn workiq_profile(state: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> domain.UserSettings
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let me = fetch_entity(state, "/me?$$select=displayName,mail,userPrincipalName")?
+    let sign_in = std.text.ascii_lower_str((text_at(me, "userPrincipalName") ?? "").trim().clone())
+    let email = std.text.ascii_lower_str((text_at(me, "mail") ?? sign_in).trim().clone())
+    let aliases: Vec<str> = []
+    if !sign_in.is_empty() && sign_in != email { aliases.push(sign_in) }
+    domain.UserSettings { display_name: (text_at(me, "displayName") ?? "").trim().clone(), email, aliases }
+}
+
+/// Approved write: one action on `path`. Returns the tool result.
+priv fn act_on(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, path: str, body_json: str) -> str
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let tool = tool_name(settings_of(state), "workiq_do_action", "do_action")
+    call_write(state, tool, "{\"actionUrl\":${std.json.encode(path)},\"jsonBody\":${body_json}}")?
+}
+
+/// Approved write: replies to an Outlook message.
+fn workiq_send_outlook_reply(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, message_id: str, reply_all: bool, body: str, caption: str) -> str
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let suffix = if reply_all { "replyAll" } else { "reply" }
+    let result = act_on(state, "/me/messages/${message_id}/${suffix}", "{\"comment\":${std.json.encode(domain.with_caption(body, caption))}}")?
+    // Graph accepts replies without returning the sent message, so an id is not guaranteed.
+    written_id(server_key_of(state), result)? ?? "outlook-reply-${message_id}"
+}
+
+/// Approved write: leaves the reply unsent in Drafts and returns the link that opens it.
+fn workiq_draft_outlook_reply(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, message_id: str, reply_all: bool, body: str, caption: str) -> str
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let suffix = if reply_all { "createReplyAll" } else { "createReply" }
+    let result = act_on(state, "/me/messages/${message_id}/${suffix}", "{\"comment\":${std.json.encode(domain.with_caption(body, caption))}}")?
+    let _ = written_id(server_key_of(state), result)?
+    let made = write_result(result)
+    text_at(made, "data/webLink") ?? text_at(made, "webLink") ?? DRAFTS_LINK
+}
+
+priv fn new_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    try { std.Uuid.v7()?.text() } catch { std.os.Errno { .. } => "${std.sys.Clock.now()}" }
+}
+
+/// Approved write: answers one message, in its thread where the chat has them and quoting it
+/// where not.
+fn workiq_send_teams_reply(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, chat_id: str, message_id: str, thread_root_id: Option<str>, body: str, caption: str) -> str
+    needs { ports.McpTransport, ports.TeamsThreads, std.sys.Random, std.sys.Clock }
+    fails { domain.AppError }
+{
+    let html = reply_html(body, caption)
+    if !domain.is_direct_chat(chat_id) {
+        let service = state.with_mutex(|mut s: ClientState| -> str { s.teams_api_url.clone() })
+        // Quoting instead could put the reply outside the thread it answers.
+        if service.is_empty() {
+            fail domain.AppError.Config("to reply in group chats, set Teams chat service under Connections")
+        }
+        if ports.TeamsThreads.reply(service, chat_id, message_id, thread_root_id, html)? is .Some(id) { return id.clone() }
+    }
+    let quoted = "{\"messageIds\":[${std.json.encode(message_id)}],\"replyMessage\":{\"body\":{\"contentType\":\"html\",\"content\":${std.json.encode(html)}}}}"
+    let result = act_on(state, "/chats/${chat_id}/messages/replyWithQuote", quoted)?
+    match written_id(server_key_of(state), result)? {
+        .Some(id) => id.clone(),
+        .None => "teams-msg-${new_id()}",
+    }
+}
+
+/// Work IQ over `ports.McpTransport`.
+pub layer WorkIq.Mcp(move env: std.sys.EnvMap): ports.WorkIq needs { ports.McpTransport, ports.TeamsThreads, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<ClientState>> = new_client(.WorkIq)
+    defer release_client(move state)
+
+    fn configure(settings: domain.Settings) -> () fails { domain.AppError } { configure_from_environment(state, env, settings)? }
+    fn poll_outlook(since: std.time.Timestamp, max_items: u64, include_read: bool) -> Vec<domain.Message> fails { domain.AppError } {
+        workiq_poll_outlook(state, since, max_items, include_read)?
+    }
+    fn poll_teams(since: std.time.Timestamp, unread_since: std.time.Timestamp, max_items: u64) -> Vec<domain.Message> fails { domain.AppError } {
+        workiq_poll_teams(state, since, unread_since, max_items)?
+    }
+    fn thread_context(source: domain.Source, conversation_id: str, limit: u64) -> Vec<str> fails { domain.AppError } {
+        workiq_thread_context(state, source, conversation_id, limit)?
+    }
+    fn check_stale(source: domain.Source, conversation_id: str, user_email: str, since: std.time.Timestamp) -> domain.StaleCheck fails { domain.AppError } {
+        workiq_check_stale(state, source, conversation_id, user_email, since)?
+    }
+    fn org_hierarchy(leader_email: str, leader_name: str) -> domain.OrgHierarchy fails { domain.AppError } {
+        workiq_org_hierarchy(state, leader_email, leader_name)?
+    }
+    fn profile() -> domain.UserSettings fails { domain.AppError } { workiq_profile(state)? }
+    fn send_outlook_reply(message_id: str, reply_all: bool, body: str, caption: str) -> str fails { domain.AppError } {
+        workiq_send_outlook_reply(state, message_id, reply_all, body, caption)?
+    }
+    fn send_teams_reply(chat_id: str, message_id: str, thread_root_id: Option<str>, body: str, caption: str) -> str fails { domain.AppError } {
+        workiq_send_teams_reply(state, chat_id, message_id, thread_root_id, body, caption)?
+    }
+    fn draft_outlook_reply(message_id: str, reply_all: bool, body: str, caption: str) -> str fails { domain.AppError } {
+        workiq_draft_outlook_reply(state, message_id, reply_all, body, caption)?
+    }
+    fn health() -> domain.McpServerHealth { health_of(state) }
+    fn probe() -> domain.McpServerHealth { probe_client(state) }
+    fn read_attachment() -> Option<domain.McpAttachment> { attachment_of(state) }
+}

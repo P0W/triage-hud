@@ -1,0 +1,305 @@
+namespace brain;
+
+// The JSON the models read and write: camelCase keys and snake_case names, apart from the
+// domain types' own layout.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ScopeWire {
+    enabled: bool
+    organization: str
+    projects: Vec<str>
+    area_paths: Vec<str>
+    default_repos: Vec<str>
+    org_leader_name: str
+    org_leader_email: str
+    out_of_scope_bug_policy: str
+    org_hierarchy_cache_hours: u64
+}
+
+fn scope_json(s: domain.AdoScopeSettings) -> str {
+    std.json.encode_pretty(ScopeWire {
+        enabled: s.enabled,
+        organization: s.organization.clone(),
+        projects: s.projects.clone(),
+        area_paths: s.area_paths.clone(),
+        default_repos: s.default_repos.clone(),
+        org_leader_name: s.org_leader_name.clone(),
+        org_leader_email: s.org_leader_email.clone(),
+        out_of_scope_bug_policy: s.out_of_scope_bug_policy.name().clone(),
+        org_hierarchy_cache_hours: s.org_hierarchy_cache_hours,
+    })
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+enum UrgencyWire { Low, Medium, High }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+enum IntentWire { CodeSearch, PrReview, PipelineFailure, WorkItemLookup, StateCheck, GeneralCommsOnly }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct RefsWire {
+    pr_ids: Vec<u64> = []
+    work_item_ids: Vec<u64> = []
+    pipeline_run_ids: Vec<u64> = []
+    search_terms: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct TriageWire {
+    directly_addressed: bool
+    requires_action: bool
+    urgency: UrgencyWire
+    ado_intents: Vec<IntentWire> = []
+    extracted_refs: RefsWire = RefsWire {}
+    reason: str
+    ask: str = ""
+    suggested_reply: Option<str>
+    suggested_task: Option<str>
+    needs_more_context: bool = false
+}
+
+fn urgency_wire(u: domain.Urgency) -> UrgencyWire {
+    match u { .Low => .Low, .Medium => .Medium, .High => .High }
+}
+
+fn intent_wire(i: domain.AdoIntent) -> IntentWire {
+    match i {
+        .CodeSearch => .CodeSearch,
+        .PrReview => .PrReview,
+        .PipelineFailure => .PipelineFailure,
+        .WorkItemLookup => .WorkItemLookup,
+        .StateCheck => .StateCheck,
+        .GeneralCommsOnly => .GeneralCommsOnly,
+    }
+}
+
+fn triage_json(t: domain.TriageDecision) -> str {
+    let intents: Vec<IntentWire> = []
+    for i in t.ado_intents { intents.push(intent_wire(i)) }
+    std.json.encode_pretty(TriageWire {
+        directly_addressed: t.directly_addressed,
+        requires_action: t.requires_action,
+        urgency: urgency_wire(t.urgency),
+        ado_intents: intents,
+        extracted_refs: RefsWire {
+            pr_ids: t.extracted_refs.pr_ids.clone(),
+            work_item_ids: t.extracted_refs.work_item_ids.clone(),
+            pipeline_run_ids: t.extracted_refs.pipeline_run_ids.clone(),
+            search_terms: t.extracted_refs.search_terms.clone(),
+        },
+        reason: t.reason.clone(),
+        ask: t.ask.clone(),
+        suggested_reply: t.suggested_reply.clone(),
+        suggested_task: t.suggested_task.clone(),
+        needs_more_context: t.needs_more_context,
+    })
+}
+
+@derive(std.Json)
+struct EvidenceWire {
+    kind: str
+    label: str
+    url: str
+    snippet: Option<str>
+}
+
+fn evidence_wire(evidence: Vec<domain.Evidence>) -> Vec<EvidenceWire> {
+    let out: Vec<EvidenceWire> = []
+    for e in evidence {
+        out.push(EvidenceWire { kind: e.kind.name(), label: e.label.clone(), url: e.url.clone(), snippet: e.snippet.clone() })
+    }
+    out
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ScopeVerdictWire {
+    work_item_id: u64
+    area_path: str
+    assigned_to_email: Option<str>
+    in_scope: bool
+    area_match: bool
+    assignee_in_org: bool
+    reason: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ReportWire {
+    task_id: str
+    role: str
+    model_used: str
+    status: str
+    findings: Vec<str>
+    raw_evidence: Vec<EvidenceWire>
+    scope_verdicts: Vec<ScopeVerdictWire>
+    open_questions: Vec<str>
+    tools_called: Vec<str>
+    duration_ms: u64
+}
+
+fn reports_json(reports: Vec<domain.SpecialistReport>) -> str {
+    let out: Vec<ReportWire> = []
+    for r in reports {
+        let verdicts: Vec<ScopeVerdictWire> = []
+        for v in r.scope_verdicts {
+            verdicts.push(ScopeVerdictWire {
+                work_item_id: v.work_item_id,
+                area_path: v.area_path.clone(),
+                assigned_to_email: v.assigned_to_email.clone(),
+                in_scope: v.in_scope,
+                area_match: v.area_match,
+                assignee_in_org: v.assignee_in_org,
+                reason: v.reason.clone(),
+            })
+        }
+        out.push(ReportWire {
+            task_id: r.task_id.clone(),
+            role: r.role.name().clone(),
+            model_used: r.model.clone(),
+            status: r.status.name().clone(),
+            findings: r.findings.clone(),
+            raw_evidence: evidence_wire(r.evidence),
+            scope_verdicts: verdicts,
+            open_questions: r.open_questions.clone(),
+            tools_called: r.tools_called.clone(),
+            duration_ms: r.duration_ms,
+        })
+    }
+    std.json.encode_pretty(out)
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", rename_all_fields: "camelCase")
+enum TargetWire {
+    OutlookReply { message_id: str, conversation_id: str, to: Vec<str>, cc: Vec<str>, subject: str, reply_all: bool }
+    TeamsReply { chat_or_channel_id: str, reply_to_message_id: Option<str>, thread_root_id: Option<str>, target_label: str, is_group: bool }
+    AdoPrComment { organization: str, project: str, repo_id: str, pr_id: u64, file_path: Option<str>, line: Option<u32> }
+    AdoWorkItemComment { organization: str, project: str, work_item_id: u64, title: str }
+}
+
+fn target_wire(t: domain.Target) -> TargetWire {
+    match t {
+        .OutlookReply { message_id, conversation_id, to, cc, subject, reply_all } =>
+            .OutlookReply { message_id: message_id.clone(), conversation_id: conversation_id.clone(), to: to.clone(), cc: cc.clone(), subject: subject.clone(), reply_all },
+        .TeamsReply { chat_or_channel_id, reply_to_message_id, thread_root_id, target_label, is_group } =>
+            .TeamsReply { chat_or_channel_id: chat_or_channel_id.clone(), reply_to_message_id: reply_to_message_id.clone(), thread_root_id: thread_root_id.clone(), target_label: target_label.clone(), is_group },
+        .AdoPrComment { organization, project, repo_id, pr_id, file_path, line } =>
+            .AdoPrComment { organization: organization.clone(), project: project.clone(), repo_id: repo_id.clone(), pr_id, file_path: file_path.clone(), line },
+        .AdoWorkItemComment { organization, project, work_item_id, title } =>
+            .AdoWorkItemComment { organization: organization.clone(), project: project.clone(), work_item_id, title: title.clone() },
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ActionWire {
+    id: str
+    sort_order: u32
+    enabled: bool
+    target: TargetWire
+    initial_draft: str
+    current_draft: str
+    status: str
+    remote_result_id: Option<str>
+    error_message: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct TraceWire {
+    id: str
+    round_number: u32
+    role: str
+    model_used: str
+    status: str
+    tools_called: Vec<str>
+    summary_text: str
+    duration_ms: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct CardWire {
+    id: str
+    created_at: str
+    source_provider: str
+    conversation_id: str
+    sender_name: str
+    sender_email: str
+    context_label: str
+    original_snippet: str
+    summary: str
+    urgency: str
+    confidence: str
+    verifier_summary: str
+    verification_rounds: u32
+    ado_intents: Vec<str>
+    evidence: Vec<EvidenceWire>
+    out_of_scope_note: Option<str>
+    suggested_reply: Option<str>
+    suggested_task: Option<str>
+    status: str
+    actions: Vec<ActionWire>
+    agent_traces: Vec<TraceWire>
+}
+
+fn card_json(card: domain.Card) -> str {
+    let intents: Vec<str> = []
+    for i in card.ado_intents { intents.push(i.name().clone()) }
+    let actions: Vec<ActionWire> = []
+    for a in card.actions {
+        actions.push(ActionWire {
+            id: a.id.clone(),
+            sort_order: a.sort_order,
+            enabled: a.enabled,
+            target: target_wire(a.target),
+            initial_draft: a.initial_draft.clone(),
+            current_draft: a.current_draft.clone(),
+            status: a.status.name().clone(),
+            remote_result_id: a.remote_result_id.clone(),
+            error_message: a.error_message.clone(),
+        })
+    }
+    let traces: Vec<TraceWire> = []
+    for t in card.traces {
+        traces.push(TraceWire {
+            id: t.id.clone(),
+            round_number: t.round,
+            role: t.role.name(),
+            model_used: t.model.clone(),
+            status: t.status.name().clone(),
+            tools_called: t.tools_called.clone(),
+            summary_text: t.summary.clone(),
+            duration_ms: t.duration_ms,
+        })
+    }
+    std.json.encode_pretty(CardWire {
+        id: card.id.clone(),
+        created_at: std.time.format_rfc3339(card.created_at),
+        source_provider: card.source.name().clone(),
+        conversation_id: card.conversation_id.clone(),
+        sender_name: card.sender_name.clone(),
+        sender_email: card.sender_email.clone(),
+        context_label: card.context_label.clone(),
+        original_snippet: card.original_snippet.clone(),
+        summary: card.summary.clone(),
+        urgency: card.urgency.name().clone(),
+        confidence: card.confidence.name().clone(),
+        verifier_summary: card.verifier_summary.clone(),
+        verification_rounds: card.verification_rounds,
+        ado_intents: intents,
+        evidence: evidence_wire(card.evidence),
+        out_of_scope_note: card.out_of_scope_note.clone(),
+        suggested_reply: card.suggested_reply.clone(),
+        suggested_task: card.suggested_task.clone(),
+        status: card.status.name().clone(),
+        actions,
+        agent_traces: traces,
+    })
+}

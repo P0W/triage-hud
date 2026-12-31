@@ -1,0 +1,115 @@
+namespace comms;
+
+priv fn recognized(entries: str, kind: domain.McpServerKind) -> str {
+    let servers: Vec<domain.McpServer> = try {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } { parse_mcp_config("{\"mcpServers\":{$entries}}")? }
+    } catch { e => return "unreadable: ${e.message()}" }
+    match recognized_server(servers, kind) {
+        .Some(s) => s.key.clone(),
+        .None => "-",
+    }
+}
+
+test "a server is recognized by how it is launched, unless two could be it" {
+    let ado = "\"azure-devops\":{\"command\":\"npx\",\"args\":[\"-y\",\"@azure-devops/mcp@latest\",\"contoso\"]}"
+    let work = "\"m365\":{\"command\":\"npx\",\"args\":[\"-y\",\"@microsoft/workiq@latest\",\"mcp\"]}"
+    let other = "\"files\":{\"command\":\"npx\",\"args\":[\"files-mcp\",\"C:/work/workiq-notes\"]}"
+    assert recognized("$ado,$work,$other", .Ado) == "azure-devops"
+    assert recognized("$ado,$work,$other", .WorkIq) == "m365"
+    assert recognized("\"a\":{\"command\":\"C:/tools/WorkIQ.exe\",\"args\":[\"mcp\"]}", .WorkIq) == "a"
+    assert recognized("\"a\":{\"url\":\"https://mcp.dev.azure.com/contoso\"}", .Ado) == "a"
+    assert recognized("$ado,\"b\":{\"command\":\"launcher\",\"args\":[\"mcp\",\"ado\"]}", .Ado) == "-"
+    assert recognized(other, .WorkIq) == "-"
+}
+
+priv fn stdio(args: Vec<str>) -> domain.McpServerSpec {
+    domain.McpServerSpec.Stdio { command: "x", args: args.clone(), env: [] }
+}
+
+priv fn http(url: str) -> domain.McpServerSpec { domain.McpServerSpec.Http { url: url.clone(), headers: [] } }
+
+priv fn test_env() -> std.sys.EnvMap {
+    let pairs: [(str, str); 1] = [("HUD_TOKEN", "sekret-token")]
+    try { std.sys.EnvMap.from(pairs)? } catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+}
+
+test "both sections and both transports are read, with placeholders filled" {
+    let text = "{\"servers\":{\"ado\":{\"command\":\"npx\",\"args\":[\"-y\",\"$${HUD_TOKEN}\"],\"env\":{\"A\":\"$${HUD_MISSING}x\"}},\"workiq\":{\"command\":\"old\"},\"empty\":{}},\"mcpServers\":{\"workiq\":{\"type\":\"http\",\"url\":\"https://workiq.example/mcp\",\"headers\":{\"Authorization\":\"Bearer $${HUD_TOKEN}\"}}}}"
+    provide { std.sys.Env.Fixed(test_env()) } {
+        let servers = parse_mcp_config("\u{feff}${text}")?
+        assert servers.len() == 2
+        let workiq = find_server(servers, "workiq")
+        assert workiq is .Some(_)
+        if workiq is .Some(w) {
+            assert w.spec == domain.McpServerSpec.Http { url: "https://workiq.example/mcp", headers: [domain.NameValue { name: "Authorization", value: "Bearer sekret-token" }] }
+        }
+        let ado = find_server(servers, "ado")
+        if ado is .Some(a) {
+            assert a.spec == domain.McpServerSpec.Stdio { command: "npx", args: ["-y", "sekret-token"], env: [domain.NameValue { name: "A", value: "x" }] }
+        }
+    }
+}
+
+priv fn parse_failure(text: str) -> str needs { std.sys.Env } {
+    try {
+        let _ = parse_mcp_config(text)?
+        "parsed"
+    } catch {
+        domain.AppError.Config(why) => why.clone(),
+        e => "other: ${e.message()}",
+    }
+}
+
+test "invalid configuration is reported without echoing its content" {
+    provide { std.sys.Env.Fixed(test_env()) } {
+        let broken = parse_failure("{\"servers\": {\"a\": {\"command\": \"secret-cmd\" ")
+        assert broken.starts_with("Invalid mcp.json: not valid JSON at byte")
+        assert !broken.contains("secret-cmd")
+        assert parse_failure("[]").contains("top level")
+        assert parse_failure("{\"servers\":[]}").contains("'servers' must be an object")
+        assert parse_failure("{\"servers\":{\"a\":{\"command\":1}}}").contains("'command' of server 'a'")
+    }
+}
+
+test "the organization an ADO server is launched for is read from its launch" {
+    let launches: Vec<domain.McpServerSpec> = [
+        stdio(["mcp", "ado", "--organization", "example-org"]),
+        stdio(["mcp", "ado", "--organization=https://dev.azure.com/example-org/"]),
+        stdio(["-y", "@azure-devops/mcp", "example-org"]),
+        stdio(["-y", "@azure-devops/mcp@latest", "example-org"]),
+        http("https://mcp.dev.azure.com/example-org?x=1"),
+    ]
+    for spec in launches { assert ado_organization(spec) == .Some("example-org") }
+    let silent: Vec<domain.McpServerSpec> = [stdio(["mcp", "ado"]), stdio(["-y", "@azure-devops/mcp"]), http("https://gateway.example.com/ado")]
+    for spec in silent { assert ado_organization(spec) == .None }
+}
+
+test "endpoints are shown without credentials and secrets are scrubbed" {
+    let spec = domain.McpServerSpec.Http {
+        url: "https://user:pass-word@host.example:8443/mcp?key=query-secret",
+        headers: [domain.NameValue { name: "Authorization", value: "Bearer header-secret" }],
+    }
+    assert redact_endpoint(spec) == "host.example:8443"
+    assert redact_endpoint(domain.McpServerSpec.Stdio { command: "/opt/tools/npx", args: ["--token=abcdef123"], env: [] }) == "npx"
+    let leaked = "401 for header-secret, query-secret via user:pass-word@host"
+    let clean = scrub(leaked, secrets_of(spec))
+    for secret in ["header-secret", "query-secret", "pass-word"] { assert !clean.contains(secret) }
+    let env = domain.McpServerSpec.Stdio { command: "x", args: ["--token=abcdef123"], env: [domain.NameValue { name: "PAT", value: "env-secret" }] }
+    assert scrub("abcdef123 env-secret", secrets_of(env)) == "[redacted] [redacted]"
+}
+
+test "an unreadable or invalid config file is reported and left as it was" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        let path = std.path.join(dir.path(), "mcp.json")
+        write_script(path, "{ broken")
+        let outcome: str = try {
+            let _ = load_config(path)?
+            "loaded"
+        } catch { domain.AppError.Config(why) => why.clone(), e => "other: ${e.message()}" }
+        assert outcome.starts_with("Invalid mcp.json")
+        assert lines_of(path, "{") == ["{ broken"]
+        assert load_config(std.path.join(dir.path(), "none.json"))?.servers.is_empty()
+    }
+}

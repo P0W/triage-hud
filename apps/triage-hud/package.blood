@@ -1,0 +1,27 @@
+Package {
+    name: "triage_hud"
+    version: "0.1.0"
+    entry: "triage_hud.main"
+    windows: Windows {
+        icon: "assets/icon.ico"
+        product: "Triage HUD"
+        description: "Triage HUD"
+    }
+    ffi: Ffi {
+        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+    deps: [
+        Dep { name: "domain" }
+        Dep { name: "api" }
+        Dep { name: "ports" }
+        Dep { name: "engine", caps: [.Fs, .Env, .Clock, .Random, .Scheduler] }
+        Dep { name: "store", caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep { name: "comms", caps: [.Fs, .Net, .Process, .Env, .Clock, .Random] }
+        Dep { name: "copilot", caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler] }
+        Dep { name: "brain" }
+        Dep { name: "face" }
+        Dep { name: "native", caps: [.Process, .Env], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

@@ -1,0 +1,145 @@
+namespace copilot;
+
+// What a local check may do. It runs commands with the user's own sign-ins, so this refuses
+// the usual ways of changing something. It reads text, not behavior: it stops accidents, and
+// is not a boundary against a determined script.
+
+const LOCAL_TOOLS: [str; 8] = ["powershell", "read_powershell", "stop_powershell", "create", "edit", "view", "grep", "glob"]
+const READ_ONLY: str = "Local checks are read-only and silent. Find the answer without changing, sending, installing, deleting or opening anything."
+const CALL_CHARS: u64 = 300
+
+/// Programs whose subcommands are checked.
+const MANAGED: [str; 9] = ["git", "az", "gh", "npm", "pip", "pip3", "winget", "azd", "dotnet"]
+const CHANGING: [str; 46] = [
+    "push", "commit", "reset", "checkout", "switch", "clean", "stash", "pull", "merge", "rebase", "restore", "revert", "rm", "mv",
+    "create", "update", "delete", "remove", "add", "set", "set-vote", "edit", "close", "reopen", "comment", "review", "ready",
+    "login", "logout", "refresh", "setup-git", "install", "uninstall", "upgrade", "publish", "queue", "run", "rerun", "cancel",
+    "start", "stop", "restart", "import", "approve", "purge", "clear",
+]
+/// Words that change things, delete files or put something on screen wherever they appear.
+const REFUSED: [str; 23] = [
+    "remove-item", "rmdir", "rm", "del", "erase", "move-item", "rename-item", "start-process", "saps", "explorer", "explorer.exe",
+    "send-mailmessage", "outlook.application", "ms-teams", "msiexec", "choco", "schtasks", "register-scheduledtask",
+    "set-itemproperty", "stop-computer", "restart-computer", "stop-process", "taskkill",
+]
+const WRITING_METHODS: [str; 4] = ["post", "put", "patch", "delete"]
+const METHOD_WORDS: [str; 10] = ["method", "-method", "--method", "--http-method", "-x", "--request", "customrequest", "requests", "httpx", "axios"]
+/// Endpoints that take a question as a POST.
+const QUERIES: [str; 8] = ["wiql", "workitemsbatch", "searchresults", "/query", "subjectquery", "hierarchyquery", "identitypicker", "microsoft.graph.search"]
+
+fn local_kind(kind: str) -> bool {
+    kind == "shell" || kind == "url" || kind == "write" || kind == "read"
+}
+
+fn local_refusal(folder: str, request: std.json.Value) -> Option<str> {
+    match text_of(request, "kind") {
+        "read" => .None,
+        "shell" => if changes_something(text_of(request, "fullCommandText")) { .Some(READ_ONLY) } else { .None },
+        // A command naming a web address is asked about twice: as "url" first, then as "shell".
+        "url" => {
+            let command = text_of(request, "fullCommandText")
+            if command.is_empty() || changes_something(command) { .Some(READ_ONLY) } else { .None }
+        },
+        "write" => {
+            if !inside(folder, text_of(request, "fileName")) { return .Some("Write only inside the working folder: $folder") }
+            // A script is checked as it is written, since running it shows only its name.
+            for key in ["newFileContents", "diff"] {
+                if changes_something(text_of(request, key)) { return .Some(READ_ONLY) }
+            }
+            .None
+        },
+        _ => .Some(READ_ONLY),
+    }
+}
+
+/// Whether `path` is in the session's folder. The folder's name is unique, and Windows may give
+/// the part above it in its short form, so only the name is compared.
+fn inside(folder: str, path: str) -> bool {
+    let name = leaf_of(folder)
+    let plain = path.replace("\\", "/")
+    !name.is_empty() && plain.contains("/$name/") && !plain.contains("/../")
+}
+
+fn leaf_of(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The words of a command or script, lowercase, without quotes and punctuation.
+fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for c in std.text.ascii_lower_str(text).chars() {
+        let part = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/' || c == '\\' || c == '$'
+        if part { word.push_char(c); continue }
+        if !word.is_empty() { out.push(word.clone()); word = "" }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+fn program_of(word: str) -> str {
+    let leaf = leaf_of(word)
+    for ending in [".exe", ".cmd"] {
+        if leaf.ends_with(ending) { return leaf[..leaf.len() - ending.len()].clone() }
+    }
+    leaf
+}
+
+fn listed(items: [str], word: str) -> bool {
+    for item in items {
+        if item == word { return true }
+    }
+    false
+}
+
+/// Whether text looks like it changes something, sends something or opens a window.
+fn changes_something(text: str) -> bool {
+    let words = words_of(text)
+    let lower = std.text.ascii_lower_str(text)
+    let asks = false
+    for query in QUERIES { asks = asks || lower.contains(query) }
+    for i in 0..words.len() {
+        let word = words[i]
+        if listed(REFUSED, word) { return true }
+        if i + 1 < words.len() && listed(METHOD_WORDS, word) && listed(WRITING_METHODS, words[i + 1]) {
+            if words[i + 1] != "post" || !asks { return true }
+        }
+        for client in ["requests.", "httpx.", "axios."] {
+            if word.starts_with(client) && listed(WRITING_METHODS, word[client.len()..].clone()) && !(word.ends_with(".post") && asks) { return true }
+        }
+        if listed(MANAGED, program_of(word)) && subcommand_changes(words, i + 1) { return true }
+    }
+    false
+}
+
+/// Reads the subcommands after a managed program, up to the first option that follows them.
+fn subcommand_changes(words: Vec<str>, start: u64) -> bool {
+    let i = start
+    // `git -C <folder>`, `git -c <setting>` and flags may come before the subcommand.
+    while i < words.len() && words[i].starts_with("-") { i += if words[i] == "-c" { 2 } else { 1 } }
+    let seen: u64 = 0
+    while i < words.len() && seen < 6 && !words[i].starts_with("-") {
+        // `gh run list` reads; `gh workflow run` does not.
+        let reads = words[i] == "run" && i + 1 < words.len() && listed(["list", "view", "watch", "download"], words[i + 1])
+        if !reads && listed(CHANGING, words[i]) { return true }
+        i += 1
+        seen += 1
+    }
+    false
+}
+
+/// How a call of a built-in tool is recorded: the tool and what it was given.
+fn local_call(name: str, data: std.json.Value) -> str {
+    let .Some(arguments) = data.get_view("arguments") else { return name.clone() }
+    for key in ["command", "path", "pattern"] {
+        let given = text_of(arguments, key)
+        if !given.is_empty() { return "$name: ${domain.truncate_chars(given, CALL_CHARS)}" }
+    }
+    name.clone()
+}
+
+/// A folder still in use is left behind; it holds only scratch files.
+fn remove_folder(folder: str) needs { std.sys.Fs } {
+    if !folder.is_empty() { std.sys.Fs.remove_tree(folder) ?? () }
+}

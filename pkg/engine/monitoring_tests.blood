@@ -1,0 +1,269 @@
+namespace engine;
+
+priv const ASK_REPLY: str = r#"{"directlyAddressed":true,"requiresAction":true,"urgency":"high","ask":"Check PR 42","suggestedReply":"I'll look","reason":"Direct ask"}"#
+
+priv fn inbound(source: domain.Source, id: str, age: i64) -> domain.Message needs { std.sys.Clock } {
+    let mail = source == domain.Source.Outlook
+    domain.Message {
+        source, message_id: id.clone(), conversation_id: if mail { "mail" } else { "chat" }, thread_root_id: .None,
+        sender: domain.Participant { name: "Sam", email: "sam@contoso.com" },
+        to_recipients: [domain.Participant { name: "Alex", email: "alex@contoso.com" }],
+        subject_or_channel: "PR 42", body_plain: "Please review PR 42", is_direct_one_on_one: !mail,
+        received_at: std.time.Timestamp { ns: std.sys.Clock.wall().ns - age * MINUTE },
+        web_url: .Some(if mail { "https://outlook.office.com/mail/42" } else { "https://teams.microsoft.com/l/42" }),
+    }
+}
+
+priv fn monitor(move instance: Instance, settings: domain.PollingSettings, inbox: fakes.WorkIqState, commands: Vec<api.Command>)
+    -> Vec<api.Update> needs { ports.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { domain.AppError }
+{
+    instance.settings.polling = settings.clone()
+    instance.settings.user.email = "alex@contoso.com"
+    let input = std.sync.Channel.unbounded<api.Command>()
+    defer input.close_drain({ move _ => () })
+    let output = std.sync.Channel.unbounded<api.Update>()
+    defer output.close_drain({ move _ => () })
+    for command in commands { let _ = input.send(command.clone()) }
+    let _ = input.send(api.Command.Quit)
+    let ask = fakes.ScriptedReply { role: .Triage, text: ASK_REPLY.clone() }
+    let replies: Vec<fakes.ScriptedReply> = [ask.clone(), ask, fakes.ScriptedReply { role: .SameRequest, text: r#"{"sameAs":1}"# }]
+    provide {
+        fakes.WorkIq.Fake(std.sync.Shared.new_mutex(inbox.clone())),
+        fakes.Copilot.Fake(std.sync.Shared.new_mutex(fakes.CopilotState { replies })),
+        fakes.Shell.Fake(std.sync.Shared.new_mutex(fakes.ShellState {})),
+        fakes.Ado.Fake(std.sync.Shared.new_mutex(fakes.AdoState {})),
+    } { run(move instance, input, output)? }
+    let snapshots: Vec<api.Update> = []
+    let _ = output.drain(mut snapshots)
+    snapshots
+}
+
+test "a tick during a slow poll cannot queue another automatic check after pause" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.SystemFs,
+        fakes.Store.Memory(std.sync.Shared.new_mutex(fakes.StoreState {})),
+        fakes.Shell.Fake(std.sync.Shared.new_mutex(fakes.ShellState {})),
+    } {
+        let s = action_session(Paths { config_dir: "", data_dir: "" })
+        s.settings.user.email = "alex@contoso.com"
+        s.monitoring.checking = true
+        let timer = timers(s.settings.polling)
+        timer.poll = 0
+        let _ = on_timer(mut s, mut timer)?
+        s.health.paused = true
+        s.monitoring.checking = false
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer jobs.close_drain({ move _ => () })
+        assert schedule(mut s, jobs, false)? == 0
+        let _ = handle_monitoring(mut s, .PollNow)?
+        assert schedule(mut s, jobs, false)? == 1
+        assert jobs.try_recv() is .Ok { value: .Poll(_) }
+    }
+}
+
+test "PollNow while paused presents an Ask, joins the mail and handles noise quietly" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        provide { store.Store.Sqlite(paths.database()) } {
+            let noise = domain.Message { is_from_bot: true, conversation_id: "broadcast", ..inbound(.Teams, "noise", 1) }
+            let inbox = fakes.WorkIqState {
+                outlook: [inbound(.Outlook, "mail-1", 4)],
+                teams: [inbound(.Teams, "chat-2", 2), noise, inbound(.Teams, "chat-1", 3)],
+            }
+            let snapshots = monitor(claim(paths)?, domain.PollingSettings {}, inbox, [.SetPaused(true), .PollNow, .HideOverlay])?
+            assert snapshots.any({ u => u.checking && u.view == .Orb })
+            assert snapshots.any({ u => !u.progress.investigations.is_empty() })
+            let last = snapshots[snapshots.len() - 1].clone()
+            assert !last.checking && last.health.paused && last.progress.investigations.is_empty()
+            assert last.health.last_error is .None && last.health.last_poll_at is .Some(_)
+            assert last.last_poll is .Some(p) && p.outlook_fetched == 1 && p.teams_fetched == 3 && p.enqueued_unseen == 4
+            assert last.view == .Panel && last.handled_quietly == 1
+            assert last.cards.len() == 1 && last.cards[0].status == .Presented
+            assert last.cards[0].summary == "Check PR 42" && last.cards[0].suggested_reply == .Some("I'll look")
+            assert last.cards[0].sources.len() == 3 && last.cards[0].traces.len() == 5
+            assert last.cards[0].sources[1].message_id == "chat-1" && last.cards[0].sources[2].message_id == "chat-2"
+            assert ports.Store.query_audit(domain.AuditQuery { event_type: .Some("card_joined"), search: .None })?.len() == 1
+            ports.Store.recover_interrupted_work(std.sys.Clock.wall())?
+            assert ports.Store.take_due_messages(std.sys.Clock.wall(), 10)?.is_empty()
+        }
+        remove(paths)?
+    }
+}
+
+test "a live Investigation reaches the Panel and approval delivers its reply once" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        let work = std.sync.Shared.new_mutex(fakes.WorkIqState { outlook: [inbound(.Outlook, "mail-1", 1)] })
+        defer std.sync.Shared.release_mutex(move work)
+        let replies: Vec<fakes.ScriptedReply> = [
+            fakes.ScriptedReply { role: .Triage, text: ASK_REPLY.clone() },
+            fakes.ScriptedReply { role: .Planner, text: "{}" },
+            fakes.ScriptedReply { role: .Specialist(.ThreadContext), text: "{}" },
+            fakes.ScriptedReply { role: .Synthesizer, text: r#"{"summary":"Review requested","actions":[{"target":{"kind":"reply"},"draftBody":"I'll review it"}]}"# },
+            fakes.ScriptedReply { role: .Verifier, text: r#"{"verdict":"approved","confidence":"verified","auditSummary":"Grounded"}"# },
+        ]
+        let commands = std.sync.Channel.new<api.Command>(64)
+        defer commands.close_drain({ move _ => () })
+        let updates = std.sync.Channel.new<api.Update>(256)
+        defer updates.close_drain({ move _ => () })
+        provide {
+            store.Store.Sqlite(paths.database()), fakes.WorkIq.Fake(work.share()),
+            fakes.Copilot.Fake(std.sync.Shared.new_mutex(fakes.CopilotState { replies })),
+            fakes.Shell.Fake(std.sync.Shared.new_mutex(fakes.ShellState {})),
+            fakes.Ado.Fake(std.sync.Shared.new_mutex(fakes.AdoState {})),
+        } {
+            let instance = claim(paths)?
+            instance.settings.user.email = "alex@contoso.com"
+            instance.settings.monitor_only = false
+            instance.settings.replies.review_in_app = false
+            scope {
+                let panel = fork {
+                    let _ = commands.send(api.Command.PollNow)
+                    let seen: Vec<api.Update> = []
+                    let approved = false
+                    while updates.recv_timeout(5 * SECOND) is .Ok(u) {
+                        seen.push(u.clone())
+                        if u.execution_report is .Some(_) || u.health.last_error is .Some(_) { break }
+                        if !approved && !u.cards.is_empty() {
+                            let card = u.cards[0]
+                            let _ = commands.send(api.Command.ExecuteActions {
+                                card_id: card.id.clone(), revision: card.revision, force_if_stale: false,
+                            })
+                            approved = true
+                        }
+                    }
+                    let _ = commands.send(api.Command.Quit)
+                    seen
+                }
+                let result = try run(move instance, commands, updates)
+                let seen = std.tasks.Task.join_ok(move panel)
+                assert result is .Ok(_)
+                assert seen.any({ u => u.progress.investigations.any({ v => v.verdict == .Some(.Approved) }) })
+                assert seen.any({ u => u.view == .Panel && u.cards.len() == 1 && u.cards[0].status == .Presented &&
+                    u.cards[0].confidence == .Verified && u.cards[0].actions[0].current_draft == "I'll review it" })
+                let last = seen[seen.len() - 1]
+                assert last.progress.investigations.is_empty() && last.cards.is_empty()
+                let assert .Some(report) = last.execution_report
+                assert report.card_status == .Executed && report.results[0].remote_result_id == .Some("sent-mail-1")
+                assert ports.Store.send_attempts(report.card_id)?.len() == 1
+            }
+        }
+        let calls = work.with_mutex(|mut w: fakes.WorkIqState| -> Vec<str> { w.calls.clone() })
+        assert calls[calls.len() - 2] == "check_stale mail"
+        assert calls[calls.len() - 1] == "send_outlook_reply mail-1 I'll review it"
+        remove(paths)?
+    }
+}
+
+test "a failed source keeps its watermark; Teams clamps wake lookback and overflow drains across restart" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        let polling = domain.PollingSettings { teams_debounce_secs: 0, max_items_per_poll: 1, wake_lookback_minutes: 15 }
+        let inbox = fakes.WorkIqState {
+            outlook_failure: .Some(domain.AppError.Http("unavailable")),
+            teams: [inbound(.Teams, "later", 2), inbound(.Teams, "old", 30), inbound(.Teams, "first", 4)],
+        }
+        provide { store.Store.Sqlite(paths.database()) } {
+            let yesterday = std.time.Timestamp { ns: std.sys.Clock.wall().ns - DAY_NS }
+            ports.Store.set_watermark(domain.Watermark { source: .Teams, last_item_at: yesterday, last_poll_at: yesterday })?
+            let updates = monitor(claim(paths)?, polling, inbox, [.PollNow])?
+            let last = updates[updates.len() - 1].clone()
+            assert last.health.last_error == .Some("Outlook: HTTP error: unavailable") && last.health.last_poll_at is .None
+            assert last.last_poll is .Some(p) && p.teams_fetched == 2 && p.enqueued_unseen == 2
+            assert last.cards.len() == 1 && last.cards[0].sources[0].message_id == "first"
+            assert ports.Store.watermark(.Outlook)? is .None
+            assert ports.Store.watermark(.Teams)? is .Some(w) && w.last_item_at == inbox.teams[0].received_at
+        }
+        provide { store.Store.Sqlite(paths.database()) } {
+            let only_teams = domain.PollingSettings { enabled_sources: [.Teams], ..polling }
+            let updates = monitor(claim(paths)?, only_teams, inbox, [.PollNow])?
+            let last = updates[updates.len() - 1].clone()
+            // The same words again in the same chat: one Card that keeps both Messages.
+            assert last.cards.len() == 1 && last.cards[0].sources.any({ s => s.message_id == "later" })
+            assert last.last_poll is .Some(p) && p.enqueued_unseen == 0 && p.errors.is_empty()
+            assert ports.Store.take_due_messages(std.sys.Clock.wall(), 10)?.is_empty()
+        }
+        remove(paths)?
+    }
+}
+
+test "Teams chats left unread are looked into once, on the first check after a start" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        provide { store.Store.Sqlite(paths.database()) } {
+            let now = std.sys.Clock.wall()
+            ports.Store.set_watermark(domain.Watermark { source: .Teams, last_item_at: now, last_poll_at: now })?
+            let polling = domain.PollingSettings { teams_debounce_secs: 0, enabled_sources: [.Teams] }
+            let inbox = fakes.WorkIqState { unread_teams: [inbound(.Teams, "days-old", 3 * 24 * 60), inbound(.Teams, "too-old", 8 * 24 * 60)] }
+            let updates = monitor(claim(paths)?, polling, inbox, [.PollNow, .PollNow])?
+            let polls = updates.filter({ u => u.last_poll is .Some(_) })
+            assert polls[0].last_poll is .Some(p) && p.teams_fetched == 1 && p.enqueued_unseen == 1
+            let last = polls[polls.len() - 1].clone()
+            assert last.last_poll is .Some(p) && p.teams_fetched == 0
+            assert last.cards.len() == 1 && last.cards[0].sources[0].message_id == "days-old"
+            assert ports.Store.watermark(.Teams)? is .Some(w) && w.last_item_at == now
+        }
+        remove(paths)?
+    }
+}
+
+test "snooze, mute and dismiss update the Panel and only trusted citation hosts reach the Shell" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        let shell = std.sync.Shared.new_mutex(fakes.ShellState {})
+        defer std.sync.Shared.release_mutex(move shell)
+        provide { store.Store.Sqlite(paths.database()) } {
+            for id in ["one", "two", "three"] { ports.Store.insert_card(queued_card(id))? }
+            let now = std.sys.Clock.wall()
+            let snapshots = drive_with_store(claim(paths)?, shell, [
+                .SnoozeCard { card_id: "one", minutes: 0 }, .MuteCardSource { card_id: "two", kind: .Sender },
+                .DismissCard { card_id: "three" }, .CopyText("Review PR 42\nCheck the build"), .OpenUrl(" https://DEV.azure.com/team "),
+                .OpenUrl("https://contoso.visualstudio.com/work"), .OpenUrl("http://github.com/test"),
+                .OpenUrl("https://github.com@evil.example/"), .OpenUrl("https://teams.microsoft.com.evil.example"),
+            ])?
+            let last = snapshots[snapshots.len() - 1].clone()
+            assert last.view == .Orb && last.cards.is_empty()
+            assert last.mutes.len() == 1 && last.mutes[0].target_id == "sam@contoso.com"
+            assert last.notice is .Some(n) && n.code == "SECURITY_VIOLATION"
+            assert ports.Store.wake_due_snoozed(std.time.Timestamp { ns: now.ns + 59_000_000_000 })? == 0
+            assert ports.Store.wake_due_snoozed(std.time.Timestamp { ns: std.sys.Clock.wall().ns + MINUTE })? == 1
+            assert ports.Store.query_audit(domain.AuditQuery { event_type: .Some("card_dismissed"), search: .None })?.len() == 1
+            let opened = shell.with_mutex(|mut s: fakes.ShellState| -> Vec<str> { s.opened.clone() })
+            assert opened == ["https://dev.azure.com/team", "https://contoso.visualstudio.com/work"]
+            assert shell.with_mutex(|mut s: fakes.ShellState| -> Vec<str> { s.clipboard.clone() }) == ["Review PR 42\nCheck the build"]
+        }
+        remove(paths)?
+    }
+}
+
+test "the Engine shuts down Copilot even when recovery fails and configures ADO independently" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
+        defer std.sync.Shared.release_mutex(move ado)
+        for fatal in [true, false] {
+            let copilot = std.sync.Shared.new_mutex(fakes.CopilotState {})
+            defer std.sync.Shared.release_mutex(move copilot)
+            let failure = domain.AppError.Db("recovery failed")
+            let state = fakes.StoreState { recovery_error: if fatal { .Some(failure.clone()) } else { .None } }
+            let input = std.sync.Channel.unbounded<api.Command>()
+            defer input.close_drain({ move _ => () })
+            let output = std.sync.Channel.unbounded<api.Update>()
+            defer output.close_drain({ move _ => () })
+            input.close()
+            provide {
+                fakes.Store.Memory(std.sync.Shared.new_mutex(state)),
+                fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState { failure: .Some(.Config("bad Work IQ")) })),
+                fakes.Copilot.Fake(copilot.share()), fakes.Ado.Fake(ado.share()),
+                fakes.Shell.Fake(std.sync.Shared.new_mutex(fakes.ShellState {})),
+            } {
+                let instance = claim(paths)?
+                let result = try run(move instance, input, output)
+                if fatal { assert result is .Err(e) && e == failure } else { assert result is .Ok(_) }
+            }
+            assert copilot.with_mutex(|mut c: fakes.CopilotState| -> bool { c.stopped })
+        }
+        assert ado.with_mutex(|mut a: fakes.AdoState| -> Vec<str> { a.calls.clone() }) == ["configure", "probe"]
+        remove(paths)?
+    }
+}

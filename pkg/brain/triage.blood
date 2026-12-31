@@ -1,0 +1,156 @@
+namespace brain;
+
+fn trace(id: str, round: u32, role: domain.ModelRole, response: domain.CompletionResponse, status: domain.TraceStatus, summary: str) -> domain.Trace
+    needs { std.sys.Clock }
+{
+    domain.Trace {
+        id: id.clone(), round, role, model: response.model.clone(), status,
+        tools_called: response.tools_called.clone(), summary: summary.clone(),
+        duration_ms: response.duration_ms, created_at: std.sys.Clock.wall(),
+    }
+}
+
+fn failure_status(e: domain.AppError) -> domain.TraceStatus {
+    let reason = std.text.ascii_lower_str(e.message())
+    if reason.contains("timed out") || reason.contains("timeout") { return .TimedOut }
+    .Failed
+}
+
+/// An Outlook thread is read whole; a chat has no natural start, so it widens only when needed.
+const MAX_THREAD_MESSAGES: u64 = 128
+const WIDEN_BY: u64 = 4
+
+/// The Conversation's latest messages, or `.None` with a Trace when they can't be read.
+fn read_history(batch: domain.Batch, limit: u64, id: str, mut traces: Vec<domain.Trace>) -> Option<Vec<str>>
+    needs { ports.WorkIq, std.sys.Clock }
+{
+    let started = std.sys.Clock.now()
+    try { .Some(ports.WorkIq.thread_context(batch.source, batch.conversation_id, limit)?) } catch {
+        e => {
+            let failed = domain.CompletionResponse { text: "", duration_ms: (std.sys.Clock.now() - started) / 1000000 }
+            traces.push(trace("$id-history", 0, .Triage, failed, failure_status(e), "Thread history unavailable (${e.code()}); using what was already read"))
+            .None
+        },
+    }
+}
+
+fn triage_once(request: domain.CompletionRequest, id: str, mut traces: Vec<domain.Trace>) -> domain.TriageDecision
+    needs { ports.Copilot, std.sys.Clock }
+    fails { domain.AppError }
+{
+    let response = ports.Copilot.complete(request)?
+    let decision = try { parse_triage(response.text)? } catch {
+        e => {
+            traces.push(trace("$id-repair", 0, .Triage, response, .Failed, "Invalid Triage response; retrying"))
+            response = ports.Copilot.complete(triage_repair_request(request))?
+            parse_triage(response.text)?
+        },
+    }
+    let summary = "addressed=${decision.directly_addressed}, action=${decision.requires_action}, urgency=${decision.urgency.name()}: ${decision.reason}"
+    traces.push(trace("$id-triage", 0, .Triage, response, .Succeeded, summary))
+    decision
+}
+
+/// Triage, repeated with more of the Conversation while the model says the ask is unclear.
+fn run_triage(batch: domain.Batch, named: Option<domain.Message>, context: Context, id: str, mut traces: Vec<domain.Trace>) -> domain.TriageDecision
+    needs { ports.Copilot, ports.WorkIq, std.sys.Clock }
+    fails { domain.AppError }
+{
+    let limit = context.settings.filter.triage_thread_context_messages
+    if limit > 0 && batch.source == .Outlook { limit = std.num.max(limit, MAX_THREAD_MESSAGES) }
+    let first: Option<Vec<str>> = if limit == 0 { .None } else { read_history(batch, limit, id, mut traces) }
+    let history: Vec<str> = first.clone() ?? []
+    let decision = triage_once(triage_request(context.settings, context.style_md, batch, named, history), id, mut traces)?
+    if first is .None { return decision }
+    while decision.needs_more_context && limit < MAX_THREAD_MESSAGES {
+        limit = std.num.min(limit * WIDEN_BY, MAX_THREAD_MESSAGES)
+        let step = "$id-more-$limit"
+        let .Some(wider) = read_history(batch, limit, step, mut traces) else { break }
+        // The Conversation has no earlier messages.
+        if wider.len() <= history.len() { break }
+        history = wider.clone()
+        decision = try { triage_once(triage_request(context.settings, context.style_md, batch, named, history), step, mut traces)? } catch {
+            e => {
+                let nothing = domain.CompletionResponse { text: "", duration_ms: 0 }
+                traces.push(trace("$step-failed", 0, .Triage, nothing, failure_status(e), "Triage with more history failed (${e.code()}); kept the earlier result"))
+                break
+            },
+        }
+    }
+    decision
+}
+
+fn non_blank(text: Option<str>) -> Option<str> {
+    if text is .Some(t) && t.trim().len() > 0 { return .Some(t.trim().clone()) }
+    .None
+}
+
+fn ask_card(batch: domain.Batch, named: Option<domain.Message>, triage: domain.TriageDecision, id: str) -> domain.Card
+    needs { std.sys.Clock }
+{
+    let source = named ?? latest(batch)
+    let sources: Vec<domain.SourceRecord> = []
+    for m in batch.messages {
+        sources.push(domain.SourceRecord {
+            source: m.source, conversation_id: m.conversation_id.clone(),
+            message_id: m.message_id.clone(), thread_root_id: m.thread_root_id.clone(), received_at: m.received_at,
+        })
+    }
+    let evidence: Vec<domain.Evidence> = []
+    if non_blank(source.web_url) is .Some(url) {
+        evidence.push(domain.Evidence {
+            kind: if batch.source == .Teams { .Teams } else { .Email },
+            label: "Open in ${provider_name(batch.source)}", url: url.clone(), snippet: .None,
+        })
+    }
+    let now = std.sys.Clock.wall()
+    domain.Card {
+        id: id.clone(), created_at: now, updated_at: now, source: batch.source,
+        conversation_id: batch.conversation_id.clone(), message_id: source.message_id.clone(), sender_name: source.sender.name.clone(),
+        sender_email: source.sender.email.clone(), context_label: source.subject_or_channel.clone(),
+        original_snippet: if named is .Some(_) { source.snippet() } else { batch.snippet() },
+        summary: if triage.ask.trim().len() == 0 { triage.reason.clone() } else { triage.ask.trim().clone() },
+        urgency: triage.urgency, verification_rounds: 0, ado_intents: triage.ado_intents.clone(),
+        suggested_reply: non_blank(triage.suggested_reply), suggested_task: non_blank(triage.suggested_task),
+        sources, evidence,
+    }
+}
+
+fn eligible(open: domain.Card, card: domain.Card) -> bool {
+    if open.source == card.source && open.conversation_id != card.conversation_id { return false }
+    if open.status != .Queued && open.status != .Presented && open.status != .Snoozed { return false }
+    if open.actions.any({ a => a.status == .Sent || a.status == .Sending || a.status == .Unconfirmed }) { return false }
+    same(open.sender_email, card.sender_email) || same(open.sender_name, card.sender_name)
+}
+
+/// On any doubt keep both Cards. The Store rechecks eligibility and merges in a transaction.
+fn show_or_join(move card: domain.Card, context: Context) -> Decision needs { ports.Copilot, std.sys.Clock } {
+    if card.evidence.is_empty() { return .Card(card) }
+    let open: Vec<domain.Card> = []
+    for other in context.open_cards {
+        if eligible(other, card) { open.push(other.clone()) }
+    }
+    if open.is_empty() { return .Card(card) }
+
+    let started = std.sys.Clock.now()
+    let request = same_request_request(context.settings, card, open)
+    let response = try { ports.Copilot.complete(request)? } catch {
+        e => {
+            let failed = domain.CompletionResponse { text: "", duration_ms: (std.sys.Clock.now() - started) / 1000000 }
+            card.traces.push(trace("${card.id}-join", 0, .SameRequest, failed, failure_status(e), "Comparison failed (${e.code()}); kept separate"))
+            return .Card(card)
+        },
+    }
+    let index = try { parse_same_request(response.text)? } catch {
+        e => {
+            card.traces.push(trace("${card.id}-join", 0, .SameRequest, response, .Failed, "Invalid comparison (${e.code()}); kept separate"))
+            return .Card(card)
+        },
+    }
+    if index is .Some(n) && n > 0 && n <= open.len() {
+        card.traces.push(trace("${card.id}-join", 0, .SameRequest, response, .Succeeded, "Repeated request"))
+        return .Join { card_id: open[n - 1].id.clone(), repeat: card }
+    }
+    card.traces.push(trace("${card.id}-join", 0, .SameRequest, response, .Succeeded, "Separate request"))
+    .Card(card)
+}

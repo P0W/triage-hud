@@ -1,0 +1,299 @@
+namespace engine;
+
+/// A fresh data folder under the package directory; removed by `remove`.
+priv fn scratch() -> Paths {
+    let root = "test-data/${std.perf.now_ns()}"
+    Paths { config_dir: std.path.join(root, "config"), data_dir: std.path.join(root, "data") }
+}
+
+priv fn remove(paths: Paths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(std.path.parent(paths.config_dir) ?? paths.config_dir)?
+}
+
+priv fn queued_card(id: str) -> domain.Card {
+    let at = std.time.Timestamp { ns: 1_700_000_000_000_000_000 }
+    domain.Card {
+        id: id.clone(), created_at: at, updated_at: at, source: .Teams, conversation_id: "chat-1",
+        sender_name: "Sam", sender_email: "sam@contoso.com", context_label: "Chat with Sam",
+        original_snippet: "Can you look at this?", summary: "Sam asks for a review",
+    }
+}
+
+/// Runs the Engine on `commands` followed by `Quit` and returns every Update it published.
+priv fn drive(
+    move instance: Instance,
+    store: std.sync.Shared<std.sync.Mutex<fakes.StoreState>>,
+    shell: std.sync.Shared<std.sync.Mutex<fakes.ShellState>>,
+    commands: Vec<api.Command>,
+) -> Vec<api.Update> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { domain.AppError } {
+    provide { fakes.Store.Memory(store.share()) } { drive_with_store(move instance, shell, commands)? }
+}
+
+priv fn drive_with_store(
+    move instance: Instance,
+    shell: std.sync.Shared<std.sync.Mutex<fakes.ShellState>>,
+    commands: Vec<api.Command>,
+) -> Vec<api.Update> needs { ports.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { domain.AppError } {
+    let workiq = std.sync.Shared.new_mutex(fakes.WorkIqState {})
+    defer std.sync.Shared.release_mutex(move workiq)
+    let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
+    defer std.sync.Shared.release_mutex(move ado)
+    let copilot = std.sync.Shared.new_mutex(fakes.CopilotState {})
+    defer std.sync.Shared.release_mutex(move copilot)
+    let inbox = std.sync.Channel.new<api.Command>(64)
+    defer inbox.close_drain({ move _ => () })
+    let outbox = std.sync.Channel.new<api.Update>(64)
+    defer outbox.close_drain({ move _ => () })
+    for c in commands { let _ = inbox.try_send(c.clone()) }
+    let _ = inbox.try_send(api.Command.Quit)
+    provide {
+        fakes.Shell.Fake(shell.share()),
+        fakes.WorkIq.Fake(workiq.share()),
+        fakes.Ado.Fake(ado.share()),
+        fakes.Copilot.Fake(copilot.share()),
+    } {
+        run(move instance, inbox, outbox)?
+    }
+    let updates: Vec<api.Update> = []
+    while outbox.try_recv() is .Ok { value } { updates.push(value.clone()) }
+    updates
+}
+
+test "first run creates the files and opens a snapshot of the defaults" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        let instance = claim(paths)?
+        assert instance.first_run
+
+        let store = std.sync.Shared.new_mutex(fakes.StoreState {})
+        defer std.sync.Shared.release_mutex(move store)
+        let shell = std.sync.Shared.new_mutex(fakes.ShellState {})
+        defer std.sync.Shared.release_mutex(move shell)
+        let updates = drive(move instance, store, shell, [])?
+        // Looking up who is signed in and checking the connections start together and each
+        // publishes when it ends.
+        assert updates.len() == 5
+        let last = updates[updates.len() - 1]
+        assert last.mcp_report is .Some(m) && m.ado.connected
+        assert last.notice is .None
+        assert updates[0].revision == 1 && updates[1].revision == 2
+        assert updates[0].view == domain.View.Panel
+        assert updates[0].cards.is_empty()
+        assert updates[0].settings.ado_scope.enabled == false
+        assert updates[0].settings_error is .None
+        assert !updates[0].settings.is_monitoring_ready() && updates[0].health.last_error is .None
+        assert updates[1].health.workiq_ok && updates[1].health.ado_ok
+        assert updates[1].health.copilot_auth.authenticated
+        assert store.with_mutex(|mut s: fakes.StoreState| -> bool { s.recovered })
+        assert shell.with_mutex(|mut s: fakes.ShellState| -> u64 { s.wakes }) == 5
+        assert std.sys.Fs.read_text(paths.config_file())? == domain.DEFAULT_CONFIG_TOML
+        assert std.sys.Fs.read_text(paths.style_file())? == domain.DEFAULT_STYLE_MD
+        remove(paths)?
+    }
+}
+
+test "invalid settings are reported and the file is left unchanged" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        std.sys.Fs.make_dir_all(paths.config_dir)?
+        let broken = "[polling]\ninterval_secs = 1\n"
+        std.sys.Fs.write_atomic(paths.config_file(), broken)?
+        let instance = claim(paths)?
+        assert !instance.first_run
+
+        let store = std.sync.Shared.new_mutex(fakes.StoreState {})
+        defer std.sync.Shared.release_mutex(move store)
+        let shell = std.sync.Shared.new_mutex(fakes.ShellState {})
+        defer std.sync.Shared.release_mutex(move shell)
+        let updates = drive(move instance, store, shell, [])?
+        assert updates[0].settings_error is .Some(message) && message.contains("interval_secs")
+        assert updates[0].settings == domain.Settings {}
+        assert std.sys.Fs.read_text(paths.config_file())? == broken
+        remove(paths)?
+    }
+}
+
+test "daily diagnostics append JSON, rotate and keep only the requested calendar days" {
+    provide { std.sys.SystemFs } {
+        let paths = scratch()
+        std.sys.Fs.make_dir_all(paths.data_dir)?
+        let dir = paths.logs_dir()
+        let yesterday = std.time.parse_date("2024-02-29")?
+        let today = std.time.parse_date("2024-03-01")?
+        prune_logs(dir, yesterday, 30)?
+        let older = std.path.join(dir, "triage-hud.log.2024-02-28")
+        let previous = std.path.join(dir, "triage-hud.log.2024-02-29")
+        let current = std.path.join(dir, "triage-hud.log.2024-03-01")
+        let unrelated = ["other.log.2020-01-01", "triage-hud.log.2023-02-29", "triage-hud.log.2020-01-01.bak", "triage-hud.log.2030-01-01"]
+        for name in unrelated { std.sys.Fs.write_atomic(std.path.join(dir, name), "keep")? }
+        let folder = std.path.join(dir, "triage-hud.log.2019-01-01")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(older, "old")?
+        let before = std.time.parse_rfc3339("2024-02-29T23:59:59Z")?
+        let after = std.time.parse_rfc3339("2024-03-01T00:00:01Z")?
+        let assert .Some(start) = log_line(before, .Info, .Started)
+        let assert .Some(poll) = log_line(before, .Info, .Poll { outlook: 1, teams: 2, enqueued: 3, errors: 0 })
+        let assert .Some(stop) = log_line(after, .Info, .Stopped)
+        append_line(dir, yesterday, start)?
+        append_line(dir, yesterday, poll)?
+        append_line(dir, today, stop)?
+        let lines = std.sys.Fs.read_text(previous)?.trim().split("\n")
+        assert lines.len() == 2
+        let parsed = std.json.Value.parse(lines[1])?
+        assert parsed.get_view("enqueued") is .Some(total) && total.as_u64() == .Some(3)
+        assert std.sys.Fs.read_text(current)?.contains("engine_stopped")
+        prune_logs(dir, today, std.u64.MAX)?
+        assert std.sys.Fs.exists(older)?
+        prune_logs(dir, today, 2)?
+        assert !std.sys.Fs.exists(older)? && std.sys.Fs.exists(previous)?
+        prune_logs(dir, today, 1)?
+        assert !std.sys.Fs.exists(previous)? && std.sys.Fs.exists(current)?
+        for name in unrelated { assert std.sys.Fs.read_text(std.path.join(dir, name))? == "keep" }
+        assert std.sys.Fs.stat(folder)?.kind is .Dir
+        remove(paths)?
+    }
+}
+
+test "diagnostics filter by level and record error codes without private input" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        let instance = claim(paths)?
+        instance.log_filter = "WARN"
+        let store = std.sync.Shared.new_mutex(fakes.StoreState {})
+        defer std.sync.Shared.release_mutex(move store)
+        let shell = std.sync.Shared.new_mutex(fakes.ShellState {})
+        defer std.sync.Shared.release_mutex(move shell)
+        let _ = drive(move instance, store, shell, [.OpenUrl("https://private.example.org/private-note"), .CopyText("private draft")])?
+        let files = std.sys.Fs.list(paths.logs_dir())?
+        assert files.len() == 1
+        let text = std.sys.Fs.read_text(std.path.join(paths.logs_dir(), files[0].name))?
+        let parsed = std.json.Value.parse(text)?
+        assert parsed.get_view("code") is .Some(code) && code.as_str() == .Some("SECURITY_VIOLATION")
+        assert !text.contains("private")
+        remove(paths)?
+    }
+}
+
+test "an unavailable log directory reports a health problem without stopping the Engine" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        std.sys.Fs.make_dir_all(paths.data_dir)?
+        std.sys.Fs.write_atomic(paths.logs_dir(), "not a folder")?
+        let store = std.sync.Shared.new_mutex(fakes.StoreState {})
+        defer std.sync.Shared.release_mutex(move store)
+        let shell = std.sync.Shared.new_mutex(fakes.ShellState {})
+        defer std.sync.Shared.release_mutex(move shell)
+        let updates = drive(claim(paths)?, store, shell, [.SetPaused(true)])?
+        assert updates[0].health.last_error is .Some(problem) && problem.contains("diagnostic logs")
+        assert updates[updates.len() - 1].health.paused
+        assert std.sys.Fs.read_text(paths.logs_dir())? == "not a folder"
+        remove(paths)?
+    }
+}
+
+test "a second instance is refused while the first holds the data folder" {
+    provide { std.sys.SystemFs } {
+        let paths = scratch()
+        let first = claim(paths)?
+        let second = try {
+            claim(paths)?.release()
+            "claimed"
+        } catch {
+            e => e.message(),
+        }
+        assert second == "Triage HUD is already running"
+        first.release()
+        claim(paths)?.release()
+        remove(paths)?
+    }
+}
+
+test "queued cards are presented, or wait while the user is presenting, and pause is recorded" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        let cases = [
+            (domain.PresentationState.Available, domain.View.Panel, domain.CardStatus.Presented, "Triage HUD — 1 card(s) ready"),
+            (.BusyScreenShareOrFullscreen, .Hidden, .Queued, "Triage HUD — 1 card(s) queued (Presenting / DND)"),
+        ]
+        for case in cases {
+            let (presentation, view, status, tooltip) = case
+            let instance = claim(paths)?
+            let store = std.sync.Shared.new_mutex(fakes.StoreState { cards: [queued_card("c1")] })
+            defer std.sync.Shared.release_mutex(move store)
+            let shell = std.sync.Shared.new_mutex(fakes.ShellState { presentation })
+            defer std.sync.Shared.release_mutex(move shell)
+            let updates = drive(move instance, store, shell, [.ListCards, .SetPaused(true)])?
+            let last = updates[updates.len() - 1].clone()
+            assert last.view == view
+            assert last.cards.len() == 1 && last.cards[0].status == status
+            assert last.health.paused
+            assert store.with_mutex(|mut s: fakes.StoreState| -> bool { s.paused })
+            let tray = shell.with_mutex(|mut s: fakes.ShellState| -> domain.TrayState { s.tray[s.tray.len() - 1].clone() })
+            assert tray == domain.TrayState { tooltip: tooltip.clone(), paused: true }
+        }
+        remove(paths)?
+    }
+}
+
+test "a notice names the Card its command acted on" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        let instance = claim(paths)?
+        let store = std.sync.Shared.new_mutex(fakes.StoreState {})
+        defer std.sync.Shared.release_mutex(move store)
+        let shell = std.sync.Shared.new_mutex(fakes.ShellState {})
+        defer std.sync.Shared.release_mutex(move shell)
+        let save: api.Command = .UpdateDraft { card_id: "c1", revision: 1, action_id: "a1", draft: "Hi", enabled: true }
+        let updates = drive(move instance, store, shell, [save, .TestMcpConnections])?
+        let seen: Vec<Option<str>> = []
+        for u in updates {
+            if u.notice is .Some(n) && n.seq > seen.len() { seen.push(n.card_id.clone()) }
+        }
+        assert seen.len() == 2 && seen[0] == .Some("c1") && seen[1] is .None
+        remove(paths)?
+    }
+}
+
+priv fn start_on_database(move instance: Instance, commands: Vec<api.Command>) -> Vec<api.Update>
+    needs { ports.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { domain.AppError }
+{
+    let shell = std.sync.Shared.new_mutex(fakes.ShellState {})
+    defer std.sync.Shared.release_mutex(move shell)
+    drive_with_store(move instance, shell, commands)?
+}
+
+test "the Engine starts on the real Store: a new database, then recovery of a send cut off by a crash" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let paths = scratch()
+        provide { store.Store.Sqlite(paths.database()) } {
+            let updates = start_on_database(claim(paths)?, [])?
+            assert updates.len() == 5 && updates[1].cards.is_empty()
+
+            let now = std.sys.Clock.wall()
+            let reply = domain.Action {
+                id: "a1",
+                target: .TeamsReply { chat_or_channel_id: "chat-1", reply_to_message_id: .Some("m-1"), thread_root_id: .None, target_label: "Sam", is_group: false },
+                initial_draft: "On it", current_draft: "On it",
+            }
+            ports.Store.insert_card(domain.Card { updated_at: now, actions: [reply], ..queued_card("c1") })?
+            let _ = ports.Store.claim_card_for_execution("c1", 1, now)?
+            ports.Store.record_send_attempt(domain.SendAttempt {
+                action_id: "a1", card_id: "c1", card_revision: 1, started_at: now,
+                finished_at: .None, remote_id: .None, error: .None,
+            })?
+            ports.Store.insert_card(domain.Card { updated_at: now, ..queued_card("c2") })?
+        }
+        provide { store.Store.Sqlite(paths.database()) } {
+            let updates = start_on_database(claim(paths)?, [.SetPaused(true)])?
+            assert updates[updates.len() - 1].cards.len() == 2
+        }
+        provide { store.Store.Sqlite(paths.database()) } {
+            assert ports.Store.is_paused()?
+            let cut = ports.Store.card("c1")?
+            assert cut is .Some(card) && card.status == domain.CardStatus.PartiallyExecuted
+            assert cut is .Some(card) && card.actions[0].status == domain.ActionStatus.Unconfirmed
+            assert ports.Store.card("c2")? is .Some(other) && other.status == domain.CardStatus.Presented
+        }
+        remove(paths)?
+    }
+}

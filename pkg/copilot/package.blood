@@ -1,0 +1,7 @@
+Package {
+    name: "copilot"
+    version: "0.1.0"
+    caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler]
+    deps: [Dep { name: "domain" }, Dep { name: "ports" }]
+    test_deps: [Dep { name: "fakes" }]
+}

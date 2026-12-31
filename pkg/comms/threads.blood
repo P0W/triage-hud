@@ -1,0 +1,171 @@
+namespace comms;
+
+// Replies inside a Teams group chat's thread, which Graph and Work IQ do not offer. They go to
+// the chat service Teams itself uses, with the user's own Azure CLI sign-in.
+
+const CHAT_AUDIENCE: str = "https://ic3.teams.office.com"
+const CHAT_VIEW: str = "msnp24Equivalent"
+const TEAMS: str = "Microsoft Teams"
+const SIGN_IN_SECS: u64 = 60
+const CHAT_REQUEST_SECS: u64 = 20
+
+priv fn sign_in_failed(detail: str) -> domain.AppError {
+    domain.AppError.McpAuthExpired { server: TEAMS, detail: detail.clone() }
+}
+
+/// The access token in `az account get-access-token` output.
+fn token_in(output: str) -> Option<str> {
+    let .Some(answer) = parse_json(output) else { return .None }
+    let .Some(token) = text_at(answer, "accessToken") else { return .None }
+    if token.trim().is_empty() { .None } else { .Some(token.trim().clone()) }
+}
+
+/// A token for the chat service from the Azure CLI, which keeps and renews the sign-in itself.
+priv fn chat_token() -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { domain.AppError }
+{
+    let command = server_command("az", ["account", "get-access-token", "--resource", CHAT_AUDIENCE, "--output", "json"], [])?
+    let child = try { std.sys.spawn_io(command, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { .. } => fail sign_in_failed("replying in a thread needs the Azure CLI; install it, then run az login"),
+    }
+    child.close_stdin()
+    let output = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + SIGN_IN_SECS * 1000000000
+    loop {
+        if std.sys.Clock.now() >= until || output.len() > MAX_RESPONSE_BYTES {
+            child.abort()
+            fail sign_in_failed("the Azure CLI did not answer within ${SIGN_IN_SECS}s")
+        }
+        let got: Option<u64> = try { .Some(child.read_stdout_within(mut output, 100000000)?) } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) },
+        }
+        if got == .Some(0) { break }
+    }
+    // Its own message can hold account details, so only the remedy is shown.
+    let _ = try child.close()
+    let .Some(token) = token_in(output.into_str_lossy()) else {
+        fail sign_in_failed("sign in to the Azure CLI first: run az login")
+    }
+    token
+}
+
+/// `.../conversations/<chat>`, with everything but letters, digits, `-`, `.`, `_` and `~` escaped.
+priv fn chat_url(service_url: str, chat_id: str) -> str {
+    let base = service_url.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    "${base}/users/ME/conversations/${url_part(chat_id)}"
+}
+
+priv fn url_part(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}
+
+/// One request, never repeated. An unanswered write is `McpUnconfirmed`.
+priv fn chat_request(url: str, token: str, body: Option<str>) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { domain.AppError }
+{
+    let headers: Vec<domain.NameValue> = [
+        domain.NameValue { name: "Authorization", value: "Bearer ${token}" },
+        domain.NameValue { name: "Content-Type", value: "application/json" },
+        domain.NameValue { name: "Accept", value: "application/json" },
+    ]
+    try {
+        exchange(url, headers, body, .None, CHAT_REQUEST_SECS, .None)?.content
+    } catch {
+        HttpFault.Auth(_) => fail sign_in_failed("Teams refused the Azure CLI sign-in; run az login with your work account"),
+        HttpFault.NotAccepted(detail) => fail transient(TEAMS, detail),
+        HttpFault.Unanswered(detail) => fail unanswered(TEAMS, body is .Some(_), detail),
+        HttpFault.Rejected(detail) => fail domain.AppError.McpToolError { server: TEAMS, detail },
+        HttpFault.SessionExpired => fail domain.AppError.McpToolError { server: TEAMS, detail: "the message or chat was not found" },
+    }
+}
+
+priv fn read_chat_json(url: str, token: str) -> std.json.Value
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { domain.AppError }
+{
+    let .Some(value) = parse_json(chat_request(url, token, .None)?) else { fail transient(TEAMS, "unreadable reply") }
+    value
+}
+
+/// An id the service writes as text or as a number; `.None` when it is blank.
+priv fn wire_id(value: std.json.Value, path: str) -> Option<str> {
+    let .Some(v) = json_at(value, path) else { return .None }
+    let id = v.as_str() ?? (if v.is_number() { v.encode() } else { "" })
+    if id.trim().is_empty() { .None } else { .Some(id.trim().clone()) }
+}
+
+/// Whether replies in this chat live in threads: only group chats that did not turn them off.
+fn has_threads(chat: std.json.Value) -> bool {
+    let mode = text_at(chat, "threadProperties/threadingMode") ?? "Enabled"
+    std.text.eq_ignore_ascii_case(text_at(chat, "threadProperties/threadType") ?? "", "chat") && std.text.eq_ignore_ascii_case(mode, "Enabled")
+}
+
+/// The first message of the thread `message` is in: its own id when it starts one. Fails unless
+/// everything known about the message agrees on the chat and thread.
+fn thread_root(message: std.json.Value, chat_id: str, message_id: str, known: Option<str>) -> str fails { domain.AppError } {
+    let place = ""
+    std.enc.push_percent_decode_lossy(mut place, text_at(message, "conversationid") ?? "")
+    let root = wire_id(message, "rootMessageId")
+    let marker = ";messageid="
+    if find_in(place, marker) is .Some(at) {
+        let named = place[at + marker.len()..place.len()].clone()
+        if root is .Some(r) && r != named { fail unclear_thread() }
+        root = .Some(named)
+        place = place[0..at].clone()
+    }
+    if place != chat_id || wire_id(message, "id") != .Some(message_id.clone()) { fail unclear_thread() }
+    if known is .Some(k) && !k.is_empty() {
+        if root is .Some(r) && r != k { fail unclear_thread() }
+        root = .Some(k.clone())
+    }
+    root ?? message_id.clone()
+}
+
+priv fn unclear_thread() -> domain.AppError {
+    domain.AppError.McpToolError { server: TEAMS, detail: "could not tell which thread the message is in, so nothing was sent" }
+}
+
+/// Teams' own message ids are up to 19 digits; this one lets the service drop a duplicate.
+priv fn client_message_id() -> str needs { std.sys.Random } fails { domain.AppError } {
+    let bytes = try { std.sys.Random.bytes(8)? } catch {
+        std.os.Errno { .. } => fail transient(TEAMS, "could not make a message id"),
+    }
+    let n: u64 = 0
+    for b in bytes { n = (n << 8) | b.to_u64() }
+    "${1000000000000000000 + n % 8000000000000000000}"
+}
+
+/// Posts `html` in the thread of `message_id`, or returns `.None` when the chat has none.
+fn post_in_thread(service_url: str, token: str, chat_id: str, message_id: str, known_root: Option<str>, html: str) -> Option<str>
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { domain.AppError }
+{
+    let chat = chat_url(service_url, chat_id)
+    let facts = read_chat_json("${chat}?view=${CHAT_VIEW}", token)?
+    if wire_id(facts, "id") != .Some(chat_id.clone()) { fail unclear_thread() }
+    if !has_threads(facts) { return .None }
+    let message = read_chat_json("${chat}/messages/${url_part(message_id)}?view=${CHAT_VIEW}", token)?
+    let root = thread_root(message, chat_id, message_id, known_root)?
+    let body = "{\"content\":${std.json.encode(html)},\"messagetype\":\"RichText/Html\",\"contenttype\":\"html\",\"clientmessageid\":\"${client_message_id()?}\",\"rootMessageId\":${std.json.encode(root)}}"
+    let sent = chat_request("${chat};messageid=${url_part(root)}/messages", token, .Some(body))?
+    // Accepted without an id is still sent.
+    let id: Option<str> = match parse_json(sent) {
+        .Some(receipt) => wire_id(receipt, "id"),
+        .None => .None,
+    }
+    .Some(id ?? "teams-thread-${root}")
+}
+
+/// The Teams chat service, reached with the Azure CLI sign-in in `env`.
+pub layer TeamsThreads.ChatService(move env: std.sys.EnvMap): ports.TeamsThreads needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn reply(service_url: str, chat_id: str, message_id: str, thread_root_id: Option<str>, html: str) -> Option<str> fails { domain.AppError } {
+        provide { std.sys.Env.Fixed(env.clone()) } {
+            post_in_thread(service_url, chat_token()?, chat_id, message_id, thread_root_id, html)?
+        }
+    }
+}

@@ -1,0 +1,198 @@
+namespace brain;
+
+layer InvestigationHost = { std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks }
+
+const ASK: str = r#"{"directlyAddressed":true,"requiresAction":true,"urgency":"high","ask":"Check PR 42","suggestedTask":"Review it","reason":"Direct question"}"#
+
+fn personal() -> Context {
+    let settings = domain.Settings {}
+    settings.user = domain.UserSettings { display_name: "Alex Smith", email: "me@example.com", aliases: ["Alex"] }
+    Context { settings, style_md: "Keep it short." }
+}
+
+fn reply(role: domain.ModelRole, text: str) -> fakes.ScriptedReply {
+    fakes.ScriptedReply { role, text: text.clone() }
+}
+
+struct Observed {
+    decision: Decision
+    requests: Vec<domain.CompletionRequest>
+    progress: Vec<domain.InvestigationView>
+}
+
+fn run_batch(batch: domain.Batch, context: Context, replies: Vec<fakes.ScriptedReply>) -> Observed
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { domain.AppError }
+{
+    let ai = std.sync.Shared.new_mutex(fakes.CopilotState { replies: replies.clone() })
+    defer std.sync.Shared.release_mutex(move ai)
+    let views: Vec<domain.InvestigationView> = []
+    let log = std.sync.Shared.new_mutex(views)
+    defer std.sync.Shared.release_mutex(move log)
+    let decision = provide {
+        fakes.Copilot.Fake(ai.share()), fakes.Progress.Fake(log.share()),
+        fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})),
+        fakes.Ado.Fake(std.sync.Shared.new_mutex(fakes.AdoState {})),
+    } { investigate(batch, context)? }
+    Observed {
+        decision,
+        requests: ai.with_mutex(|mut s: fakes.CopilotState| -> Vec<domain.CompletionRequest> { s.requests.clone() }),
+        progress: log.with_mutex(|mut v: Vec<domain.InvestigationView>| -> Vec<domain.InvestigationView> { v.clone() }),
+    }
+}
+
+fn as_card(observed: Observed) -> domain.Card fails { domain.AppError } {
+    let .Card(card) = observed.decision else { fail domain.AppError.CopilotSchema("Expected a new Card") }
+    card.clone()
+}
+
+test "a named Teams request survives a later bot but not a mute or a reply from the user" {
+    let batch = sample_batch()
+    let context = personal()
+    batch.messages[0].is_direct_one_on_one = false
+    batch.messages[0].body_plain = "Alex, is this ready?"
+    let bot = domain.Message { message_id: "bot", is_from_bot: true, body_plain: "Build finished", ..batch.messages[0].clone() }
+    batch.messages.push(bot)
+    assert filter_batch(batch, context) is .Named(m) && m.message_id == "m-1"
+    context.mutes.push(domain.Mute {
+        source: .Teams, kind: .Conversation, target_id: "CHAT-1", label: "Group",
+        muted_at: std.time.Timestamp { ns: 0 }, expires_at: .None,
+    })
+    assert filter_batch(batch, context) == .Drop("muted_conversation")
+    context.mutes.clear()
+    batch.messages[1].sender.email = context.settings.user.email.clone()
+    batch.messages[1].is_from_bot = false
+    assert !(filter_batch(batch, context) is .Named(_))
+    batch.messages[0].sender.email = context.settings.user.email.clone()
+    assert filter_batch(batch, context) == .Drop("self_message")
+}
+
+test "Teams addressing and Outlook recipient rules apply after unwanted sender and VIP checks" {
+    let batch = sample_batch()
+    let context = personal()
+    let user = domain.Participant { email: "me@example.com", name: "Alex Smith" }
+    batch.messages[0].is_direct_one_on_one = false
+    batch.messages[0].is_channel_wide_mention = true
+    batch.messages[0].mentions = [domain.Participant { email: "other@example.com", name: "Other" }]
+    assert filter_batch(batch, context) == .Drop("teams_channel_blast")
+    batch.messages[0].is_channel_wide_mention = false
+    assert filter_batch(batch, context) == .Drop("teams_addressed_to_other")
+    context.settings.filter.vip_emails = ["SAM@example.com"]
+    assert filter_batch(batch, context) == .Pass
+    batch.messages[0].is_from_bot = true
+    assert filter_batch(batch, context) == .Drop("automated_or_bot")
+    batch.messages[0].is_from_bot = false
+    context.settings.filter.ignored_sender_patterns = ["^sam@"]
+    assert filter_batch(batch, context) == .Drop("ignored_sender_pattern")
+
+    batch = sample_batch()
+    context = personal()
+    batch.source = .Outlook
+    batch.messages[0].source = .Outlook
+    batch.messages[0].to_recipients = [user.clone()]
+    assert filter_batch(batch, context) == .Pass
+    batch.messages[0].to_recipients.clear()
+    batch.messages[0].cc_recipients = [user]
+    assert filter_batch(batch, context) == .Drop("outlook_not_directly_addressed")
+    batch.combined_text = "Alex, please review."
+    assert filter_batch(batch, context) == .Pass
+}
+
+test "Monitor only repairs Triage once and still shows the ask when research fails" {
+    provide { InvestigationHost } {
+        let result = run_batch(sample_batch(), personal(), [reply(.Triage, "invalid"), reply(.Triage, ASK)])?
+        let card = as_card(result)?
+        assert card.actions.is_empty() && card.verification_rounds == 0 && card.suggested_task == .Some("Review it")
+        assert result.requests.len() == 3 && result.requests[1].timeout_secs == QUIET_SECS
+        assert card.traces.len() == 3 && card.traces[0].status == .Failed && card.traces[1].status == .Succeeded
+        assert card.traces[2].status == .Failed && card.traces[2].summary.contains("Research failed")
+    }
+}
+
+test "Monitor only checks the user's repositories and suggests the researched reply without Actions" {
+    provide { InvestigationHost } {
+        let context = personal()
+        context.settings.ado_scope.default_repos = ["team-tools"]
+        let result = run_batch(sample_batch(), context, [
+            reply(.Triage, ASK),
+            reply(.Planner, r#"{"tasks":[{"taskId":"p","role":"code_search","objective":"Find PR 42"}],"rationale":"Look it up"}"#),
+            reply(.Specialist(.ThreadContext), "{}"),
+            reply(.Specialist(.CodeSearch), r#"{"findings":["team-tools has a reviewer"]}"#),
+            reply(.Synthesizer, r#"{"summary":"A reviewer exists","actions":[{"target":{"kind":"reply"},"draftBody":" See team-tools "},{"target":{"kind":"ado_pr_comment","project":"p","repoId":"r","prId":42},"draftBody":"Never sent"}]}"#),
+            reply(.Verifier, r#"{"verdict":"approved","confidence":"verified","auditSummary":"Grounded"}"#),
+        ])?
+        let card = as_card(result)?
+        assert card.actions.is_empty() && card.suggested_reply == .Some("See team-tools")
+        assert card.summary == "A reviewer exists" && card.confidence == .Verified
+        let searches = result.requests.filter({ r => r.role == .Specialist(.CodeSearch) })
+        assert searches.len() == 1 && searches[0].user_prompt.contains("team-tools")
+        assert searches[0].user_prompt.contains("Find PR 42") && searches[0].user_prompt.contains("already answers this ask")
+    }
+}
+
+test "Triage continues without missing history and traces only the failure code" {
+    provide {
+        InvestigationHost,
+        fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState { failure: .Some(.Http("private detail")) })),
+        fakes.Copilot.Fake(std.sync.Shared.new_mutex(fakes.CopilotState { replies: [reply(.Triage, ASK)] })),
+    } {
+        let context = personal()
+        context.settings.filter.triage_thread_context_messages = 3
+        let traces: Vec<domain.Trace> = []
+        let decision = run_triage(sample_batch(), .None, context, "test", mut traces)?
+        assert decision.requires_action && traces.len() == 2
+        assert traces[0].status == .Failed && traces[0].summary.contains("HTTP_ERROR") && !traces[0].summary.contains("private")
+        assert traces[1].status == .Succeeded
+    }
+}
+
+test "a Named group Message survives negative Triage but not a muted sender" {
+    provide { InvestigationHost } {
+        let batch = sample_batch()
+        batch.messages[0].is_direct_one_on_one = false
+        batch.messages[0].mentions = [domain.Participant { name: "Alex Smith", email: "me@example.com" }]
+        let context = personal()
+        let no_ask = r#"{"directlyAddressed":false,"requiresAction":false,"urgency":"low","reason":"FYI"}"#
+        let card = as_card(run_batch(batch, context, [reply(.Triage, no_ask)])?)?
+        assert card.summary == "FYI" && card.actions.is_empty()
+        context.mutes.push(domain.Mute {
+            source: .Teams, kind: .Sender, target_id: "sam@example.com", label: "Sam",
+            muted_at: std.time.Timestamp { ns: 0 }, expires_at: .None,
+        })
+        let muted = run_batch(batch, context, [])?
+        assert muted.decision is .Quiet { outcome: .DroppedByFilter, reason: "muted_sender" }
+        assert muted.requests.is_empty() && muted.progress.is_empty()
+    }
+}
+
+test "an unclear chat ask reads further back until it is clear, and mail reads the whole thread" {
+    provide { InvestigationHost } {
+        let unclear = r#"{"directlyAddressed":true,"requiresAction":true,"urgency":"low","reason":"Vague","needsMoreContext":true}"#
+        let lines: Vec<str> = []
+        for i in 0..200 { lines.push("line-$i.") }
+        let work = std.sync.Shared.new_mutex(fakes.WorkIqState { context: lines })
+        defer std.sync.Shared.release_mutex(move work)
+        let ai = std.sync.Shared.new_mutex(fakes.CopilotState { replies: [reply(.Triage, unclear), reply(.Triage, ASK)] })
+        defer std.sync.Shared.release_mutex(move ai)
+        let traces: Vec<domain.Trace> = []
+        provide { fakes.WorkIq.Fake(work.share()), fakes.Copilot.Fake(ai.share()) } {
+            assert run_triage(sample_batch(), .None, personal(), "chat", mut traces)?.ask == "Check PR 42"
+            // A failed second look keeps the first answer.
+            ai.with_mutex(|mut s: fakes.CopilotState| { s.replies = [reply(.Triage, unclear)] })
+            assert run_triage(sample_batch(), .None, personal(), "kept", mut traces)?.reason == "Vague"
+            // Nothing earlier exists, so there is no second look.
+            work.with_mutex(|mut s: fakes.WorkIqState| { s.context = ["only"] })
+            ai.with_mutex(|mut s: fakes.CopilotState| { s.replies = [reply(.Triage, unclear), reply(.Triage, ASK)] })
+            assert run_triage(sample_batch(), .None, personal(), "short", mut traces)?.reason == "Vague"
+            let mail = sample_batch()
+            mail.source = .Outlook
+            let _ = run_triage(mail, .None, personal(), "mail", mut traces)?
+        }
+        let prompts = ai.with_mutex(|mut s: fakes.CopilotState| -> Vec<domain.CompletionRequest> { s.requests.clone() })
+        assert !prompts[0].user_prompt.contains("line-191.") && prompts[0].user_prompt.contains("line-192.")
+        assert !prompts[1].user_prompt.contains("line-167.") && prompts[1].user_prompt.contains("line-168.")
+        let calls = work.with_mutex(|mut s: fakes.WorkIqState| -> Vec<str> { s.calls.clone() })
+        let limits: Vec<str> = []
+        for c in calls { limits.push(c[c.rfind(" ")? + 1..].clone()) }
+        assert limits == ["8", "32", "8", "32", "8", "32", "128"]
+    }
+}

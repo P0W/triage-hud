@@ -1,0 +1,215 @@
+namespace domain;
+
+pub const SCHEMA_VERSION: u32 = 1
+
+@derive(Eq)
+pub struct UserSettings {
+    pub display_name: str = ""
+    /// Monitoring stays off until this is set.
+    pub email: str = ""
+    pub aliases: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct McpSettings {
+    /// Empty means auto-discovery.
+    pub ghcp_mcp_config_path: str = ""
+    pub workiq_server_key: str = "workiq"
+    pub ado_server_key: str = "ado"
+    pub request_timeout_secs: u64 = 45
+    pub max_retries: u32 = 3
+    /// Operation name to tool name; only tools the write policy allows are accepted.
+    pub tool_overrides: Vec<NameValue> = []
+}
+
+pub fn McpSettings.tool_override(s: McpSettings, operation: str) -> Option<str> {
+    for o in s.tool_overrides {
+        if o.name == operation { return .Some(o.value.clone()) }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum OutOfScopeBugPolicy { Skip, PoliteRedirect }
+
+pub fn OutOfScopeBugPolicy.name(p: OutOfScopeBugPolicy) -> str {
+    match p { .Skip => "skip", .PoliteRedirect => "polite_redirect" }
+}
+
+@derive(Eq)
+pub struct AdoScopeSettings {
+    pub enabled: bool = true
+    pub organization: str = ""
+    pub projects: Vec<str> = []
+    pub area_paths: Vec<str> = []
+    pub default_repos: Vec<str> = []
+    pub org_leader_name: str = ""
+    pub org_leader_email: str = ""
+    pub out_of_scope_bug_policy: OutOfScopeBugPolicy = .PoliteRedirect
+    pub org_hierarchy_cache_hours: u64 = 24
+}
+
+/// A Copilot model id per role; empty means Automatic (`choose_model`).
+@derive(Eq)
+pub struct ModelSettings {
+    pub triage_model: str = ""
+    pub planner_model: str = ""
+    pub specialist_model: str = ""
+    pub synthesizer_model: str = ""
+    pub verifier_model: str = ""
+    pub refine_model: str = ""
+}
+
+@derive(Copy, Eq)
+pub struct AgentSettings {
+    pub max_concurrent_investigations: u64 = 6
+    pub max_parallel_subagents: u64 = 5
+    /// 0 sets no limit.
+    pub max_specialist_tool_turns: u32 = 0
+    /// How long a Specialist may go without progress, not its whole length.
+    pub specialist_timeout_secs: u64 = 600
+    pub max_verification_rounds: u32 = 2
+    pub strict_citation_verification: bool = true
+    /// Let research run commands and scripts on this PC with the user's sign-ins.
+    pub local_checks: bool = false
+}
+
+@derive(Eq)
+pub struct PollingSettings {
+    pub interval_secs: u64 = 45
+    pub teams_debounce_secs: u64 = 12
+    pub teams_debounce_max_wait_secs: u64 = 45
+    pub wake_lookback_minutes: u64 = 120
+    pub max_items_per_poll: u64 = 25
+    /// Outlook mail the user has already read is skipped unless this is on.
+    pub include_read_mail: bool = false
+    pub enabled_sources: Vec<Source> = [.Teams, .Outlook]
+}
+
+@derive(Eq)
+pub struct FilterSettings {
+    pub outlook_direct_to_max_recipients: u64 = 5
+    pub triage_thread_context_messages: u64 = 8
+    pub ignored_sender_patterns: Vec<str> = ["^noreply@", "^no-reply@", "^donotreply@", "^azuredevops@", "notifications@"]
+    pub vip_emails: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+pub enum PositionMode { BottomRight, CursorClamped }
+
+pub fn PositionMode.name(m: PositionMode) -> str {
+    match m { .BottomRight => "bottom_right", .CursorClamped => "cursor_clamped" }
+}
+
+/// The least solid the Panel's background may be, so its text stays readable.
+pub const MIN_OPACITY_PERCENT: u32 = 20
+pub const MAX_OPACITY_PERCENT: u32 = 100
+
+@derive(Eq)
+pub struct OverlaySettings {
+    pub hotkey: str = "Alt+Shift+Space"
+    pub position_mode: PositionMode = .BottomRight
+    pub width_px: u32 = 460
+    pub max_height_px: u32 = 420
+    /// How solid the Panel's background is; the desktop shows through the rest.
+    pub opacity_percent: u32 = 55
+    pub queue_during_screen_share: bool = true
+    pub queue_during_focus_assist: bool = true
+    pub check_stale_before_send: bool = true
+    pub auto_expire_hours: u64 = 24
+    /// Keeps a small light on screen when no Card needs the user.
+    pub show_orb: bool = true
+    pub reduced_motion: bool = false
+}
+
+/// How long history is kept. Pending work, open or partly sent Cards and Unconfirmed
+/// attempts are never pruned.
+@derive(Copy, Eq)
+pub struct RetentionSettings {
+    /// Message records, Traces, closed Cards, settled send attempts and sent ids.
+    pub records_days: u64 = 90
+    pub audit_days: u64 = 365
+    pub logs_days: u64 = 30
+}
+
+/// How replies in Teams and Outlook are reviewed and sent.
+@derive(Eq)
+pub struct ReplySettings {
+    /// Leaves the reply open in Outlook or Teams for the user to send there. Replies to a group
+    /// chat's thread are always reviewed here, as Teams cannot open a draft inside a thread.
+    pub review_in_app: bool = true
+    /// Added in small print under each reply; `{first_name}` or `{name}` is the user. Empty adds nothing.
+    pub caption: str = "🤖 Drafted for {first_name}"
+    /// The Teams chat service that threaded replies are posted to. Empty sends no replies to group chats.
+    pub teams_api_url: str = ""
+}
+
+@derive(Eq)
+pub struct Settings {
+    pub schema_version: u32 = 1
+    /// Shows what people ask for. Nothing is sent except a reply the user starts and approves.
+    pub monitor_only: bool = true
+    pub user: UserSettings = UserSettings {}
+    pub mcp: McpSettings = McpSettings {}
+    pub ado_scope: AdoScopeSettings = AdoScopeSettings {}
+    pub models: ModelSettings = ModelSettings {}
+    pub agents: AgentSettings = AgentSettings {}
+    pub polling: PollingSettings = PollingSettings {}
+    pub filter: FilterSettings = FilterSettings {}
+    pub overlay: OverlaySettings = OverlaySettings {}
+    pub replies: ReplySettings = ReplySettings {}
+    pub retention: RetentionSettings = RetentionSettings {}
+}
+
+/// Monitoring cannot start until the user's work email is set.
+pub fn Settings.is_monitoring_ready(s: Settings) -> bool {
+    s.user.email.trim().len() > 0
+}
+
+/// The small print for the user's replies; empty adds nothing.
+pub fn Settings.reply_caption(s: Settings) -> str {
+    let name = s.user.display_name.trim().clone()
+    if name.is_empty() { name = s.user.email.trim().clone() }
+    s.replies.caption.trim().replace("{first_name}", first_name(name)).replace("{name}", name).trim().clone()
+}
+
+/// The given name in "First Last" or "Last, First".
+priv fn first_name(name: str) -> str {
+    let given = name.clone()
+    let start = (name.find(",") ?? name.len()) + 1
+    if start < name.len() {
+        let after = name[start..name.len()].trim().clone()
+        if !after.is_empty() { given = after }
+    }
+    for word in given.split_whitespace() { return word.clone() }
+    given
+}
+
+/// The user's sign-in is sent to this address, so it may only be Microsoft's.
+priv fn is_teams_api(url: str) -> bool {
+    for host in ["teams.cloud.microsoft", "teams.microsoft.com"] {
+        if url.starts_with("https://$host/api/") { return !url.contains("..") && !url.contains("?") && !url.contains("#") }
+    }
+    false
+}
+
+pub fn Settings.validate(s: Settings) -> () fails { AppError } {
+    if !s.replies.teams_api_url.is_empty() && !is_teams_api(s.replies.teams_api_url) {
+        fail AppError.Config("replies.teams_api_url must be under https://teams.cloud.microsoft/api/ or https://teams.microsoft.com/api/")
+    }
+    if s.polling.interval_secs < 10 {
+        fail AppError.Config("polling.interval_secs must be at least 10 seconds")
+    }
+    if s.agents.max_concurrent_investigations == 0 {
+        fail AppError.Config("agents.max_concurrent_investigations must be >= 1")
+    }
+    if s.agents.max_parallel_subagents == 0 {
+        fail AppError.Config("agents.max_parallel_subagents must be >= 1")
+    }
+    if s.overlay.width_px < 360 || s.overlay.max_height_px < 240 {
+        fail AppError.Config("overlay dimensions are too small")
+    }
+    if s.overlay.opacity_percent < MIN_OPACITY_PERCENT || s.overlay.opacity_percent > MAX_OPACITY_PERCENT {
+        fail AppError.Config("overlay.opacity_percent must be from $MIN_OPACITY_PERCENT to $MAX_OPACITY_PERCENT")
+    }
+}

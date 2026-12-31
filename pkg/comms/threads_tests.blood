@@ -1,0 +1,89 @@
+namespace comms;
+
+// Replies in a Teams thread, against a fake chat service written in Python.
+
+const CHAT: str = "19:abc@thread.v2"
+
+const CHAT_SERVER: str = r#"
+import json, os, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
+mode, log = sys.argv[1], sys.argv[2]
+threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()
+CHAT = "19:abc@thread.v2"
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def answer(self, status, value):
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.headers["Authorization"] != "Bearer tok": return self.answer(401, {})
+        path = unquote(self.path.split("?")[0])
+        if path.endswith("/conversations/" + CHAT):
+            kind = "meeting" if mode == "meeting" else "chat"
+            return self.answer(200, {"id": CHAT, "threadProperties": {"threadType": kind}})
+        chat = "19:other@thread.v2" if mode == "elsewhere" else CHAT
+        value = {"id": path.split("/")[-1], "conversationid": chat}
+        if mode == "threaded": value["rootMessageId"] = 100
+        self.answer(200, value)
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with open(log, "a") as f:
+            f.write("post %s %s %s\n" % (self.path, body["rootMessageId"], body["content"]))
+        self.answer(502 if mode == "bad_gateway" else 201, {"id": 555})
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_address[1], flush=True)
+server.serve_forever()
+"#
+
+/// The new message's id, "no threads", or the kind of failure.
+priv fn posted(url: str, token: str, known_root: Option<str>) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    try {
+        post_in_thread(url, token, CHAT, "200", known_root, "<p>Hi</p>")? ?? "no threads"
+    } catch {
+        domain.AppError.McpToolError { .. } => "refused",
+        domain.AppError.McpUnconfirmed { .. } => "unconfirmed",
+        domain.AppError.McpAuthExpired { .. } => "sign in",
+        e => "other: ${e.message()}",
+    }
+}
+
+test "a reply is posted once in the thread of the message, or not at all" {
+    provide { LiveHost, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer remove_dir(move dir)
+        let threaded = "post /mcp/users/ME/conversations/19%3Aabc%40thread.v2;messageid=100/messages 100 <p>Hi</p>"
+        let starts_one = "post /mcp/users/ME/conversations/19%3Aabc%40thread.v2;messageid=200/messages 200 <p>Hi</p>"
+        let cases: Vec<(str, str, Option<str>, str, Vec<str>)> = [
+            ("threaded", "tok", .None, "555", [threaded]),
+            ("plain", "tok", .None, "555", [starts_one.clone()]),
+            ("meeting", "tok", .None, "no threads", []),
+            // The message is in another thread, or another chat, than the Card says.
+            ("threaded", "tok", .Some("101"), "refused", []),
+            ("elsewhere", "tok", .None, "refused", []),
+            ("plain", "expired", .None, "sign in", []),
+            ("bad_gateway", "tok", .None, "unconfirmed", [starts_one]),
+        ]
+        for i in 0..cases.len() {
+            let case = cases[i].clone()
+            let home = std.path.join(dir.path(), "$i")
+            std.sys.Fs.make_dir_all(home)?
+            let fake = start_fake(home, CHAT_SERVER, case.0)
+            defer stop(move fake)
+            assert posted(fake.url, case.1, case.2) == case.3
+            assert lines_of(fake.log, "post ") == case.4
+        }
+    }
+}
+
+test "a token is taken only from a successful sign-in" {
+    assert token_in("{\"accessToken\":\"abc\",\"expires_on\":1}") == .Some("abc")
+    assert token_in("{\"accessToken\":\"\"}") is .None
+    assert token_in("ERROR: Please run 'az login'") is .None
+}

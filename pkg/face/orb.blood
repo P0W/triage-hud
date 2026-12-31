@@ -1,0 +1,60 @@
+namespace face;
+
+/// Draw the 64×64 Orb; a click opens the Panel.
+pub fn draw_orb(s: State, mut v: ui.View<Msg>) {
+    let state = match s.update {
+        .Some(u) => orb_state(u),
+        .None => OrbState.Idle,
+    }
+    let count = match s.update {
+        .Some(u) => u.cards.len(),
+        .None => 0,
+    }
+    let still = s.reduced_motion()
+    // The disc swells when the count changes, then settles.
+    let settled = if still { count.to_f32() } else { v.spring("pop", count.to_f32(), motion.SNAP) }
+    let swell = std.f32.min(std.f32.abs(count.to_f32() - settled) * 6.0, 4.0)
+    let hex = orb_hex(state)
+    let frame = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BASE, 0.68)), radius: 32.0 })
+    v.stack("root", ui.Box { style: frame, w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 64.0 } }) { v =>
+        v.canvas("orb", ui.Size { w: 64.0, h: 64.0 }) { c, _ =>
+            let center = ui.canvas.Pt.new(32.0, 32.0)
+            let r = 17.0 + swell
+            disc(mut c, center, r + 10.0, tint(hex, 0.10))
+            disc(mut c, center, r + 5.0, tint(hex, 0.18))
+            disc(mut c, center, r, tint(hex, if state == .Idle || state == .Paused { 0.45 } else { 0.9 }))
+            disc(mut c, ui.canvas.Pt.new(27.0, 26.0), r * 0.35, tint(WHITE, 0.16))
+            match state {
+                .Investigating(_) | .Checking => {
+                    let drift: ui.canvas.Drift = if still { .Still } else { .Spin { rad_per_s: 3.0 } }
+                    c.arc(center, r + 5.0, 0.0, 1.9, ui.canvas.StrokeStyle { width: 2.5, ink: solid(hex), drift })
+                    c.arc(center, r + 5.0, 3.14, 5.04, ui.canvas.StrokeStyle { width: 2.5, ink: tint(hex, 0.7), drift })
+                },
+                .Paused => {
+                    c.line(ui.canvas.Pt.new(28.0, 25.0), ui.canvas.Pt.new(28.0, 39.0), ui.canvas.StrokeStyle { width: 4.0, ink: solid(TEXT) })
+                    c.line(ui.canvas.Pt.new(36.0, 25.0), ui.canvas.Pt.new(36.0, 39.0), ui.canvas.StrokeStyle { width: 4.0, ink: solid(TEXT) })
+                },
+                .Trouble => {
+                    c.line(ui.canvas.Pt.new(32.0, 23.0), ui.canvas.Pt.new(32.0, 34.0), ui.canvas.StrokeStyle { width: 4.0, ink: solid(BASE) })
+                    disc(mut c, ui.canvas.Pt.new(32.0, 40.0), 2.5, solid(BASE))
+                },
+                _ => {},
+            }
+        }
+        if badge_text(count) is .Some(text) {
+            v.col("badge-slot", ui.Box { w: .Fill, h: .Fill, align: .End }) { v =>
+                let badge = v.style(ui.Style {
+                    bg: paint(TEXT),
+                    radius: 10.0,
+                    border: paint(BASE),
+                    border_w: 2.0,
+                })
+                v.col("badge", ui.Box { style: badge, w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center }) { v =>
+                    let style = ink(mut v, BASE, strong(10.0))
+                    v.text("count", text, style)
+                }
+            }
+        }
+    }
+    v.on_click(Msg.Do { act: .Open, settings: false })
+}

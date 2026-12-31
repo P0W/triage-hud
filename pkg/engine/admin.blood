@@ -1,0 +1,223 @@
+namespace engine;
+
+fn model_choices(settings: domain.ModelSettings, models: Vec<domain.ModelInfo>) -> Vec<api.ModelUse> {
+    if models.is_empty() { return [] }
+    let roles: Vec<(str, domain.ModelRole, str)> = [
+        ("triage_model", .Triage, settings.triage_model.clone()),
+        ("planner_model", .Planner, settings.planner_model.clone()),
+        ("specialist_model", .Specialist(.ThreadContext), settings.specialist_model.clone()),
+        ("synthesizer_model", .Synthesizer, settings.synthesizer_model.clone()),
+        ("verifier_model", .Verifier, settings.verifier_model.clone()),
+        ("refine_model", .Refine, settings.refine_model.clone()),
+    ]
+    let synthesizer = ""
+    let choices: Vec<api.ModelUse> = []
+    for item in roles {
+        let (setting, role, preferred) = item
+        let choice = if role == domain.ModelRole.Verifier {
+            domain.choose_verifier_model(preferred, synthesizer, models, [])
+        } else {
+            domain.choose_model(role, preferred, models, [])
+        }
+        if role == domain.ModelRole.Synthesizer { synthesizer = choice.model_id.clone() }
+        choices.push(api.ModelUse {
+            setting: setting.clone(), model_id: choice.model_id.clone(), name: choice.name.clone(),
+            unavailable: choice.unavailable.clone(),
+        })
+    }
+    choices
+}
+
+/// Looks up who is signed in while the work email is blank, so the user need not type it.
+fn find_profile(mut s: Session) {
+    if s.settings.is_monitoring_ready() || s.finding_profile { return }
+    s.finding_profile = true
+    s.action_jobs.push(.Profile(s.settings.mcp.clone()))
+}
+
+/// A failed lookup leaves the fields blank; the connection's own status says what is wrong.
+fn finish_profile(mut s: Session, mcp: domain.McpSettings, outcome: Result<domain.UserSettings, domain.AppError>) {
+    s.finding_profile = false
+    if s.settings.mcp != mcp {
+        find_profile(mut s)
+        return
+    }
+    if outcome is .Ok(user) { s.profile = .Some(user.clone()) }
+}
+
+priv fn save_text(path: str, text: str) needs { std.sys.Fs } fails { domain.AppError } {
+    std.sys.Fs.write_atomic(path, text) catch { e => fail domain.AppError.Io("$e") }
+}
+
+priv fn save_settings(mut s: Session, settings: domain.Settings)
+    needs { ports.Store, ports.Shell, ports.WorkIq, ports.Ado, std.sys.Fs }
+    fails { domain.AppError }
+{
+    if s.settings_error is .Some(problem) { fail domain.AppError.Config(problem.clone()) }
+    let encoded = settings.to_toml()
+    // TOML rejects duplicate override keys and integers outside its signed range.
+    // Never replace a working file with one that cannot be reopened.
+    let _ = domain.Settings.from_toml(encoded)?
+    // A send must finish against the very same MCP targets that were approved.
+    for card in ports.Store.active_cards()? {
+        if card.status == .Executing { fail domain.AppError.Config("Finish sending before changing settings") }
+    }
+    let changed = settings.overlay.hotkey != s.settings.overlay.hotkey
+    let registered = false
+    try {
+        ports.WorkIq.configure(settings)?
+        ports.Ado.configure(settings)?
+        if changed {
+            ports.Shell.set_hotkey(settings.overlay.hotkey)?
+            registered = true
+        }
+        save_text(s.paths.config_file(), encoded)?
+    } catch {
+        e => {
+            // Configure can change the client even on failure. Restore both independently.
+            let problems: Vec<str> = []
+            ports.WorkIq.configure(s.settings) catch { err => problems.push(err.message()) }
+            ports.Ado.configure(s.settings) catch { err => problems.push(err.message()) }
+            if registered {
+                ports.Shell.set_hotkey(s.settings.overlay.hotkey) catch { err => problems.push(err.message()) }
+            }
+            if !problems.is_empty() {
+                fail domain.AppError.Config("${e.message()}; restoring previous settings: ${std.text.join(problems, "; ")}")
+            }
+            fail e
+        },
+    }
+    if s.settings.ado_scope != settings.ado_scope { s.org_sync = .None }
+    s.settings = settings.clone()
+    s.first_run = false
+    s.mcp_report = .None
+    s.health.workiq_ok = ports.WorkIq.health().connected
+    s.health.ado_ok = ports.Ado.health().connected
+    s.health.last_error = .None
+    start_probe(mut s)
+    find_profile(mut s)
+    notify(mut s, "SETTINGS_SAVED", "Settings saved")
+}
+
+priv fn search_history(mut s: Session, text: str) needs { ports.Store } fails { domain.AppError } {
+    s.search_query = text.clone()
+    s.history_cards = []
+    s.search_hits = []
+    let hits = ports.Store.search_history(text, 100)?
+    let ids: Vec<str> = []
+    for hit in hits {
+        let .Some(id) = hit.card_id else { continue }
+        if ids.contains(id) { continue }
+        ids.push(id.clone())
+        if ports.Store.card(id)? is .Some(card) {
+            s.history_cards.push(api.HistoryCard { card_id: id.clone(), revision: card.revision, status: card.status })
+        }
+    }
+    s.search_hits = hits
+}
+
+priv fn sync_org(mut s: Session, force: bool) needs { ports.Store, std.sys.Clock } fails { domain.AppError } {
+    let scope = s.settings.ado_scope.clone()
+    let leader = scope.org_leader_email.trim()
+    if !scope.enabled || leader.is_empty() {
+        s.org_sync = .None
+        if force {
+            s.org_sync = .Some(domain.OrgSyncSummary { leader_email: "", member_count: 0, synced_at: std.sys.Clock.wall() })
+        }
+        return
+    }
+    if s.syncing_org { return }
+    if !force && ports.Store.org_synced_at(leader)? is .Some(last) {
+        let age = std.sys.Clock.wall().ns - last.ns
+        if age >= 0 && (age / 3_600_000_000_000).to_u64() < scope.org_hierarchy_cache_hours {
+            let count = ports.Store.org_members(leader)?.members.len()
+            s.org_sync = .Some(domain.OrgSyncSummary { leader_email: leader.clone(), member_count: count, synced_at: last })
+            return
+        }
+    }
+    s.syncing_org = true
+    s.action_jobs.push(.SyncOrg { leader: leader.clone(), name: scope.org_leader_name.clone(), mcp: s.settings.mcp.clone() })
+}
+
+fn maybe_sync_org(mut s: Session) needs { ports.Store, std.sys.Clock } fails { domain.AppError } {
+    sync_org(mut s, false)?
+}
+
+fn finish_org(mut s: Session, leader: str, mcp: domain.McpSettings, result: Result<domain.OrgHierarchy, domain.AppError>)
+    needs { ports.Store, std.sys.Clock }
+    fails { domain.AppError }
+{
+    s.syncing_org = false
+    if leader != s.settings.ado_scope.org_leader_email.trim() || mcp != s.settings.mcp || !s.settings.ado_scope.enabled { return }
+    let hierarchy = match result {
+        .Ok(h) => h.clone(),
+        .Err(e) => fail e.clone(),
+    }
+    let now = std.sys.Clock.wall()
+    ports.Store.replace_org_hierarchy(leader, hierarchy, now)?
+    s.org_sync = .Some(domain.OrgSyncSummary { leader_email: leader.clone(), member_count: hierarchy.members.len(), synced_at: now })
+    if !hierarchy.complete { notify(mut s, "ORG_INCOMPLETE", "The organization lookup was incomplete. Missing members have unknown scope.") }
+}
+
+/// Nothing else shows whether Azure DevOps works: research reaches it through Copilot.
+fn start_probe(mut s: Session) {
+    if s.probing { return }
+    s.probing = true
+    s.action_jobs.push(.Probe(s.settings.mcp.clone()))
+}
+
+fn finish_probe(mut s: Session, settings: domain.McpSettings, report: domain.McpHealthReport) {
+    s.probing = false
+    if s.settings.mcp != settings {
+        start_probe(mut s)
+        return
+    }
+    s.health.workiq_ok = report.workiq.connected
+    s.health.ado_ok = report.ado.connected
+    s.mcp_report = .Some(report.clone())
+    if report.workiq.connected && (s.announce_probe || s.profile is .None) { find_profile(mut s) }
+    if s.announce_probe {
+        s.announce_probe = false
+        notify(mut s, "MCP_TESTED", "Connection test finished")
+    }
+}
+
+fn handle_admin(mut s: Session, command: api.Command) -> domain.Reveal
+    needs { ports.Store, ports.Shell, ports.WorkIq, ports.Ado, std.sys.Clock, std.sys.Fs }
+    fails { domain.AppError }
+{
+    match command {
+        .SaveSettings(settings) => {
+            let previous = s.settings.retention.logs_days
+            save_settings(mut s, settings)?
+            if previous != s.settings.retention.logs_days { maintain_logs(mut s, std.sys.Clock.wall()) }
+        },
+        .SaveStyle(text) => {
+            save_text(s.paths.style_file(), text)?
+            s.style_md = text.clone()
+            notify(mut s, "STYLE_SAVED", "Style saved")
+        },
+        .TestMcpConnections => {
+            s.announce_probe = true
+            start_probe(mut s)
+        },
+        .RefreshOrgHierarchy => sync_org(mut s, true)?,
+        .QueryAudit(query) => {
+            s.audit_error = .None
+            s.audit = ports.Store.query_audit(query) catch {
+                e => {
+                    s.audit_error = .Some(e.message())
+                    []
+                },
+            }
+        },
+        .ListMutes => s.mutes = ports.Store.active_mutes(std.sys.Clock.wall())?,
+        .RemoveMute(id) => {
+            ports.Store.remove_mute(id)?
+            s.mutes = ports.Store.active_mutes(std.sys.Clock.wall())?
+        },
+        .SearchHistory(text) => search_history(mut s, text)?,
+        _ => {},
+    }
+    .Keep
+}

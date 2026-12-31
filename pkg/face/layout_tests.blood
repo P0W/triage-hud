@@ -1,0 +1,46 @@
+namespace face;
+
+priv fn draw_scene(s: State, mut v: ui.View<Msg>) {
+    if s.settings_open { draw_settings(s, mut v) }
+    else if current_view(s) == domain.View.Orb { draw_orb(s, mut v) }
+    else { draw_panel(s, mut v) }
+}
+
+test "a quiet HUD and Orb schedule no more frames after drawing" {
+    for scene in ["empty", "orb_idle", "orb_paused"] {
+        for software in [false, true] {
+            let assert .Some(s) = demo(scene)
+            s.software = software
+            let size = if scene == "empty" { s.panel_size() } else { ui.Size.new(64.0, 64.0) }
+            let w = ui.Scene.new<Msg>(size.w, size.h)
+            w.prefer(if software { .Instant } else { .Full })
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scene)
+            assert !w.wants_frame() && !settle(mut s) && s.outbox.is_empty()
+            assert w.step_with(s, mut sh, ui.OutlineText {}, draw_scene) is .Idle
+            assert sh.presented == 1
+        }
+    }
+}
+
+test "no scene has overlapping, clipped, overflowing or duplicated elements" {
+    let problems: str = ""
+    for name in demo_scenes() {
+        let s = opened(name)
+        let size: (f32, f32) = match demo_window(name) {
+            .Panel => (s.panel_size().w, s.panel_size().h),
+            .Settings => (760.0, 640.0),
+            .Orb => (64.0, 64.0),
+        }
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.new<Msg>(size.0, size.1)
+        w.prefer(.Instant)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scene)
+        for f in ui.lint_layout(w, ui.LayoutLintConfig {}) {
+            // The settings sidebar is left-aligned on purpose.
+            if f.rule == .PillPadAsymmetry && f.rect.x < 30.0 { continue }
+            std.text.push(mut problems, " $name:${ui.LayoutRule.slug(f.rule)}@${f.rect.x.to_u64()},${f.rect.y.to_u64()};")
+        }
+    }
+    assert problems == ""
+}

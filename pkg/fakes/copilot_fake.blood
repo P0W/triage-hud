@@ -1,0 +1,58 @@
+namespace fakes;
+
+@derive(Eq)
+pub struct ScriptedReply {
+    pub role: domain.ModelRole
+    pub text: str
+    pub model: str = ""
+    pub tools_called: Vec<str> = []
+    pub scope_verdicts: Vec<domain.WorkItemScopeVerdict> = []
+    pub failure: Option<domain.AppError> = .None
+}
+
+/// Replies are handed out in order, per role; a role with none left fails.
+pub struct CopilotState {
+    pub replies: Vec<ScriptedReply> = []
+    pub requests: Vec<domain.CompletionRequest> = []
+    pub auth: domain.CopilotAuthStatus = domain.CopilotAuthStatus { authenticated: true, account_login: .Some("tester"), error_hint: .None }
+    pub models: Vec<domain.ModelInfo> = []
+    pub stopped: bool = false
+}
+
+pub layer Copilot.Fake(move state: std.sync.Shared<std.sync.Mutex<CopilotState>>): ports.Copilot {
+    fn complete(request: domain.CompletionRequest) -> domain.CompletionResponse fails { domain.AppError } {
+        let reply = state.with_mutex(|mut s: CopilotState| -> Option<ScriptedReply> {
+            s.requests.push(request.clone())
+            let taken: Option<ScriptedReply> = .None
+            let rest: Vec<ScriptedReply> = []
+            for r in s.replies {
+                if taken is .None && r.role == request.role { taken = .Some(r.clone()) } else { rest.push(r.clone()) }
+            }
+            s.replies = rest
+            taken
+        })
+        match reply {
+            .Some(r) => {
+                if r.failure is .Some(e) { fail e.clone() }
+                domain.CompletionResponse {
+                    text: r.text.clone(), duration_ms: 1, model: r.model.clone(),
+                    tools_called: r.tools_called.clone(), scope_verdicts: r.scope_verdicts.clone(),
+                }
+            },
+            .None => fail domain.AppError.CopilotRuntime("no scripted reply for ${request.role.name()}"),
+        }
+    }
+    fn auth_status() -> domain.CopilotAuthStatus {
+        state.with_mutex(|mut s: CopilotState| -> domain.CopilotAuthStatus { s.auth.clone() })
+    }
+    fn list_models() -> Vec<domain.ModelInfo> fails { domain.AppError } {
+        state.with_mutex(|mut s: CopilotState| -> Vec<domain.ModelInfo> { s.models.clone() })
+    }
+    fn reconnect() -> domain.CopilotAuthStatus {
+        state.with_mutex(|mut s: CopilotState| -> domain.CopilotAuthStatus { s.auth.clone() })
+    }
+    fn shutdown() -> Option<domain.AppError> {
+        state.with_mutex(|mut s: CopilotState| -> () { s.stopped = true })
+        .None
+    }
+}

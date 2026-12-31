@@ -1,0 +1,149 @@
+namespace brain;
+
+/// What the Brain decides about one Batch.
+pub enum Decision {
+    /// No Card; the Messages are finished with this outcome.
+    Quiet { outcome: domain.MessageOutcome, reason: str }
+    Card(domain.Card)
+    /// The Batch repeats a request on an open Card.
+    Join { card_id: str, repeat: domain.Card }
+}
+
+/// The facts one Investigation works from, gathered by the Engine.
+pub struct Context {
+    pub settings: domain.Settings
+    pub style_md: str
+    pub mutes: Vec<domain.Mute> = []
+    pub open_cards: Vec<domain.Card> = []
+    pub org_members: Vec<domain.OrgMember> = []
+    pub hierarchy_complete: bool = false
+    pub sent: Vec<domain.SentRecord> = []
+}
+
+/// Filter, Triage, Investigation and joining for one Batch.
+pub fn investigate(batch: domain.Batch, context: Context) -> Decision
+    needs { ports.Copilot, ports.WorkIq, ports.Ado, ports.Progress, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { domain.AppError }
+{
+    let named: Option<domain.Message> = match filter_batch(batch, context) {
+        .Drop(reason) => return .Quiet { outcome: .DroppedByFilter, reason: reason.clone() },
+        .Named(m) => .Some(m.clone()),
+        .Pass => .None,
+    }
+    let id = try { std.Uuid.v7()?.text() } catch {
+        std.os.Errno { .. } => fail domain.AppError.Platform("Could not create an investigation id"),
+    }
+    let progress = domain.InvestigationView {
+        investigation_id: id.clone(), source: batch.source, conversation_id: batch.conversation_id.clone(),
+        label: latest(batch).subject_or_channel.clone(), round: 0, verdict: .None,
+    }
+    ports.Progress.update(progress)
+    let result = try { decide(batch, named, context, progress)? } catch {
+        e => {
+            ports.Progress.finished(batch.source, id)
+            fail e
+        },
+    }
+    ports.Progress.finished(batch.source, id)
+    result
+}
+
+fn decide(batch: domain.Batch, named: Option<domain.Message>, context: Context, progress: domain.InvestigationView) -> Decision
+    needs { ports.Copilot, ports.WorkIq, ports.Ado, ports.Progress, std.sys.Clock, std.tasks.Tasks }
+    fails { domain.AppError }
+{
+    let traces: Vec<domain.Trace> = []
+    let triage = run_triage(batch, named, context, progress.investigation_id, mut traces)?
+    let needs_action = triage.directly_addressed && triage.requires_action
+    if !needs_action && named is .None {
+        return .Quiet { outcome: .DroppedByTriage, reason: triage.reason.clone() }
+    }
+    if needs_action {
+        if !context.settings.monitor_only {
+            return investigate_ask(batch, named, context, triage, progress.clone(), move traces)?
+        }
+        // Nothing can be sent, so failed research costs only its findings: still show the ask.
+        match try investigate_ask(batch, named, context, triage, progress.clone(), traces.clone()) {
+            .Ok(found) => return found,
+            .Err(e) => {
+                let nothing = domain.CompletionResponse { text: "", duration_ms: 0 }
+                traces.push(trace("${progress.investigation_id}-research", 1, .Synthesizer, nothing, failure_status(e),
+                    "Research failed (${e.code()}); showing the ask without it"))
+            },
+        }
+    }
+    let card = ask_card(batch, named, triage, progress.investigation_id)
+    card.traces = traces
+    show_or_join(move card, context)
+}
+
+fn investigate_ask(
+    batch: domain.Batch, named: Option<domain.Message>, context: Context, triage: domain.TriageDecision,
+    move progress: domain.InvestigationView, move traces: Vec<domain.Trace>,
+) -> Decision
+    needs { ports.Copilot, ports.WorkIq, ports.Ado, ports.Progress, std.sys.Clock, std.tasks.Tasks }
+    fails { domain.AppError }
+{
+    let settings = context.settings
+    let id = progress.investigation_id.clone()
+    let tasks = run_planner(id, batch, settings, triage, mut traces)?
+    let catalog = discover(context)
+    let reports: Vec<domain.SpecialistReport> = []
+    progress.round = 1
+    run_specialists(tasks, batch, settings, catalog, mut progress, mut reports, mut traces)
+    if skip_out_of_scope(settings.ado_scope, triage, reports) {
+        return .Quiet { outcome: .OutOfScopeSkipped, reason: "All referenced work items are outside Org scope" }
+    }
+
+    let base = ask_card(batch, named, triage, id)
+    let feedback: Vec<str> = []
+    loop {
+        let round = progress.round
+        let draft = ports.Copilot.complete(synthesizer_request(settings, context.style_md, batch, reports, feedback))?
+        // A revision replaces the proposal, not the original Message, Suggestions or Traces.
+        let card = domain.Card { verification_rounds: round, ..base.clone() }
+        synthesize(mut card, batch, settings.ado_scope.organization, reports, parse_synthesis(draft.text)?)
+        traces.push(trace("$id-synthesis-$round", round, .Synthesizer, draft, .Succeeded, card.summary))
+
+        let check = ports.Copilot.complete(verifier_request(settings, batch, reports, card, draft.model))?
+        let verdict = parse_verification(check.text)?
+        traces.push(trace("$id-verifier-$round", round, .Verifier, check, .Succeeded, verdict.audit_summary))
+        progress.verdict = .Some(verdict.verdict)
+        ports.Progress.update(progress)
+        if verdict.verdict == .Approved || round >= settings.agents.max_verification_rounds {
+            card.verifier_summary = verdict.audit_summary.clone()
+            if verdict.verdict == .Approved {
+                card.confidence = verdict.confidence
+            } else if !verdict.issues.is_empty() {
+                card.verifier_summary.push(" Caveats: ${join_with(verdict.issues, "; ")}")
+            }
+            card.traces = traces
+            if settings.monitor_only { suggest_only(mut card) }
+            return show_or_join(move card, context)
+        }
+
+        feedback = verdict.issues.clone()
+        progress.round += 1
+        progress.verdict = .None
+        if verdict.verdict == .NeedsMoreResearch {
+            run_specialists(verdict.follow_up_tasks, batch, settings, catalog, mut progress, mut reports, mut traces)
+        } else {
+            ports.Progress.update(progress)
+        }
+    }
+}
+
+/// Rewrite one Action's current Draft, leaving its enabled state alone. The metadata goes in the Refine Trace.
+pub fn refine_completion(card: domain.Card, action_id: str, instruction: str, context: Context) -> domain.CompletionResponse
+    needs { ports.Copilot }
+    fails { domain.AppError }
+{
+    for action in card.actions {
+        if action.id == action_id {
+            let request = refine_request(context.settings, context.style_md, card, action.current_draft, instruction)
+            let response = ports.Copilot.complete(request)?
+            return domain.CompletionResponse { text: response.text.trim().clone(), ..response }
+        }
+    }
+    fail domain.AppError.ActionNotFound(action_id.clone())
+}

@@ -1,0 +1,377 @@
+namespace comms;
+
+// Discovery and parsing of the user's GitHub Copilot `mcp.json`, and what may be shown of it.
+// The file is only ever read.
+
+const MAX_CONFIG_BYTES: u64 = 4194304
+
+struct LoadedConfig {
+    path: Option<str>
+    servers: Vec<domain.McpServer>
+}
+
+fn invalid_config(why: str) -> domain.AppError {
+    domain.AppError.Config("Invalid mcp.json: $why")
+}
+
+fn env_value(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+fn home_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("USERPROFILE") is .Some(h) { return .Some(h) }
+    std.sys.Env.var("HOME")
+}
+
+priv fn is_var_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Replaces `<open>NAME<close>` with the environment variable's value, or nothing when unset.
+priv fn expand(input: str, open: str, close: str) -> str needs { std.sys.Env } {
+    let out = ""
+    let i: u64 = 0
+    let copied: u64 = 0
+    while i + open.len() < input.len() {
+        if input.byte(i) != open.byte(0) || (open.len() == 2 && input.byte(i + 1) != open.byte(1)) {
+            i += 1
+            continue
+        }
+        let start = i + open.len()
+        let end = start
+        while end < input.len() && is_var_byte(input.byte(end)) { end += 1 }
+        if end == start || end >= input.len() || input.byte(end) != close.byte(0) {
+            i += 1
+            continue
+        }
+        out.push(input[copied..i])
+        out.push(env_value(input[start..end].clone()))
+        i = end + 1
+        copied = i
+    }
+    out.push(input[copied..input.len()])
+    out
+}
+
+fn expand_placeholders(input: str) -> str needs { std.sys.Env } {
+    expand(input, "$${", "}")
+}
+
+fn expand_path_vars(path: str) -> str needs { std.sys.Env } {
+    let expanded = expand(expand_placeholders(path), "%", "%")
+    if expanded.starts_with("~/") && home_dir() is .Some(home) {
+        return std.path.join(home, expanded[2..expanded.len()].clone())
+    }
+    expanded
+}
+
+/// The configured path, else the first existing well-known location, else the first candidate.
+fn config_path(configured: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = configured.trim().clone()
+    if trimmed.len() > 0 { return .Some(expand_path_vars(trimmed)) }
+    let candidates: Vec<str> = []
+    if home_dir() is .Some(home) {
+        candidates.push(std.path.join(std.path.join(home, ".copilot"), "mcp-config.json"))
+        candidates.push(std.path.join(std.path.join(home, ".copilot"), "mcp.json"))
+    }
+    if std.sys.Env.var("APPDATA") is .Some(appdata) {
+        candidates.push(std.path.join(std.path.join(appdata, "GitHub Copilot"), "mcp.json"))
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        candidates.push(std.path.join(std.path.join(xdg, "github-copilot"), "mcp.json"))
+    }
+    for c in candidates {
+        if file_exists(c) { return .Some(c.clone()) }
+    }
+    if candidates.is_empty() { return .None }
+    .Some(candidates[0].clone())
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn load_config(configured: str) -> LoadedConfig needs { std.sys.Env, std.sys.Fs } fails { domain.AppError } {
+    let .Some(path) = config_path(configured) else { return LoadedConfig { path: .None, servers: [] } }
+    if !file_exists(path) { return LoadedConfig { path: .Some(path), servers: [] } }
+    let text: str = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, MAX_CONFIG_BYTES)?
+        bytes.into_str_lossy()
+    } catch {
+        std.sys.IoError { kind, .. } => fail domain.AppError.Io("cannot read the MCP configuration '$path' ($kind)"),
+    }
+    let servers = parse_mcp_config(text)?
+    LoadedConfig { path: .Some(path), servers }
+}
+
+priv fn string_field(entry: std.json.Value, name: str, server: str) -> Option<str> fails { domain.AppError } {
+    let .Some(v) = entry.get_view(name) else { return .None }
+    if v.is_null() { return .None }
+    let .Some(s) = v.as_str() else { fail invalid_config("'$name' of server '$server' must be text") }
+    .Some(s)
+}
+
+priv fn string_map(entry: std.json.Value, name: str, server: str) -> Vec<domain.NameValue>
+    needs { std.sys.Env }
+    fails { domain.AppError }
+{
+    let out: Vec<domain.NameValue> = []
+    let .Some(v) = entry.get_view(name) else { return out }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Some(value) = values[i].as_str() else {
+                    fail invalid_config("'$name' of server '$server' must map names to text")
+                }
+                set_value(mut out, keys[i].clone(), expand_placeholders(value))
+            }
+        },
+        _ => fail invalid_config("'$name' of server '$server' must be an object"),
+    }
+    out
+}
+
+priv fn set_value(mut list: Vec<domain.NameValue>, name: str, value: str) {
+    for i in 0..list.len() {
+        if list[i].name == name {
+            list[i].value = value.clone()
+            return
+        }
+    }
+    list.push(domain.NameValue { name: name.clone(), value: value.clone() })
+}
+
+priv fn string_list(entry: std.json.Value, name: str, server: str) -> Vec<str>
+    needs { std.sys.Env }
+    fails { domain.AppError }
+{
+    let out: Vec<str> = []
+    let .Some(v) = entry.get_view(name) else { return out }
+    if !v.is_array() { fail invalid_config("'$name' of server '$server' must be a list") }
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { continue }
+        let .Some(s) = item.as_str() else { fail invalid_config("'$name' of server '$server' must hold text") }
+        out.push(expand_placeholders(s))
+    }
+    out
+}
+
+/// `.None` for an entry with neither a `url` nor a `command`.
+priv fn parse_entry(key: str, entry: std.json.Value) -> Option<domain.McpServer>
+    needs { std.sys.Env }
+    fails { domain.AppError }
+{
+    if !entry.is_object() { fail invalid_config("server '$key' must be an object") }
+    let _ = string_field(entry, "type", key)?
+    let url = string_field(entry, "url", key)?
+    let command = string_field(entry, "command", key)?
+    let headers = string_map(entry, "headers", key)?
+    let args = string_list(entry, "args", key)?
+    let env = string_map(entry, "env", key)?
+    let spec: domain.McpServerSpec = if url is .Some(u) && u.trim().len() > 0 {
+        domain.McpServerSpec.Http { url: expand_placeholders(u), headers }
+    } else if command is .Some(c) && c.trim().len() > 0 {
+        domain.McpServerSpec.Stdio { command: expand_placeholders(c), args, env }
+    } else {
+        return .None
+    }
+    .Some(domain.McpServer { key: key.clone(), spec })
+}
+
+/// `mcpServers` / `mcp_servers` entries win over `servers` entries with the same name.
+fn parse_mcp_config(text: str) -> Vec<domain.McpServer> needs { std.sys.Env } fails { domain.AppError } {
+    let body = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
+    let root = try { std.json.Value.parse(body)? } catch {
+        e => fail invalid_config("not valid JSON at byte ${e.offset()}"),
+    }
+    if !root.is_object() { fail invalid_config("the top level must be an object") }
+    let out: Vec<domain.McpServer> = []
+    let sections: Vec<str> = ["servers", "mcp_servers", "mcpServers"]
+    for section in sections {
+        let .Some(v) = root.get_view(section) else { continue }
+        match v {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let parsed = parse_entry(keys[i], values[i])?
+                    if parsed is .Some(server) { put_server(mut out, server) }
+                }
+            },
+            _ => fail invalid_config("'$section' must be an object"),
+        }
+    }
+    out
+}
+
+priv fn put_server(mut list: Vec<domain.McpServer>, server: domain.McpServer) {
+    for i in 0..list.len() {
+        if list[i].key == server.key {
+            list[i] = server.clone()
+            return
+        }
+    }
+    list.push(server.clone())
+}
+
+fn find_server(servers: Vec<domain.McpServer>, key: str) -> Option<domain.McpServer> {
+    for s in servers {
+        if s.key == key { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// The only server that is launched as `kind`, whatever it is called. `.None` when there are
+/// several, as picking one would be a guess.
+fn recognized_server(servers: Vec<domain.McpServer>, kind: domain.McpServerKind) -> Option<domain.McpServer> {
+    let found: Option<domain.McpServer> = .None
+    for s in servers {
+        if !is_launched_as(s.spec, kind) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(s.clone())
+    }
+    found
+}
+
+priv fn is_launched_as(spec: domain.McpServerSpec, kind: domain.McpServerKind) -> bool {
+    match spec {
+        .Http { url, .. } => match kind {
+            .WorkIq => std.text.ascii_lower_str(cut_at(url, '?')).contains("workiq"),
+            .Ado => std.text.eq_ignore_ascii_case(url_host(url), "mcp.dev.azure.com"),
+        },
+        .Stdio { command, args, .. } => match kind {
+            .WorkIq => {
+                if package_name(command) == "workiq" { return true }
+                for a in args {
+                    if package_name(a) == "workiq" { return true }
+                }
+                false
+            },
+            .Ado => {
+                for i in 0..args.len() {
+                    if args[i] == "@azure-devops/mcp" || args[i].starts_with("@azure-devops/mcp@") { return true }
+                    if args[i] == "mcp" && i + 1 < args.len() && args[i + 1] == "ado" { return true }
+                }
+                false
+            },
+        },
+    }
+}
+
+/// `workiq` for `C:\bin\WorkIQ.exe` and for `@microsoft/workiq@latest`.
+priv fn package_name(text: str) -> str {
+    let start = text.len()
+    while start > 0 && text.byte(start - 1) != '/' && text.byte(start - 1) != '\\' { start -= 1 }
+    std.text.ascii_lower_str(cut_at(cut_at(text[start..text.len()].clone(), '@'), '.'))
+}
+
+fn find_in(text: str, needle: str) -> Option<u64> {
+    try { .Some(text.find(needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// The organization an ADO server is launched for, or `.None` when its launch doesn't say.
+fn ado_organization(spec: domain.McpServerSpec) -> Option<str> {
+    let value: str = match spec {
+        .Http { url, .. } => {
+            let marker = "://mcp.dev.azure.com/"
+            let .Some(at) = find_in(url, marker) else { return .None }
+            let rest = url[at + marker.len()..url.len()].clone()
+            cut_at(cut_at(rest, '?'), '/')
+        },
+        .Stdio { args, .. } => {
+            let found: Option<str> = .None
+            for i in 0..args.len() {
+                if args[i].starts_with("--organization=") {
+                    found = .Some(args[i][15..args[i].len()].clone())
+                    break
+                }
+                let names_org_next = args[i] == "--organization" || args[i].starts_with("@azure-devops/mcp")
+                if names_org_next && i + 1 < args.len() {
+                    found = .Some(args[i + 1].clone())
+                    break
+                }
+            }
+            let .Some(f) = found else { return .None }
+            f
+        },
+    }
+    let end = value.len()
+    while end > 0 && value.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && value.byte(start - 1) != '/' { start -= 1 }
+    let org = value[start..end].clone()
+    if org.len() == 0 || org.starts_with("-") { return .None }
+    .Some(org)
+}
+
+priv fn cut_at(s: str, b: u8) -> str {
+    for i in 0..s.len() {
+        if s.byte(i) == b { return s[0..i].clone() }
+    }
+    s.clone()
+}
+
+/// The program name or host only; never arguments, paths or headers.
+fn redact_endpoint(spec: domain.McpServerSpec) -> str {
+    match spec {
+        .Stdio { command, .. } => {
+            let start = command.len()
+            while start > 0 && command.byte(start - 1) != '/' && command.byte(start - 1) != '\\' { start -= 1 }
+            command[start..command.len()].clone()
+        },
+        .Http { url, .. } => url_host(url),
+    }
+}
+
+/// `host[:port]` of an `http(s)` URL, without user info.
+fn url_host(url: str) -> str {
+    let rest = match find_in(url, "://") {
+        .Some(i) => url[i + 3..url.len()].clone(),
+        .None => url.clone(),
+    }
+    let authority = cut_at(cut_at(cut_at(cut_at(rest, '/'), '?'), '#'), '\\')
+    let start = authority.len()
+    while start > 0 && authority.byte(start - 1) != '@' { start -= 1 }
+    authority[start..authority.len()].clone()
+}
+
+/// Every configured value that must never appear in an error, log or health report.
+fn secrets_of(spec: domain.McpServerSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    match spec {
+        .Http { url, headers } => {
+            for h in headers {
+                push_secret(mut out, h.value)
+                if find_in(h.value, " ") is .Some(space) { push_secret(mut out, h.value[space + 1..h.value.len()].clone()) }
+            }
+            if find_in(url, "?") is .Some(q) {
+                let query = url[q + 1..url.len()].clone()
+                push_secret(mut out, query)
+                for pair in std.text.split(query, "&") {
+                    if find_in(pair, "=") is .Some(eq) { push_secret(mut out, pair[eq + 1..pair.len()].clone()) }
+                }
+            }
+            let host = url_host(url)
+            if find_in(url, "@${host}") is .Some(at) && find_in(url, "://") is .Some(scheme) && scheme + 3 < at {
+                push_secret(mut out, url[scheme + 3..at].clone())
+            }
+        },
+        .Stdio { env, args, .. } => {
+            for e in env { push_secret(mut out, e.value) }
+            for a in args {
+                if find_in(a, "=") is .Some(eq) && a.starts_with("-") { push_secret(mut out, a[eq + 1..a.len()].clone()) }
+            }
+        },
+    }
+    out
+}
+
+priv fn push_secret(mut out: Vec<str>, value: str) {
+    if value.len() >= 6 { out.push(value.clone()) }
+}
+
+fn scrub(text: str, secrets: Vec<str>) -> str {
+    let out = text.clone()
+    for s in secrets {
+        out = std.text.replace(out, s, "[redacted]")
+    }
+    out
+}

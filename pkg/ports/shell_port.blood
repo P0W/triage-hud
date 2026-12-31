@@ -1,0 +1,15 @@
+namespace ports;
+
+/// The operating system around the app. Real layer: `native`.
+pub shareable service Shell {
+    /// Ask the UI thread to run a turn so it reads new Updates. Callable from any thread.
+    fn wake_ui() -> ();
+    fn set_tray(state: domain.TrayState) -> ();
+    fn presentation_state() -> domain.PresentationState;
+    /// Registers the new hotkey before releasing the old one.
+    fn set_hotkey(hotkey: str) -> () fails { domain.AppError };
+    fn set_clipboard(text: str) -> () fails { domain.AppError };
+    fn open_url(url: str) -> () fails { domain.AppError };
+    /// The next tray, hotkey or Orb input, if any. Never blocks.
+    fn take_event() -> Option<domain.ShellEvent>;
+}

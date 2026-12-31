@@ -1,0 +1,61 @@
+namespace face;
+
+priv fn measure_chars(t: str) -> f32 {
+    let n: u64 = 0
+    let chars = std.text.chars(t)
+    while chars.next() is .Some(_) { n += 1 }
+    n.to_f32()
+}
+
+test "typing, selection and word deletion edit on character boundaries" {
+    let e = editor_with("héllo wörld", true)
+    assert apply(mut e, .Backspace { word: true })
+    assert e.text == "héllo "
+    assert !apply(mut e, .Go { to: .WordLeft, select: true })
+    assert selected_text(e) == .Some("héllo ")
+    assert apply(mut e, .Insert("a\r\nb"))
+    assert e.text == "a\nb" && e.caret == 3
+    assert !apply(mut e, .Go { to: .Left, select: false })
+    assert apply(mut e, .Delete { word: false })
+    assert e.text == "a\n"
+}
+
+test "a single-line field turns pasted new lines into spaces" {
+    let e = editor_with("", false)
+    assert apply(mut e, .Insert("one\ntwo"))
+    assert e.text == "one two"
+}
+
+test "lines wrap at spaces and up or down keeps the column" {
+    let text = "alpha beta gamma\n\ndelta"
+    let lines = wrap(text, 11.0, measure_chars)
+    assert lines.len() == 4
+    assert slice_of(text, lines[0].start, lines[0].end) == "alpha beta "
+    assert lines[2].start == lines[2].end
+    let at = vertical(text, lines, 3, true)
+    assert slice_of(text, lines[1].start, at) == "gam"
+    let down = vertical(text, lines, at, true)
+    assert down == lines[2].start
+    assert vertical(text, lines, 3, false) == 0
+}
+
+test "a huge paste lays out only around the caret" {
+    let text = ""
+    for _ in 0..20000 { std.text.push(mut text, "abcd ") }
+    for _ in 0..50000 { std.text.push(mut text, "x") }
+    let lines = wrap_near(text, 60.0, 50002, measure_chars)
+    assert lines.len() > 10 && lines.len() < 400
+    assert lines[0].start < 50002 && lines[lines.len() - 1].end > 50002
+    for i in 0..lines.len() {
+        assert lines[i].end - lines[i].start <= 60
+        if i > 0 { assert lines[i].start == lines[i - 1].end }
+    }
+    let last = wrap_near(text, 60.0, text.len, measure_chars)
+    assert last[last.len() - 1].end == text.len && last.len() < 400
+    assert single_line(text, text.len).end == text.len
+}
+
+test "a word longer than the line breaks between characters" {
+    let lines = wrap("abcdefgh", 3.0, measure_chars)
+    assert lines.len() == 3
+}

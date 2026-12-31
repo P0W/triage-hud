@@ -1,0 +1,501 @@
+namespace engine;
+
+priv const HELD_REASON: str = "Paused: an ADO action on this card failed. Retry the ADO action or uncheck it before sending this reply."
+
+/// Immutable approval snapshot passed between the Store owner and the network workers.
+struct Approval {
+    card_id: str
+    revision: u64
+    previous: domain.CardStatus
+    actions: Vec<domain.Action> = []
+    /// Opened in Outlook or Teams for the user to send there, once `actions` are done.
+    drafts: Vec<domain.Action> = []
+    caption: str = ""
+    results: Vec<domain.ActionResult> = []
+    blocked: bool = false
+    paused: bool = false
+    partial: bool = false
+}
+
+struct ReplyCheck {
+    source: domain.Source
+    conversation: str
+    since: std.time.Timestamp
+}
+
+enum ActionJob {
+    Check { approval: Approval, checks: Vec<ReplyCheck>, email: str }
+    Send(Approval)
+    OpenDraft { card_id: str, action: domain.Action, caption: str }
+    Refine { card: domain.Card, action_id: str, instruction: str, context: brain.Context }
+    Profile(domain.McpSettings)
+    Probe(domain.McpSettings)
+    SyncOrg { leader: str, name: str, mcp: domain.McpSettings }
+}
+
+enum ActionDone {
+    Checked { approval: Approval, conversation: str, warning: Option<domain.StaleCheck> }
+    Sent { approval: Approval, outcome: Result<str, domain.AppError> }
+    /// `outcome` is where to open the draft.
+    DraftReady { card_id: str, action: domain.Action, caption: str, outcome: Result<str, domain.AppError> }
+    Refined { card_id: str, revision: u64, action_id: str, trace: domain.Trace, outcome: Result<str, domain.AppError> }
+    ProfileFound { mcp: domain.McpSettings, outcome: Result<domain.UserSettings, domain.AppError> }
+    Probed { mcp: domain.McpSettings, report: domain.McpHealthReport }
+    Synced { leader: str, mcp: domain.McpSettings, outcome: Result<domain.OrgHierarchy, domain.AppError> }
+}
+
+fn action_card_id(done: ActionDone) -> Option<str> {
+    match done {
+        .Checked { approval, .. } => .Some(approval.card_id.clone()),
+        .Sent { approval, .. } => .Some(approval.card_id.clone()),
+        .DraftReady { card_id, .. } => .Some(card_id.clone()),
+        .Refined { card_id, .. } => .Some(card_id.clone()),
+        .ProfileFound { .. } | .Probed { .. } | .Synced { .. } => .None,
+    }
+}
+
+priv fn approved_card(id: str, revision: u64) -> domain.Card needs { ports.Store } fails { domain.AppError } {
+    let .Some(card) = ports.Store.card(id)? else { fail domain.AppError.CardNotFound(id.clone()) }
+    if card.revision != revision {
+        fail domain.AppError.StaleRevision { card_id: id.clone(), expected: revision, actual: card.revision }
+    }
+    match card.status {
+        .Queued | .Presented | .PartiallyExecuted => card.clone(),
+        _ => fail domain.AppError.CardBusy,
+    }
+}
+
+/// Joined Cards can span both mail and chat. Only the newest source in this reply's
+/// Conversation determines whether the user has since replied.
+priv fn reply_check(card: domain.Card, source: domain.Source, conversation: str) -> ReplyCheck {
+    let latest: Option<std.time.Timestamp> = .None
+    for m in card.sources {
+        if m.source != source || m.conversation_id != conversation { continue }
+        if latest is .Some(t) && t.ns >= m.received_at.ns { continue }
+        latest = .Some(m.received_at)
+    }
+    ReplyCheck { source, conversation: conversation.clone(), since: latest ?? card.created_at }
+}
+
+/// Whether the reply the user started is all that approving `card` would send.
+priv fn sends_own_reply_only(card: domain.Card) -> bool {
+    let own = card.own_reply_id()
+    let found = false
+    for a in card.actions {
+        if !a.enabled || a.status == .Sent { continue }
+        if a.id != own { return false }
+        found = true
+    }
+    found
+}
+
+/// Adds a reply to the message the Card came from, for the user to edit and approve.
+priv fn start_reply(card_id: str, revision: u64) needs { ports.Store, std.sys.Clock } fails { domain.AppError } {
+    let card = approved_card(card_id, revision)?
+    if !card.can_reply() { return }
+    let .Some(target) = card.reply_target() else { return }
+    let .Some(suggested) = card.suggested_reply else { return }
+    let text = suggested.trim().clone()
+    let last: u32 = 0
+    for a in card.actions { if a.sort_order >= last { last = a.sort_order + 1 } }
+    let _ = ports.Store.add_action(card_id, revision, domain.Action {
+        id: card.own_reply_id(), sort_order: last, target, initial_draft: text.clone(), current_draft: text,
+    }, std.sys.Clock.wall())?
+}
+
+priv fn open_drafts(mut s: Session, approval: Approval) {
+    if approval.drafts.is_empty() { return }
+    if approval.blocked {
+        notify(mut s, "DRAFT_HELD", HELD_REASON)
+        return
+    }
+    for a in approval.drafts {
+        s.drafting.push(a.id.clone())
+        s.action_jobs.push(.OpenDraft { card_id: approval.card_id.clone(), action: a.clone(), caption: approval.caption.clone() })
+    }
+}
+
+priv fn start_send(mut s: Session, card_id: str, revision: u64, force: bool)
+    needs { ports.Store, std.sys.Clock } fails { domain.AppError }
+{
+    let card = approved_card(card_id, revision)?
+    if s.settings.monitor_only && !sends_own_reply_only(card) { fail domain.AppError.MonitorOnly }
+    let warned = s.stale_warning is .Some(w) && w.card_id == card_id && w.revision == revision
+    if force && !warned { fail domain.AppError.SecurityViolation("Send anyway needs a warning on this revision") }
+    let approval = Approval { card_id: card_id.clone(), revision, previous: card.status, caption: s.settings.reply_caption() }
+    let checks: Vec<ReplyCheck> = []
+    for ado in [true, false] {
+        for a in card.actions {
+            if a.target.is_ado() != ado || a.status == .Sent { continue }
+            if a.unticked_by_app {
+                approval.partial = true
+                if ado { approval.blocked = true }
+                continue
+            }
+            if !a.enabled { continue }
+            if s.settings.replies.review_in_app && a.target.opens_in_app() {
+                if s.drafting.contains(a.id) { fail domain.AppError.CardBusy }
+                approval.partial = true
+                approval.drafts.push(a.clone())
+                continue
+            }
+            approval.actions.push(a.clone())
+            if force || !s.settings.overlay.check_stale_before_send { continue }
+            match a.target {
+                .OutlookReply { conversation_id, .. } => checks.push(reply_check(card, .Outlook, conversation_id)),
+                .TeamsReply { chat_or_channel_id, .. } => checks.push(reply_check(card, .Teams, chat_or_channel_id)),
+                _ => {},
+            }
+        }
+    }
+    if warned { s.stale_warning = .None }
+    if approval.actions.is_empty() {
+        // Drafts alone send nothing, so the Card stays as it is.
+        if approval.drafts.is_empty() { show_execution(mut s, approval, card.status) } else { open_drafts(mut s, approval) }
+        return
+    }
+    approval.previous = ports.Store.claim_card_for_execution(card_id, revision, std.sys.Clock.wall())?
+    if !checks.is_empty() {
+        s.action_jobs.push(.Check { approval, checks, email: s.settings.user.email.clone() })
+    } else {
+        advance(mut s, approval)?
+    }
+}
+
+priv fn check_replies(approval: Approval, checks: Vec<ReplyCheck>, email: str) -> ActionDone needs { ports.WorkIq } {
+    for target in checks {
+        let check = ports.WorkIq.check_stale(target.source, target.conversation, email, target.since) catch {
+            e => domain.StaleCheck {
+                is_stale: false, check_error: .Some(e.message()), latest_user_reply_snippet: .None, replied_at: .None,
+            },
+        }
+        if check.is_stale || check.check_error is .Some(_) {
+            return .Checked { approval: approval.clone(), conversation: target.conversation.clone(), warning: .Some(check) }
+        }
+    }
+    .Checked { approval: approval.clone(), conversation: "", warning: .None }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct StaleDetails {
+    conversation_id: str
+    replied_at: Option<i64>
+    error: Option<str>
+}
+
+priv fn warn(mut s: Session, approval: Approval, conversation: str, check: domain.StaleCheck)
+    needs { ports.Store, std.sys.Clock } fails { domain.AppError }
+{
+    let now = std.sys.Clock.wall()
+    ports.Store.set_card_status(approval.card_id, approval.previous, now)?
+    s.stale_warning = .Some(api.StaleWarning {
+        card_id: approval.card_id.clone(), revision: approval.revision, check: check.clone(),
+    })
+    let replied_at: Option<i64> = match check.replied_at { .Some(at) => .Some(at.ns), .None => .None }
+    ports.Store.append_audit(domain.AuditEntry {
+        card_id: .Some(approval.card_id.clone()), action_id: .None, created_at: now,
+        event_type: if check.is_stale { "stale_warning" } else { "stale_check_failed" },
+        details_json: std.json.encode(StaleDetails {
+            conversation_id: conversation.clone(), replied_at, error: check.check_error.clone(),
+        }),
+    })?
+}
+
+/// A Teams reply always names the message it answers; without one it would start a new thread.
+priv fn answered_message(id: Option<str>) -> str fails { domain.AppError } {
+    let .Some(message) = id else { fail domain.AppError.Config("The message to reply to is not known, so nothing was sent") }
+    message.clone()
+}
+
+/// The percent-encoded link that opens a chat at one of its messages.
+priv fn chat_link(chat_id: str, message_id: str) -> str {
+    let url = "https://teams.microsoft.com/l/message/"
+    std.enc.push_percent(mut url, chat_id, .Component)
+    url.push("/")
+    std.enc.push_percent(mut url, message_id, .Component)
+    url.push("?context=")
+    std.enc.push_percent(mut url, "{\"contextType\":\"chat\"}", .Component)
+    url
+}
+
+/// Prepares the reply for the user to send from Outlook or Teams, and returns where to open it.
+priv fn prepare_draft(a: domain.Action, caption: str) -> str needs { ports.WorkIq } fails { domain.AppError } {
+    match a.target {
+        .OutlookReply { message_id, reply_all, .. } => ports.WorkIq.draft_outlook_reply(message_id, reply_all, a.current_draft, caption)?,
+        .TeamsReply { chat_or_channel_id, reply_to_message_id, .. } => chat_link(chat_or_channel_id, answered_message(reply_to_message_id)?),
+        .AdoPrComment { .. } | .AdoWorkItemComment { .. } => fail domain.AppError.Config("Azure DevOps comments cannot be opened as drafts"),
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct DraftDetails {
+    target_kind: str
+    edited_by_user: bool
+}
+
+priv fn show_draft(mut s: Session, card_id: str, a: domain.Action, caption: str, outcome: Result<str, domain.AppError>)
+    needs { ports.Store, ports.Shell, std.sys.Clock } fails { domain.AppError }
+{
+    let remaining: Vec<str> = []
+    for id in s.drafting { if id != a.id { remaining.push(id.clone()) } }
+    s.drafting = remaining
+    let link = match outcome {
+        .Ok(url) => citation(url)?,
+        .Err(e) => fail e.clone(),
+    }
+    let is_teams = a.target is .TeamsReply { .. }
+    if is_teams { ports.Shell.set_clipboard(domain.with_caption(a.current_draft, caption))? }
+    ports.Shell.open_url(link)?
+    ports.Store.append_audit(domain.AuditEntry {
+        card_id: .Some(card_id.clone()), action_id: .Some(a.id.clone()), event_type: "draft_opened", created_at: std.sys.Clock.wall(),
+        details_json: std.json.encode(DraftDetails {
+            target_kind: a.target.kind_name(), edited_by_user: a.initial_draft != a.current_draft,
+        }),
+    })?
+    notify(mut s, "DRAFT_OPENED", if is_teams { "Reply copied. Paste it in the Teams chat, then send it there." } else { "Draft opened in Outlook. Send it there." })
+}
+
+priv fn dispatch(a: domain.Action, caption: str) -> str needs { ports.WorkIq, ports.Ado } fails { domain.AppError } {
+    match a.target {
+        .OutlookReply { message_id, reply_all, .. } => ports.WorkIq.send_outlook_reply(message_id, reply_all, a.current_draft, caption)?,
+        .TeamsReply { chat_or_channel_id, reply_to_message_id, thread_root_id, .. } =>
+            ports.WorkIq.send_teams_reply(chat_or_channel_id, answered_message(reply_to_message_id)?, thread_root_id, a.current_draft, caption)?,
+        .AdoPrComment { organization, project, repo_id, pr_id, file_path, line } =>
+            ports.Ado.post_pr_comment(organization, project, repo_id, pr_id, file_path, line, a.current_draft)?,
+        .AdoWorkItemComment { organization, project, work_item_id, .. } =>
+            ports.Ado.post_work_item_comment(organization, project, work_item_id, a.current_draft)?,
+    }
+}
+
+priv fn sent_record(a: domain.Action, id: str, now: std.time.Timestamp) -> domain.SentRecord {
+    let destination: (domain.SentKind, str) = match a.target {
+        .OutlookReply { conversation_id, .. } => (.Outlook, conversation_id.clone()),
+        .TeamsReply { chat_or_channel_id, .. } => (.Teams, chat_or_channel_id.clone()),
+        .AdoPrComment { pr_id, .. } => (.AdoPr, "$pr_id"),
+        .AdoWorkItemComment { work_item_id, .. } => (.AdoWorkItem, "$work_item_id"),
+    }
+    let (kind, conversation_key) = destination
+    domain.SentRecord { kind, remote_id: id.clone(), conversation_key, text: a.current_draft.clone(), sent_at: now }
+}
+
+priv fn failed(action_id: str, status: domain.ActionStatus, message: str) -> domain.ActionResult {
+    domain.ActionResult { action_id: action_id.clone(), status, remote_result_id: .None, error_message: .Some(message.clone()) }
+}
+
+priv fn delivery_result(a: domain.Action, outcome: Result<str, domain.AppError>) -> domain.ActionResult {
+    match outcome {
+        .Ok(id) => domain.ActionResult {
+            action_id: a.id.clone(), status: .Sent, remote_result_id: .Some(id.clone()), error_message: .None,
+        },
+        .Err(e) => if e is .McpUnconfirmed { .. } {
+            failed(a.id, .Unconfirmed, "${e.message()}. It may have been posted anyway, so check before retrying.")
+        } else {
+            failed(a.id, .Failed, e.message())
+        },
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct DeliveryDetails {
+    target_kind: str
+    remote_id: Option<str>
+    edited_by_user: bool
+    error: Option<str>
+    status: str
+}
+
+priv fn record_result(mut approval: Approval, a: domain.Action, result: domain.ActionResult)
+    needs { ports.Store, std.sys.Clock } fails { domain.AppError }
+{
+    let now = std.sys.Clock.wall()
+    let sent: Option<domain.SentRecord> = match result.remote_result_id {
+        .Some(id) => .Some(sent_record(a, id, now)),
+        .None => .None,
+    }
+    let event = match result.status { .Sent => "action_sent", .Held => "action_held", _ => "action_failed" }
+    let audit = domain.AuditEntry {
+        card_id: .Some(approval.card_id.clone()), action_id: .Some(a.id.clone()), event_type: event, created_at: now,
+        details_json: std.json.encode(DeliveryDetails {
+            target_kind: a.target.kind_name(), remote_id: result.remote_result_id.clone(),
+            edited_by_user: a.initial_draft != a.current_draft, error: result.error_message.clone(), status: result.status.name(),
+        }),
+    }
+    ports.Store.record_delivery(result, sent, audit, now)?
+    if result.status != .Sent {
+        approval.partial = true
+        if a.target.is_ado() { approval.blocked = true }
+    }
+    approval.results.push(result.clone())
+}
+
+priv fn show_execution(mut s: Session, approval: Approval, status: domain.CardStatus) {
+    s.report_seq += 1
+    s.execution_report = .Some(domain.ExecutionReport {
+        card_id: approval.card_id.clone(), card_status: status,
+        paused_comms_due_to_ado_failure: approval.paused, results: approval.results.clone(),
+    })
+}
+
+priv fn complete_send(mut s: Session, approval: Approval)
+    needs { ports.Store, std.sys.Clock } fails { domain.AppError }
+{
+    let status: domain.CardStatus = if approval.partial { .PartiallyExecuted } else { .Executed }
+    show_execution(mut s, approval, status)
+    ports.Store.set_card_status(approval.card_id, status, std.sys.Clock.wall())?
+    open_drafts(mut s, approval)
+}
+
+/// Queue exactly one external write after its attempt commits. No worker can proceed to
+/// another write before the Store owner commits the last result.
+priv fn advance(mut s: Session, current: Approval) needs { ports.Store, std.sys.Clock } fails { domain.AppError } {
+    let approval = current.clone()
+    while approval.results.len() < approval.actions.len() {
+        let a = approval.actions[approval.results.len()].clone()
+        if approval.blocked && !a.target.is_ado() {
+            approval.paused = true
+            record_result(mut approval, a, failed(a.id, .Held, HELD_REASON))?
+            continue
+        }
+        ports.Store.record_send_attempt(domain.SendAttempt {
+            action_id: a.id.clone(), card_id: approval.card_id.clone(), card_revision: approval.revision,
+            started_at: std.sys.Clock.wall(), finished_at: .None, remote_id: .None, error: .None,
+        }) catch {
+            e => {
+                approval.partial = true
+                approval.results.push(failed(a.id, .Failed, "Not sent, because the attempt could not be recorded: ${e.message()}"))
+                complete_send(mut s, approval)?
+                fail e
+            },
+        }
+        s.action_jobs.push(.Send(approval))
+        return
+    }
+    complete_send(mut s, approval)?
+}
+
+priv fn refine_job(card: domain.Card, action_id: str, instruction: str, context: brain.Context) -> ActionDone
+    needs { ports.Copilot, std.sys.Clock }
+{
+    let at = std.sys.Clock.wall()
+    let started = std.sys.Clock.now()
+    let trace = domain.Trace {
+        id: "refine-$action_id-$started", round: 1, role: .Refine, model: context.settings.models.refine_model.clone(),
+        status: .Succeeded, summary: "Revised draft", duration_ms: 0, created_at: at,
+    }
+    let outcome: Result<str, domain.AppError> = try {
+        let answer = brain.refine_completion(card, action_id, instruction, context)?
+        trace.model = answer.model.clone()
+        trace.tools_called = answer.tools_called.clone()
+        trace.duration_ms = answer.duration_ms
+        .Ok(answer.text.clone())
+    } catch {
+        e => {
+            trace.duration_ms = (std.sys.Clock.now() - started) / 1_000_000
+            trace.summary = e.message()
+            let message = std.text.lower(trace.summary)
+            trace.status = if message.contains("timed out") || message.contains("timeout") { .TimedOut } else { .Failed }
+            .Err(e)
+        },
+    }
+    .Refined { card_id: card.id.clone(), revision: card.revision, action_id: action_id.clone(), trace, outcome }
+}
+
+fn run_action_job(job: ActionJob) -> ActionDone needs { ports.Copilot, ports.WorkIq, ports.Ado, std.sys.Clock } {
+    match job {
+        .Check { approval, checks, email } => check_replies(approval, checks, email),
+        .Send(approval) => {
+            let a = approval.actions[approval.results.len()].clone()
+            .Sent { approval: approval.clone(), outcome: try dispatch(a, approval.caption) }
+        },
+        .OpenDraft { card_id, action, caption } => .DraftReady {
+            card_id: card_id.clone(), action: action.clone(), caption: caption.clone(), outcome: try prepare_draft(action, caption),
+        },
+        .Profile(mcp) => .ProfileFound { mcp: mcp.clone(), outcome: try ports.WorkIq.profile() },
+        .Refine { card, action_id, instruction, context } => refine_job(card, action_id, instruction, context),
+        .Probe(mcp) => {
+            let path = mcp.ghcp_mcp_config_path.trim()
+            let report = domain.McpHealthReport {
+                config_path: if path.is_empty() { .None } else { .Some(path.clone()) },
+                workiq: ports.WorkIq.probe(), ado: ports.Ado.probe(),
+            }
+            .Probed { mcp: mcp.clone(), report }
+        },
+        .SyncOrg { leader, name, mcp } => .Synced {
+            leader: leader.clone(), mcp: mcp.clone(), outcome: try ports.WorkIq.org_hierarchy(leader, name),
+        },
+    }
+}
+
+fn finish_action_job(mut s: Session, done: ActionDone) -> domain.Reveal
+    needs { ports.Store, ports.Shell, std.sys.Clock }
+    fails { domain.AppError }
+{
+    match done {
+        .Checked { approval, conversation, warning } => match warning {
+            .Some(check) => warn(mut s, approval, conversation, check)?,
+            .None => advance(mut s, approval)?,
+        },
+        .Sent { approval, outcome } => {
+            let a = approval.actions[approval.results.len()].clone()
+            let next = approval.clone()
+            let result = delivery_result(a, outcome)
+            record_result(mut next, a, result) catch {
+                e => {
+                    // A write may have happened. Show the remote outcome, but leave the
+                    // claim and open attempt for startup recovery instead of retrying.
+                    next.results.push(result)
+                    show_execution(mut s, next, .PartiallyExecuted)
+                    fail domain.AppError.Db("Could not save the send result. Restart and check before retrying. ${e.message()}")
+                },
+            }
+            advance(mut s, next)?
+        },
+        .Refined { card_id, revision, action_id, trace, outcome } => {
+            let remaining: Vec<str> = []
+            for id in s.refining { if id != action_id { remaining.push(id.clone()) } }
+            s.refining = remaining
+            ports.Store.append_trace(card_id, trace)?
+            match outcome {
+                .Ok(text) => { let _ = ports.Store.apply_refined_draft(card_id, revision, action_id, text, std.sys.Clock.wall())? },
+                .Err(e) => fail e.clone(),
+            }
+        },
+        .DraftReady { card_id, action, caption, outcome } => show_draft(mut s, card_id, action, caption, outcome)?,
+        .ProfileFound { mcp, outcome } => finish_profile(mut s, mcp, outcome),
+        .Probed { mcp, report } => finish_probe(mut s, mcp, report),
+        .Synced { leader, mcp, outcome } => finish_org(mut s, leader, mcp, outcome)?,
+    }
+    .Keep
+}
+
+fn handle_sending(mut s: Session, command: api.Command) -> domain.Reveal
+    needs { ports.Store, std.sys.Clock }
+    fails { domain.AppError }
+{
+    match command {
+        .UpdateDraft { card_id, revision, action_id, draft, enabled } => {
+            let _ = ports.Store.update_action_draft(card_id, revision, action_id, draft, enabled, std.sys.Clock.wall())?
+        },
+        .RefineDraft { card_id, revision, action_id, instruction } => {
+            let card = approved_card(card_id, revision)?
+            if s.refining.contains(action_id) { fail domain.AppError.CardBusy }
+            let found = false
+            for a in card.actions {
+                if a.id == action_id && a.status != .Sent && a.status != .Sending { found = true }
+            }
+            if !found { fail domain.AppError.ActionNotFound(action_id.clone()) }
+            s.refining.push(action_id.clone())
+            s.action_jobs.push(.Refine {
+                card, action_id: action_id.clone(), instruction: instruction.clone(),
+                context: brain.Context { settings: s.settings.clone(), style_md: s.style_md.clone() },
+            })
+        },
+        .DraftReply { card_id, revision } => start_reply(card_id, revision)?,
+        .ExecuteActions { card_id, revision, force_if_stale } => start_send(mut s, card_id, revision, force_if_stale)?,
+        _ => {},
+    }
+    .Keep
+}

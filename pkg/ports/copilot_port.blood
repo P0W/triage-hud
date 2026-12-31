@@ -1,0 +1,15 @@
+namespace ports;
+
+/// Model completions through the installed Copilot CLI. Real layer: `copilot`.
+pub shareable service Copilot {
+    /// One session: the request's model, prompts, timeout and tool grant; anything not granted
+    /// is denied.
+    fn complete(request: domain.CompletionRequest) -> domain.CompletionResponse fails { domain.AppError };
+    /// Never fails: problems are reported in `error_hint`.
+    fn auth_status() -> domain.CopilotAuthStatus;
+    fn list_models() -> Vec<domain.ModelInfo> fails { domain.AppError };
+    /// Drop the current connection so the cached login is read again.
+    fn reconnect() -> domain.CopilotAuthStatus;
+    /// Stop the runtime even if cleanup failed. Return any problem for diagnostics.
+    fn shutdown() -> Option<domain.AppError>;
+}

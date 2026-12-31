@@ -1,0 +1,122 @@
+namespace comms;
+
+// Azure DevOps: two comment writes and the work item facts used for Org scope.
+
+/// The ADO server is bound to one organization at launch and no tool takes one, so a write
+/// approved for another organization would land in the wrong place.
+priv fn require_organization(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, approved: str)
+    fails { domain.AppError }
+{
+    let target = target_of(state)?
+    let wanted = approved.trim().clone()
+    if wanted.len() > 0 && ado_organization(target.server.spec) is .Some(served) && !std.text.eq_ignore_ascii_case(wanted, served) {
+        fail domain.AppError.Config(
+            "This card targets the Azure DevOps organization '${wanted}', but the '${target.server.key}' MCP server is launched for a different one. Fix ado_scope.organization in config.toml or the server's launch settings.",
+        )
+    }
+}
+
+/// ADO returns the created comment, so a response without its id means it may not exist.
+priv fn confirmed_id(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, result: str) -> str fails { domain.AppError } {
+    let server = server_key_of(state)
+    let .Some(id) = written_id(server, result)? else {
+        fail domain.AppError.McpUnconfirmed { server, detail: "no comment ID in the response: ${bounded(result)}" }
+    }
+    id.clone()
+}
+
+fn ado_post_pr_comment(
+    state: view std.sync.Shared<std.sync.Mutex<ClientState>>,
+    organization: str,
+    project: str,
+    repo_id: str,
+    pr_id: u64,
+    file_path: Option<str>,
+    line: Option<u32>,
+    body: str,
+) -> str
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    require_organization(state, organization)?
+    let tool = tool_name(settings_of(state), "ado_pr_comment", "repo_pull_request_thread_write")
+    let args = "{\"action\":\"create\",\"project\":${std.json.encode(project)},\"repositoryId\":${std.json.encode(repo_id)},\"pullRequestId\":${pr_id},\"content\":${std.json.encode(body)},\"status\":\"Active\""
+    if file_path is .Some(path) && path.trim().len() > 0 {
+        let relative = path.trim().clone()
+        while relative.starts_with("/") { relative = relative[1..relative.len()].clone() }
+        args.push(",\"filePath\":${std.json.encode("/${relative}")}")
+        if line is .Some(n) {
+            args.push(",\"rightFileStartLine\":${n},\"rightFileStartOffset\":1,\"rightFileEndLine\":${n},\"rightFileEndOffset\":1")
+        }
+    }
+    args.push("}")
+    confirmed_id(state, call_write(state, tool, args)?)?
+}
+
+fn ado_post_work_item_comment(
+    state: view std.sync.Shared<std.sync.Mutex<ClientState>>,
+    organization: str,
+    project: str,
+    work_item_id: u64,
+    body: str,
+) -> str
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    require_organization(state, organization)?
+    let tool = tool_name(settings_of(state), "ado_work_item_comment", "wit_work_item_comment_write")
+    let args = "{\"action\":\"add\",\"project\":${std.json.encode(project)},\"workItemId\":${work_item_id},\"comment\":${std.json.encode(body)}}"
+    confirmed_id(state, call_write(state, tool, args)?)?
+}
+
+/// The assignee's address, from an identity object or a `Name <address>` string.
+priv fn assignee(item: std.json.Value) -> Option<str> {
+    let found: Option<str> = match text_at(item, "fields/System.AssignedTo/uniqueName") {
+        .Some(name) => .Some(name.clone()),
+        .None => text_at(item, "fields/System.AssignedTo"),
+    }
+    let .Some(text) = found else { return .None }
+    let address = text.trim().clone()
+    if find_in(address, "<") is .Some(open) && address.ends_with(">") {
+        address = address[open + 1..address.len() - 1].trim().clone()
+    }
+    if !address.contains("@") { return .None }
+    .Some(std.text.ascii_lower_str(address))
+}
+
+/// Read by id from ADO itself, never from what a model said about the item.
+fn ado_work_item_facts(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, work_item_id: u64, within: std.time.Duration) -> domain.WorkItemFacts
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let item = tool_payload(call_read(state, "wit_work_item", "{\"action\":\"get\",\"id\":${work_item_id}}", .Some(within))?)
+    // A reply about some other item says nothing about this one.
+    if number_at(item, "id") != .Some(work_item_id) {
+        return domain.WorkItemFacts { work_item_id, area_path: .None, assigned_to_email: .None }
+    }
+    domain.WorkItemFacts {
+        work_item_id,
+        area_path: text_at(item, "fields/System.AreaPath"),
+        assigned_to_email: assignee(item),
+    }
+}
+
+/// Azure DevOps over `ports.McpTransport`.
+pub layer Ado.Mcp(move env: std.sys.EnvMap): ports.Ado needs { ports.McpTransport, std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<ClientState>> = new_client(.Ado)
+    defer release_client(move state)
+
+    fn configure(settings: domain.Settings) -> () fails { domain.AppError } { configure_from_environment(state, env, settings)? }
+    fn post_pr_comment(organization: str, project: str, repo_id: str, pr_id: u64, file_path: Option<str>, line: Option<u32>, body: str) -> str fails { domain.AppError } {
+        ado_post_pr_comment(state, organization, project, repo_id, pr_id, file_path, line, body)?
+    }
+    fn post_work_item_comment(organization: str, project: str, work_item_id: u64, body: str) -> str fails { domain.AppError } {
+        ado_post_work_item_comment(state, organization, project, work_item_id, body)?
+    }
+    fn work_item_facts(work_item_id: u64, within: std.time.Duration) -> domain.WorkItemFacts fails { domain.AppError } {
+        ado_work_item_facts(state, work_item_id, within)?
+    }
+    fn health() -> domain.McpServerHealth { health_of(state) }
+    fn probe() -> domain.McpServerHealth { probe_client(state) }
+    fn read_attachment() -> Option<domain.McpAttachment> { attachment_of(state) }
+}

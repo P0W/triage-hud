@@ -1,0 +1,264 @@
+namespace comms;
+
+// One configured server as seen by a `WorkIq` or `Ado` layer: every call passes the policy
+// gate here and updates the server's health.
+
+struct ClientState {
+    kind: domain.McpServerKind
+    server: Option<domain.McpServer> = .None
+    timeout_secs: u64 = 45
+    settings: domain.McpSettings
+    teams_api_url: str = ""
+    health: domain.McpServerHealth
+}
+
+struct Target {
+    server: domain.McpServer
+    timeout: std.time.Duration
+}
+
+priv fn default_key(kind: domain.McpServerKind) -> str {
+    match kind { .WorkIq => "workiq", .Ado => "ado" }
+}
+
+fn new_client(kind: domain.McpServerKind) -> std.sync.Shared<std.sync.Mutex<ClientState>> {
+    let settings = domain.McpSettings {}
+    let health = domain.McpServerHealth {
+        server_key: default_key(kind),
+        endpoint_redacted: .None,
+        error: .Some("MCP settings have not been loaded yet"),
+    }
+    std.sync.Shared.new_mutex(ClientState { kind, settings, health })
+}
+
+fn release_client(move state: std.sync.Shared<std.sync.Mutex<ClientState>>) {
+    std.sync.Shared.release_mutex_with(move state) { move _ => () }
+}
+
+fn server_key_of(state: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> str {
+    state.with_mutex(|mut s: ClientState| -> str { s.health.server_key.clone() })
+}
+
+fn settings_of(state: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> domain.McpSettings {
+    state.with_mutex(|mut s: ClientState| -> domain.McpSettings { s.settings.clone() })
+}
+
+/// Reads `mcp.json` again and picks this server's entry. The file is never written.
+fn configure_client(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, settings: domain.Settings)
+    needs { std.sys.Env, std.sys.Fs }
+    fails { domain.AppError }
+{
+    let mcp = settings.mcp.clone()
+    let kind = state.with_mutex(|mut s: ClientState| -> domain.McpServerKind { s.kind })
+    let key = match kind { .WorkIq => mcp.workiq_server_key.clone(), .Ado => mcp.ado_server_key.clone() }
+    let loaded: Result<LoadedConfig, domain.AppError> = try { .Ok(load_config(mcp.ghcp_mcp_config_path)?) } catch {
+        e => .Err(e),
+    }
+    let server: Option<domain.McpServer> = .None
+    let failure: Option<domain.AppError> = .None
+    match loaded {
+        .Ok(config) => {
+            let found = find_server(config.servers, key)
+            // The key was never chosen, so look for the server under any name.
+            if found is .None && key == default_key(kind) { found = recognized_server(config.servers, kind) }
+            if found is .Some(listed) {
+                let chosen = listed.clone()
+                key = chosen.key.clone()
+                chosen.max_retries = mcp.max_retries
+                server = .Some(chosen)
+            }
+        },
+        .Err(e) => failure = .Some(e.clone()),
+    }
+    let error: Option<str> = match failure {
+        .Some(e) => .Some(e.message()),
+        .None => if server is .None { .Some("Server key '${key}' not found in GHCP mcp.json") } else { .None },
+    }
+    state.with_mutex(|mut s: ClientState| {
+        let unchanged = s.server == server
+        s.settings = mcp.clone()
+        s.teams_api_url = settings.replies.teams_api_url.clone()
+        s.timeout_secs = mcp.request_timeout_secs
+        if !unchanged {
+            s.server = server.clone()
+            let endpoint: Option<str> = match server {
+                .Some(found) => .Some(redact_endpoint(found.spec)),
+                .None => .None,
+            }
+            s.health = domain.McpServerHealth {
+                server_key: key.clone(),
+                configured: server is .Some(_),
+                endpoint_redacted: endpoint,
+                error: error.clone(),
+            }
+        } else if server is .None {
+            s.health.server_key = key.clone()
+            s.health.error = error.clone()
+        }
+    })
+    if failure is .Some(e) { fail e.clone() }
+}
+
+/// Loads with the environment captured at startup: a shareable layer cannot ask its caller for it.
+fn configure_from_environment(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, env: std.sys.EnvMap, settings: domain.Settings)
+    needs { std.sys.Fs }
+    fails { domain.AppError }
+{
+    provide { std.sys.Env.Fixed(env.clone()) } { configure_client(state, settings)? }
+}
+
+/// The process environment the Comms layers are built with.
+pub fn environment() -> std.sys.EnvMap needs { std.sys.Env } {
+    try { std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), std.sys.Env.vars_bytes())? } catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty(),
+    }
+}
+
+fn target_of(state: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> Target fails { domain.AppError } {
+    let found = state.with_mutex(|mut s: ClientState| -> Option<Target> {
+        let .Some(server) = s.server else { return .None }
+        .Some(Target { server: server.clone(), timeout: std.time.Duration { ns: s.timeout_secs.to_i64() * 1000000000 } })
+    })
+    let .Some(target) = found else {
+        fail domain.AppError.Config("MCP server '${server_key_of(state)}' is not configured in GHCP mcp.json")
+    }
+    target
+}
+
+priv fn record_outcome(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, failure: Option<domain.AppError>) {
+    state.with_mutex(|mut s: ClientState| {
+        match failure {
+            .None => {
+                s.health.connected = true
+                s.health.error = .None
+            },
+            .Some(e) => match e {
+                // The server answered, so it is reachable.
+                .McpToolError { .. } => s.health.connected = true,
+                // The caller's budget ran out, which says nothing about the server.
+                .McpTransient { detail, .. } | .McpUnconfirmed { detail, .. } if detail == OUT_OF_TIME => {},
+                .McpAuthExpired { .. } | .McpTransient { .. } | .McpUnconfirmed { .. } => {
+                    s.health.connected = false
+                    s.health.error = .Some(e.message())
+                },
+                _ => {},
+            },
+        }
+    })
+}
+
+/// Whether a tool result says it failed.
+fn is_error_result(result: str) -> bool {
+    try {
+        let value = std.json.Value.parse(result)?
+        match value.get_view("isError") {
+            .Some(v) => v.as_bool() == .Some(true),
+            .None => false,
+        }
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// The one gate: policy first, then the call. Returns the tool result JSON.
+priv fn call_tool(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, tool: str, arguments_json: str, mode: Access, within: Option<std.time.Duration>) -> str
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    let kind = state.with_mutex(|mut s: ClientState| -> domain.McpServerKind { s.kind })
+    enforce(kind, tool, arguments_json, mode)?
+    let target = target_of(state)?
+    let outcome: Result<str, domain.AppError> = try {
+        .Ok(ports.McpTransport.call_tool(target.server, tool, arguments_json, target.timeout, within)?)
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Ok(result) => {
+            record_outcome(state, .None)
+            if is_error_result(result) {
+                if mode == .Write { fail write_error(target.server.key, result) }
+                fail domain.AppError.McpToolError { server: target.server.key.clone(), detail: bounded_result(result) }
+            }
+            result.clone()
+        },
+        .Err(e) => {
+            record_outcome(state, .Some(e.clone()))
+            fail e.clone()
+        },
+    }
+}
+
+/// Error results are read back as JSON, so only oversized ones are cut.
+priv fn bounded_result(result: str) -> str {
+    domain.truncate_chars(result, 100000)
+}
+
+fn call_read(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, tool: str, arguments_json: str, within: Option<std.time.Duration>) -> str
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    call_tool(state, tool, arguments_json, .Read, within)?
+}
+
+/// A write the user approved. Sent at most once.
+fn call_write(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, tool: str, arguments_json: str) -> str
+    needs { ports.McpTransport }
+    fails { domain.AppError }
+{
+    call_tool(state, tool, arguments_json, .Write, .None)?
+}
+
+fn health_of(state: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> domain.McpServerHealth {
+    state.with_mutex(|mut s: ClientState| -> domain.McpServerHealth { s.health.clone() })
+}
+
+/// "Test connections": lists the server's tools and records the reviewed ones.
+fn probe_client(state: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> domain.McpServerHealth needs { ports.McpTransport } {
+    let kind = state.with_mutex(|mut s: ClientState| -> domain.McpServerKind { s.kind })
+    let listed: Result<Vec<str>, domain.AppError> = try {
+        let target = target_of(state)?
+        .Ok(ports.McpTransport.list_tools(target.server, target.timeout)?)
+    } catch {
+        e => .Err(e),
+    }
+    state.with_mutex(|mut s: ClientState| {
+        match listed {
+            .Ok(tools) => {
+                s.health.connected = true
+                s.health.error = .None
+                s.health.read_tools_discovered = read_tools(kind, tools)
+                s.health.write_tools_discovered = write_tools(kind, tools)
+            },
+            .Err(e) => {
+                s.health.connected = false
+                s.health.error = .Some(e.message())
+                s.health.read_tools_discovered = []
+                s.health.write_tools_discovered = []
+            },
+        }
+    })
+    health_of(state)
+}
+
+/// Every reviewed read tool, for a server that has not been probed.
+priv fn all_read_tools(kind: domain.McpServerKind) -> Vec<str> {
+    let names: Vec<str> = match kind {
+        .WorkIq => ["fetch", "ask", "get_schema", "search_paths"],
+        .Ado => [
+            "advsec_alerts", "core_list_project_teams", "core_list_projects", "pipelines_build",
+            "pipelines_build_log", "pipelines_definition", "pipelines_run", "repo_branch", "repo_file",
+            "repo_pull_request", "repo_pull_request_thread", "repo_repository", "repo_search_commits",
+            "search_code", "search_wiki", "search_workitem", "wiki", "wit_backlog", "wit_query",
+            "wit_work_item", "wit_work_item_attachment", "work",
+        ],
+    }
+    names
+}
+
+fn attachment_of(state: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> Option<domain.McpAttachment> {
+    state.with_mutex(|mut s: ClientState| -> Option<domain.McpAttachment> {
+        let .Some(server) = s.server else { return .None }
+        let discovered = s.health.read_tools_discovered.clone()
+        let allowed_tools = if discovered.is_empty() { all_read_tools(s.kind) } else { discovered }
+        .Some(domain.McpAttachment { server: server.clone(), kind: s.kind, allowed_tools })
+    })
+}

@@ -1,0 +1,57 @@
+namespace api;
+
+/// Everything the UI, tray and hotkey can ask the Engine to do. The Engine handles Commands in
+/// the order sent and publishes an Update after each one, including a rejected one.
+///
+/// Approval safety: `UpdateDraft`, `RefineDraft`, `DraftReply`, `ExecuteActions` and `ReopenCard` carry the
+/// Card revision the user saw. If it no longer matches, the Engine changes nothing and publishes
+/// with a `STALE_REVISION` notice naming the Card.
+pub enum Command {
+    /// Publish a fresh Update.
+    ListCards
+    OpenOverlay
+    HideOverlay
+    /// Save the Action's text (verbatim) and whether it is enabled, and bump the Card revision.
+    /// Publish the saved values: the UI sends the next edit or an approval only once it sees them.
+    UpdateDraft { card_id: str, revision: u64, action_id: str, draft: str, enabled: bool }
+    /// Rewrite the saved draft. List the Action in `Update.refining` until done.
+    RefineDraft { card_id: str, revision: u64, action_id: str, instruction: str }
+    /// Add a reply to the message the Card came from, starting from its suggested reply. Nothing
+    /// is sent until it is approved.
+    DraftReply { card_id: str, revision: u64 }
+    /// Send the enabled Actions, or open them as drafts in Outlook or Teams when the settings ask
+    /// for that. `force_if_stale` is "send anyway". Repeating an approval of the same revision
+    /// sends nothing again.
+    ExecuteActions { card_id: str, revision: u64, force_if_stale: bool }
+    DismissCard { card_id: str }
+    SnoozeCard { card_id: str, minutes: u64 }
+    MuteCardSource { card_id: str, kind: domain.MuteKind }
+    /// Only allowlisted https hosts are opened.
+    OpenUrl(str)
+    CopyText(str)
+    GetCopilotAuthStatus
+    ReconnectCopilot
+    ListModels
+    GetSettings
+    /// Publish the saved settings and a `SETTINGS_SAVED` notice.
+    SaveSettings(domain.Settings)
+    GetStyle
+    /// Publish the saved text and a `STYLE_SAVED` notice.
+    SaveStyle(str)
+    TestMcpConnections
+    RefreshOrgHierarchy
+    /// Publish the matches in `Update.audit`, or why it failed in `Update.audit_error`.
+    QueryAudit(domain.AuditQuery)
+    /// Check now, even while paused. Set `Update.checking` while polling.
+    PollNow
+    GetHealth
+    SetPaused(bool)
+    ListMutes
+    RemoveMute(i64)
+    /// Publish the hits in `Update.search_hits`, the query in `Update.search_query`, and each
+    /// hit Card's revision and status in `Update.history_cards`.
+    SearchHistory(str)
+    /// Bring an expired Card back.
+    ReopenCard { card_id: str, revision: u64 }
+    Quit
+}

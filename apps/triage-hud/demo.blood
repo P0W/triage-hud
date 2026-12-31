@@ -1,0 +1,25 @@
+namespace triage_hud;
+
+/// `--demo <scene>`: show one screen with made-up data, without an Engine.
+priv fn demo_loop(scene: str) needs { ui.WindowHost, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(state) = face.demo(scene) else {
+        std.sys.Stdio.eprintln("Unknown scene. Scenes: ${std.text.join(face.demo_scenes(), ", ")}")
+        return
+    }
+    state.software = state.software || software_rendering()
+    let window: Win = match face.demo_window(scene) {
+        .Panel => .Panel,
+        .Settings => .Settings,
+        .Orb => .Orb,
+    }
+    let runner = ui.app.Runner.open<Win, face.Msg>()
+    defer runner.close()
+    while runner.next(mut state, |s, mut sh| declare(s, window, true, mut sh), draw, face.update) {
+        if no_window(runner) {
+            std.sys.Process.exit(1)
+        }
+        if face.settle(mut state) { runner.invalidate_all() }
+        clipboard(mut runner, mut state, window)
+        state.outbox.clear()
+    }
+}

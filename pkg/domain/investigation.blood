@@ -1,0 +1,194 @@
+namespace domain;
+
+@derive(Copy, Eq)
+pub enum SpecialistRole { ThreadContext, CodeSearch, PrReview, PipelineTriage, WorkItemScope, LocalCheck }
+
+pub fn SpecialistRole.name(r: SpecialistRole) -> str {
+    match r {
+        .ThreadContext => "thread_context",
+        .CodeSearch => "code_search",
+        .PrReview => "pr_review",
+        .PipelineTriage => "pipeline_triage",
+        .WorkItemScope => "work_item_scope",
+        .LocalCheck => "local_check",
+    }
+}
+
+/// Which model session a completion or Trace belongs to.
+@derive(Copy, Eq)
+pub enum ModelRole {
+    Triage
+    /// Decides whether a Batch repeats a request already on an open Card.
+    SameRequest
+    Planner
+    Specialist(SpecialistRole)
+    Synthesizer
+    Verifier
+    Refine
+}
+
+/// The role name used in Traces and the database (`specialist_*` for Specialists).
+pub fn ModelRole.name(r: ModelRole) -> str {
+    match r {
+        .Triage => "triage",
+        .SameRequest => "same_request",
+        .Planner => "planner",
+        .Specialist(s) => "specialist_${s.name()}",
+        .Synthesizer => "synthesizer",
+        .Verifier => "verifier",
+        .Refine => "refine",
+    }
+}
+
+@derive(Eq)
+pub struct SpecialistTask {
+    pub task_id: str
+    pub role: SpecialistRole
+    pub objective: str
+    /// Free-form JSON object text from the planner.
+    pub hints_json: str = "{}"
+}
+
+@derive(Eq)
+pub struct InvestigationPlan {
+    pub tasks: Vec<SpecialistTask>
+    pub rationale: str
+}
+
+@derive(Copy, Eq)
+pub enum TraceStatus { Succeeded, Failed, TimedOut }
+
+pub fn TraceStatus.name(s: TraceStatus) -> str {
+    match s { .Succeeded => "succeeded", .Failed => "failed", .TimedOut => "timed_out" }
+}
+
+/// The record of one model session in an Investigation.
+@derive(Eq)
+pub struct Trace {
+    pub id: str
+    pub round: u32
+    pub role: ModelRole
+    pub model: str
+    pub status: TraceStatus
+    pub tools_called: Vec<str> = []
+    pub summary: str
+    pub duration_ms: u64
+    pub created_at: std.time.Timestamp
+}
+
+@derive(Eq)
+pub enum EvidenceKind { Pr, Pipeline, WorkItem, Code, Email, Teams, Other(str) }
+
+pub fn EvidenceKind.name(k: EvidenceKind) -> str {
+    match k {
+        .Pr => "pr",
+        .Pipeline => "pipeline",
+        .WorkItem => "work_item",
+        .Code => "code",
+        .Email => "email",
+        .Teams => "teams",
+        .Other(s) => s.clone(),
+    }
+}
+
+pub fn EvidenceKind.from_name(s: str) -> EvidenceKind {
+    match s {
+        "pr" => .Pr,
+        "pipeline" => .Pipeline,
+        "work_item" => .WorkItem,
+        "code" => .Code,
+        "email" => .Email,
+        "teams" => .Teams,
+        _ => .Other(s.clone()),
+    }
+}
+
+/// A link that supports a Card or opens its original Message.
+@derive(Eq)
+pub struct Evidence {
+    pub kind: EvidenceKind
+    pub label: str
+    pub url: str
+    pub snippet: Option<str>
+}
+
+@derive(Eq)
+pub struct WorkItemScopeVerdict {
+    pub work_item_id: u64
+    pub area_path: str
+    pub assigned_to_email: Option<str>
+    pub in_scope: bool
+    pub area_match: bool
+    pub assignee_in_org: bool
+    pub reason: str
+}
+
+/// Facts the app reads from Azure DevOps by id; `.None` means unknown, which never causes a skip.
+@derive(Eq)
+pub struct WorkItemFacts {
+    pub work_item_id: u64
+    pub area_path: Option<str>
+    pub assigned_to_email: Option<str>
+}
+
+@derive(Eq)
+pub struct SpecialistReport {
+    pub task_id: str
+    pub role: SpecialistRole
+    pub model: str
+    pub status: TraceStatus
+    pub findings: Vec<str> = []
+    pub evidence: Vec<Evidence> = []
+    pub scope_verdicts: Vec<WorkItemScopeVerdict> = []
+    pub open_questions: Vec<str> = []
+    pub tools_called: Vec<str> = []
+    pub duration_ms: u64
+}
+
+@derive(Copy, Eq)
+pub enum Verdict { Approved, NeedsRevision, NeedsMoreResearch }
+
+@derive(Eq)
+pub struct VerificationDecision {
+    pub verdict: Verdict
+    pub confidence: Confidence
+    pub issues: Vec<str> = []
+    pub follow_up_tasks: Vec<SpecialistTask> = []
+    pub audit_summary: str
+}
+
+@derive(Copy, Eq)
+pub enum SpecialistState { Waiting, Running, Succeeded, Failed, TimedOut }
+
+@derive(Copy, Eq)
+pub struct SpecialistProgress {
+    pub role: SpecialistRole
+    pub state: SpecialistState
+}
+
+/// The live view of one running Investigation.
+@derive(Eq)
+pub struct InvestigationView {
+    pub investigation_id: str = ""
+    pub source: Source
+    pub conversation_id: str
+    pub label: str
+    pub round: u32
+    pub specialists: Vec<SpecialistProgress> = []
+    pub verdict: Option<Verdict>
+}
+
+@derive(Eq)
+pub struct InvestigationProgress {
+    pub investigations: Vec<InvestigationView> = []
+}
+
+pub fn InvestigationProgress.active_specialists(p: InvestigationProgress) -> u64 {
+    let n: u64 = 0
+    for i in p.investigations {
+        for s in i.specialists {
+            if s.state == SpecialistState.Running { n += 1 }
+        }
+    }
+    n
+}

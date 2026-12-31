@@ -1,0 +1,470 @@
+namespace face;
+
+/// The editor that typed text goes to, if any.
+priv fn typing_into(s: State, settings: bool) -> Option<FieldRef> {
+    if s.palette is .Some(p) && p.settings == settings { return .Some(.PaletteField) }
+    if settings {
+        let .Some(f) = s.form else { return .None }
+        let controls = tab_controls(s, f.tab)
+        if f.focus >= controls.len() { return .None }
+        if is_text_control(controls[f.focus]) { return .Some(.FormField(f.focus)) }
+        return .None
+    }
+    match s.focus {
+        .Draft(id) => .Some(.DraftField(id.clone())),
+        .Search => if s.screen == .Search { .Some(.SearchField) } else { .None },
+        .Nav => .None,
+    }
+}
+
+priv fn editor_of(s: State, field: FieldRef) -> Option<Editor> {
+    match field {
+        .DraftField(id) => {
+            let .Some(card) = selected(s) else { return .None }
+            let .Some(i) = draft_index(s, card.id, id) else { return .None }
+            .Some(s.drafts[i].editor.clone())
+        },
+        .SearchField => .Some(s.search.clone()),
+        .PaletteField => match s.palette {
+            .Some(p) => .Some(p.query.clone()),
+            .None => .None,
+        },
+        .FormField(ix) => form_editor(s, ix),
+    }
+}
+
+/// Apply an edit to one editor, then react to changed text.
+priv fn edit(mut s: State, field: FieldRef, move change: Edit, mut effect: Effect) {
+    let .Some(before) = editor_of(s, field) else { return }
+    let e = before.clone()
+    let changed = apply(mut e, change)
+    e.composing = ""
+    if changed || e.caret != before.caret || e.anchor != before.anchor { disarm(mut s) }
+    match field {
+        .DraftField(id) => {
+            let .Some(card) = selected(s) else { return }
+            let .Some(i) = draft_index(s, card.id, id) else { return }
+            let d = s.drafts[i].clone()
+            s.drafts[i] = Draft { editor: e, failed: if changed { false } else { d.failed }, ..d }
+            if changed {
+                s.intent = .None
+                s.flash = .None
+                bump(mut s, mut effect)
+            }
+        },
+        .SearchField => {
+            s.search = e
+            if changed {
+                s.hit_ix = 0
+                s.outbox.push(.SearchHistory(s.search.text.clone()))
+            }
+        },
+        .PaletteField => {
+            if s.palette is .Some(p) {
+                s.palette = .Some(Palette { query: e, ix: if changed { 0 } else { p.ix }, settings: p.settings })
+            }
+        },
+        .FormField(ix) => set_form_editor(mut s, ix, e, changed),
+    }
+}
+
+priv fn point(mut s: State, field: FieldRef, move change: Edit, mut effect: Effect) {
+    match field {
+        .DraftField(id) => edit_draft(mut s, id),
+        .SearchField => { s.focus = .Search },
+        .FormField(ix) => focus_control(mut s, ix),
+        .PaletteField => {},
+    }
+    edit(mut s, field, change, mut effect)
+}
+
+priv fn on_text(mut s: State, text: str, settings: bool, mut effect: Effect) {
+    if typing_into(s, settings) is .Some(field) {
+        edit(mut s, field, .Insert(text.clone()), mut effect)
+        return
+    }
+    let chars = std.text.chars(text)
+    while chars.next() is .Some(c) {
+        shortcut(mut s, std.text.from_scalar(c), settings, mut effect)
+    }
+}
+
+priv fn clipboard_owner(s: State, field: FieldRef) -> (str, bool) {
+    match field {
+        .DraftField(_) => ((s.card_id ?? "").clone(), false),
+        .SearchField => ("", false),
+        .PaletteField => ("", match s.palette { .Some(p) => p.settings, .None => false }),
+        .FormField(ix) => {
+            let key = ""
+            if s.form is .Some(f) {
+                let controls = tab_controls(s, f.tab)
+                if ix < controls.len() { key = controls[ix].key.clone() }
+            }
+            (key, true)
+        },
+    }
+}
+
+/// Remember where a cut or paste belongs until the window handles the clipboard.
+priv fn clipboard_target(mut s: State, field: FieldRef, before: Editor) -> ClipboardTarget {
+    let (owner, settings) = clipboard_owner(s, field)
+    disarm(mut s)
+    if field is .DraftField(_) && s.intent is .Some(i) && i.card_id == owner {
+        s.intent = .None
+        s.confirm_pending = false
+    }
+    ClipboardTarget { field: field.clone(), owner, settings, before: before.clone() }
+}
+
+priv fn ask_paste(mut s: State, field: FieldRef, before: Editor) {
+    let target = clipboard_target(mut s, field, before)
+    if s.paste_into is .Some(p) && p.field == field && p.owner == target.owner { target.times = p.times + 1 }
+    s.paste_settings = target.settings
+    s.paste_into = .Some(target)
+    s.paste_wanted = true
+}
+
+priv fn finish_cut(mut s: State, target: ClipboardTarget, mut effect: Effect) {
+    if typing_into(s, target.settings) != .Some(target.field.clone()) { return }
+    let (owner, settings) = clipboard_owner(s, target.field)
+    if owner != target.owner || settings != target.settings { return }
+    let .Some(current) = editor_of(s, target.field) else { return }
+    if current != target.before { return }
+    if target.field is .DraftField(id) {
+        let .Some(card) = selected(s) else { return }
+        let .Some(action) = find_action(card, id) else { return }
+        if is_locked(card, action) { return }
+    }
+    edit(mut s, target.field, .Insert(""), mut effect)
+}
+
+/// Insert where the paste was asked for, keeping anything typed since after it.
+priv fn paste_at(mut e: Editor, before: Editor, text: str) -> bool {
+    if e.text == before.text {
+        e.caret = before.caret
+        e.anchor = before.anchor
+        return apply(mut e, .Insert(text.clone()))
+    }
+    let (start, _) = selection(before)
+    let at = e.text.floor_char_boundary(std.num.min(start, e.text.len))
+    let caret = e.caret
+    let anchor = e.anchor
+    let len = e.text.len
+    e.caret = at
+    e.anchor = at
+    if !apply(mut e, .Insert(text.clone())) { return false }
+    let grown = e.text.len - len
+    e.caret = if caret >= at { caret + grown } else { caret }
+    e.anchor = if anchor >= at { anchor + grown } else { anchor }
+    true
+}
+
+priv fn insert_paste(mut s: State, text: str, mut effect: Effect) {
+    let .Some(waiting) = s.paste_into else { return }
+    let target = waiting.clone()
+    s.paste_into = .None
+    let all = ""
+    for _ in 0..target.times { std.text.push(mut all, text) }
+    match target.field {
+        .DraftField(id) => {
+            let .Some(u) = s.update else { return }
+            let .Some(card) = find_card(u.cards, target.owner) else { return }
+            let .Some(action) = find_action(card, id) else { return }
+            if is_locked(card, action) { return }
+            let i = touch_draft(mut s, card, action)
+            let d = s.drafts[i].clone()
+            let e = d.editor.clone()
+            if !paste_at(mut e, target.before, all) { return }
+            s.drafts[i] = Draft { editor: e, failed: false, ..d }
+            if s.intent is .Some(intent) && intent.card_id == card.id { s.intent = .None }
+            s.flash = .None
+            bump(mut s, mut effect)
+        },
+        .SearchField => {
+            let e = s.search.clone()
+            if !paste_at(mut e, target.before, all) { return }
+            s.search = e
+            s.hit_ix = 0
+            s.outbox.push(.SearchHistory(s.search.text.clone()))
+        },
+        .PaletteField => {
+            if s.palette is .Some(p) && p.settings == target.settings {
+                let query = p.query.clone()
+                if !paste_at(mut query, target.before, all) { return }
+                s.palette = .Some(Palette { query, ix: 0, settings: p.settings })
+            }
+        },
+        .FormField(_) => {
+            let .Some(f) = s.form else { return }
+            let .Some(found) = field_editor(f, target.owner) else { return }
+            let e = found.clone()
+            if !paste_at(mut e, target.before, all) { return }
+            set_form_field(mut s, target.owner, e, true)
+        },
+    }
+}
+
+priv fn compose(mut s: State, text: str, settings: bool) {
+    let .Some(field) = typing_into(s, settings) else { return }
+    let .Some(e) = editor_of(s, field) else { return }
+    disarm(mut s)
+    let e = Editor { composing: text.clone(), ..e }
+    match field {
+        .DraftField(id) => {
+            let .Some(card) = selected(s) else { return }
+            let .Some(i) = draft_index(s, card.id, id) else { return }
+            s.drafts[i] = Draft { editor: e, ..s.drafts[i].clone() }
+        },
+        .SearchField => { s.search = e },
+        .PaletteField => {
+            if s.palette is .Some(p) { s.palette = .Some(Palette { query: e, ..p.clone() }) }
+        },
+        .FormField(ix) => set_form_editor(mut s, ix, e, false),
+    }
+}
+
+/// Ctrl on Linux and Windows arrives as `cmd`.
+priv fn command_held(mods: ui.Mods) -> bool { mods.cmd || mods.ctrl }
+
+priv fn char_of(key: ui.KeyIn) -> u32 {
+    match key {
+        .Char { ch } => if ch >= 65 && ch <= 90 { ch + 32 } else { ch },
+        _ => 0u32,
+    }
+}
+
+priv fn on_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, repeat: bool, settings: bool, mut effect: Effect) {
+    let ctrl = command_held(mods)
+    if ctrl && char_of(key) == 107u32 {
+        if s.palette is .Some(_) { s.palette = .None } else { open_palette(mut s, settings) }
+        return
+    }
+    if s.palette is .Some(p) && p.settings == settings {
+        palette_key(mut s, key, mods, repeat, mut effect)
+        return
+    }
+    if ctrl && char_of(key) == 44u32 {
+        open_settings(mut s, .General)
+        return
+    }
+    if settings {
+        settings_key(mut s, key, mods, mut effect)
+        return
+    }
+    if ctrl && char_of(key) == 102u32 {
+        show_screen(mut s, .Search)
+        return
+    }
+    if typing_into(s, false) is .Some(field) {
+        editor_key(mut s, field, key, mods, repeat, mut effect)
+        return
+    }
+    nav_key(mut s, key, mods, repeat, mut effect)
+}
+
+/// Keys while typing. Send and hide keys never fire from inside a Draft.
+priv fn editor_key(mut s: State, field: FieldRef, key: ui.KeyIn, mods: ui.Mods, repeat: bool, mut effect: Effect) {
+    let ctrl = command_held(mods)
+    let single = match field {
+        .SearchField => true,
+        _ => false,
+    }
+    match key {
+        .Escape => {
+            if single { show_screen(mut s, .Home) } else {
+                s.focus = .Nav
+                flush(mut s)
+            }
+        },
+        .Tab => {
+            if !single {
+                s.focus = .Nav
+                flush(mut s)
+            }
+        },
+        .Enter => {
+            if single {
+                if !repeat && s.update is .Some(u) {
+                    let hits = ordered_hits(u)
+                    if s.hit_ix < hits.len() {
+                        let hit = hit_key(hits[s.hit_ix])
+                        open_hit(mut s, hit)
+                    }
+                }
+            } else if !ctrl {
+                edit(mut s, field, .Insert("\n"), mut effect)
+            }
+        },
+        .Up => {
+            if single { s.hit_ix = if s.hit_ix == 0 { 0 } else { s.hit_ix - 1 } }
+            else { line_move(mut s, field, mods.shift, false, mut effect) }
+        },
+        .Down => {
+            if single {
+                let n = match s.update { .Some(u) => u.search_hits.len(), .None => 0 }
+                if s.hit_ix + 1 < n { s.hit_ix += 1 }
+            } else {
+                line_move(mut s, field, mods.shift, true, mut effect)
+            }
+        },
+        _ => text_key(mut s, field, key, mods, mut effect),
+    }
+}
+
+/// Without a layout, vertical motion follows the text's own lines; the view sends drawn lines.
+priv fn line_move(mut s: State, field: FieldRef, select: bool, down: bool, mut effect: Effect) {
+    let .Some(e) = editor_of(s, field) else { return }
+    let lines = wrap(e.text, 1.0e9, |_| 0.0)
+    let at = vertical(e.text, lines, e.caret, down)
+    edit(mut s, field, .Place { at, select }, mut effect)
+}
+
+/// Keys every editor shares: caret movement, deletion and the clipboard.
+priv fn text_key(mut s: State, field: FieldRef, key: ui.KeyIn, mods: ui.Mods, mut effect: Effect) {
+    let ctrl = command_held(mods)
+    let word = ctrl || mods.opt
+    let select = mods.shift
+    let change: Option<Edit> = match key {
+        .Left => .Some(Edit.Go { to: if word { .WordLeft } else { .Left }, select }),
+        .Right => .Some(Edit.Go { to: if word { .WordRight } else { .Right }, select }),
+        .Home => .Some(Edit.Go { to: if ctrl { .Start } else { .LineStart }, select }),
+        .End => .Some(Edit.Go { to: if ctrl { .End } else { .LineEnd }, select }),
+        .Backspace => .Some(Edit.Backspace { word }),
+        .Delete => .Some(Edit.Delete { word }),
+        .Space => if ctrl { .None } else { .Some(Edit.Insert(" ")) },
+        _ => .None,
+    }
+    if change is .Some(c) {
+        edit(mut s, field, c.clone(), mut effect)
+        return
+    }
+    if !ctrl { return }
+    let ch = char_of(key)
+    let .Some(e) = editor_of(s, field) else { return }
+    if ch == 97u32 {
+        edit(mut s, field, .SelectAll, mut effect)
+    } else if ch == 99u32 || ch == 120u32 {
+        if selected_text(e) is .Some(t) {
+            let (_, settings) = clipboard_owner(s, field)
+            let cut: Option<ClipboardTarget> = if ch == 120u32 { .Some(clipboard_target(mut s, field, e)) } else { .None }
+            s.copy_wanted = .Some(CopyRequest { text: t.clone(), settings, cut })
+        }
+    } else if ch == 118u32 {
+        ask_paste(mut s, field, e)
+    }
+}
+
+priv fn nav_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, repeat: bool, mut effect: Effect) {
+    let ctrl = command_held(mods)
+    match key {
+        .Enter => {
+            if ctrl {
+                // A held key must not confirm its own arming press.
+                if !repeat && s.screen == .Home {
+                    // Confirm what is armed, which may be a "send anyway" from the palette.
+                    let force = match s.intent {
+                        .Some(i) => i.force && !i.confirmed && s.card_id == .Some(i.card_id.clone()),
+                        .None => false,
+                    }
+                    arm(mut s, force)
+                }
+            } else if s.screen == .Home {
+                if selected_action(s) is .Some(a) { edit_draft(mut s, a.id) }
+            }
+        },
+        .Escape => back(mut s, false),
+        .Left => { if mods.opt { step_card(mut s, false) } },
+        .Right => { if mods.opt { step_card(mut s, true) } },
+        .Up => run(mut s, .StepAction(false), false, mut effect),
+        .Down => run(mut s, .StepAction(true), false, mut effect),
+        .Tab => run(mut s, .StepAction(!mods.shift), false, mut effect),
+        .Space => toggle_selected(mut s, mut effect),
+        _ => {},
+    }
+}
+
+priv fn toggle_selected(mut s: State, mut effect: Effect) {
+    if s.screen == .Home && selected_action(s) is .Some(a) {
+        run(mut s, .Toggle(a.id.clone()), false, mut effect)
+    }
+}
+
+/// Single letter shortcuts, outside any editor.
+priv fn shortcut(mut s: State, c: str, settings: bool, mut effect: Effect) {
+    if settings {
+        if c == " " { activate_focused(mut s) }
+        return
+    }
+    if c == "/" {
+        show_screen(mut s, .Search)
+        return
+    }
+    let act: Option<Act> = match c {
+        " " => {
+            toggle_selected(mut s, mut effect)
+            .None
+        },
+        "j" => .Some(.StepCard(true)),
+        "k" => .Some(.StepCard(false)),
+        "[" => .Some(.StepAction(false)),
+        "]" => .Some(.StepAction(true)),
+        "e" => match selected_action(s) { .Some(a) => .Some(.EditDraft(a.id.clone())), .None => .None },
+        "s" => .Some(.Snooze(15)),
+        "d" => .Some(.Dismiss),
+        "m" => .Some(.Mute(.Conversation)),
+        "M" => .Some(.Mute(.Sender)),
+        "c" => match copy_text(s) { .Some(t) => .Some(.Copy(t.clone())), .None => .None },
+        "o" => match original_url(s) { .Some(url) => .Some(.Send(api.Command.OpenUrl(url.clone()))), .None => .None },
+        "i" => .Some(.Original),
+        "t" => .Some(.Traces),
+        "r" => match selected_action(s) {
+            .Some(a) => .Some(.Refine { action_id: a.id.clone(), instruction: SHORTER }),
+            .None => .None,
+        },
+        "R" => match selected_action(s) {
+            .Some(a) => .Some(.Refine { action_id: a.id.clone(), instruction: MORE_TECHNICAL }),
+            .None => .None,
+        },
+        "p" => .Some(.Send(api.Command.SetPaused(!is_paused(s)))),
+        "g" => .Some(.Send(api.Command.PollNow)),
+        "v" => .Some(.Show(if s.screen == .Live { .Home } else { .Live })),
+        "," => .Some(.OpenSettings(.General)),
+        "?" => .Some(.Show(if s.screen == .Help { .Home } else { .Help })),
+        _ => .None,
+    }
+    // Card shortcuts act on what is on screen, so they need the Card view.
+    let card_only = c == "s" || c == "d" || c == "m" || c == "M" || c == "c" || c == "o" || c == "e"
+        || c == "i" || c == "t" || c == "r" || c == "R" || c == "[" || c == "]"
+    if card_only && s.screen != .Home { return }
+    if act is .Some(a) { run(mut s, a.clone(), false, mut effect) }
+}
+
+priv const SHORTER: str = "Make this shorter and more concise."
+priv const MORE_TECHNICAL: str = "Make this slightly more technical and explicit about root cause."
+
+priv fn is_paused(s: State) -> bool {
+    match s.update {
+        .Some(u) => u.health.paused,
+        .None => false,
+    }
+}
+
+/// What `c` copies: the selected draft, else the suggested reply, else the suggested task.
+priv fn copy_text(s: State) -> Option<str> {
+    let .Some(card) = selected(s) else { return .None }
+    if selected_action(s) is .Some(a) {
+        let (text, _) = effective(s, card, a)
+        return .Some(text)
+    }
+    if card.suggested_reply is .Some(r) { return .Some(r.clone()) }
+    card.suggested_task.clone()
+}
+
+/// The link to the original Message.
+priv fn original_url(s: State) -> Option<str> {
+    let .Some(card) = selected(s) else { return .None }
+    for e in card.evidence {
+        if e.kind == .Email || e.kind == .Teams { return .Some(e.url.clone()) }
+    }
+    .None
+}

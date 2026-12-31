@@ -1,0 +1,161 @@
+namespace comms;
+
+// Turning a configured stdio server into a command. On Windows, `.cmd` and `.bat` launchers
+// (such as `npx.cmd`) only run through `cmd.exe`, so their arguments are quoted such that no
+// configured text can add a command or expand a variable.
+
+fn launch_failed(program: str, why: str) -> str {
+    "Failed spawning stdio MCP '${program}': ${why}"
+}
+
+priv fn has_byte(text: str, byte: u8) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) == byte { return true }
+    }
+    false
+}
+
+fn is_token_byte(b: u8, punctuation: str) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || has_byte(punctuation, b)
+}
+
+priv fn is_plain(b: u8) -> bool {
+    is_token_byte(b, "#$$*+-./:?@\\_")
+}
+
+/// Quotes one argument for a batch file, as Rust's standard library does.
+priv fn push_batch_arg(mut line: str, arg: str, quote_always: bool) -> () fails { domain.AppError } {
+    let quote = quote_always || arg.len() == 0 || arg.byte(arg.len() - 1) == '\\'
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if b == 0 || b == '\r' || b == '\n' {
+            fail domain.AppError.Config("an MCP server argument contains a line break, which cmd.exe cannot carry")
+        }
+        if b < 128 && !is_plain(b) { quote = true }
+    }
+    if quote { line.push("\"") }
+    let backslashes: u64 = 0
+    let copied: u64 = 0
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if b == '\\' {
+            backslashes += 1
+            continue
+        }
+        if b == '"' {
+            line.push(arg[copied..i])
+            for _ in 0..backslashes { line.push("\\") }
+            line.push("\"")
+            copied = i
+        } else if b == '%' {
+            // Breaks up `%NAME%` so `cmd` cannot expand it: `%cd:~,%` is always empty.
+            line.push(arg[copied..i])
+            line.push("%%cd:~,")
+            copied = i
+        }
+        backslashes = 0
+    }
+    line.push(arg[copied..arg.len()])
+    if quote {
+        for _ in 0..backslashes { line.push("\\") }
+        line.push("\"")
+    }
+}
+
+/// The `cmd.exe` argument string that runs `script` with exactly `args`.
+fn batch_command_line(script: str, args: Vec<str>) -> str fails { domain.AppError } {
+    if script.contains("\"") || script.ends_with("\\") {
+        fail domain.AppError.Config("unsupported characters in the MCP server program path")
+    }
+    let raw = ""
+    push_batch_arg(mut raw, script, true)?
+    for a in args {
+        raw.push(" ")
+        push_batch_arg(mut raw, a, false)?
+    }
+    "/e:ON /v:OFF /d /s /c \"${raw}\""
+}
+
+fn is_batch_file(program: str) -> bool {
+    let lower = std.text.ascii_lower_str(program)
+    lower.ends_with(".cmd") || lower.ends_with(".bat")
+}
+
+/// The command for a program already resolved on `PATH`.
+fn command_for(flavor: std.path.PathFlavor, program: str, args: Vec<str>, comspec: str) -> std.sys.Command
+    fails { domain.AppError }
+{
+    if flavor == .Windows && is_batch_file(program) {
+        let command = std.sys.command(comspec)
+        command.raw_win_args = .Some(batch_command_line(program, args)?)
+        return command
+    }
+    let command = std.sys.command(program)
+    for a in args { std.sys.arg(mut command, a) }
+    command
+}
+
+/// The inherited variables with the configured ones on top, as `KEY=VALUE`. Windows names are
+/// compared without case.
+fn child_environment(inherited: Vec<(str, str)>, configured: Vec<domain.NameValue>, fold_case: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in inherited {
+        let replaced = false
+        for c in configured {
+            if c.name == pair.0 || (fold_case && std.text.eq_ignore_ascii_case(c.name, pair.0)) { replaced = true }
+        }
+        if !replaced && pair.0.len() > 0 && !pair.0.contains("=") { out.push("${pair.0}=${pair.1}") }
+    }
+    for c in configured {
+        if c.name.len() > 0 && !c.name.contains("=") { out.push("${c.name}=${c.value}") }
+    }
+    out
+}
+
+priv fn comspec() -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("SystemRoot") ?? std.sys.Env.var("SYSTEMROOT") ?? "C:\\Windows"
+    "${root}\\System32\\cmd.exe"
+}
+
+priv fn path_override(configured: Vec<domain.NameValue>, fold_case: bool) -> Option<str> {
+    for c in configured {
+        if c.name == "PATH" || (fold_case && std.text.eq_ignore_ascii_case(c.name, "PATH")) { return .Some(c.value.clone()) }
+    }
+    .None
+}
+
+/// Finds `program` on `PATH` (the server's own `PATH` when configured).
+priv fn resolve_program(flavor: std.path.PathFlavor, program: str, path: Option<str>) -> str
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let found: Option<str> = match path {
+        .Some(p) => {
+            let pairs: Vec<(str, str)> = []
+            pairs.push(("PATH", p.clone()))
+            for name in ["PATHEXT", "PathExt"] {
+                if std.sys.Env.var(name) is .Some(v) { pairs.push((name.clone(), v.clone())) }
+            }
+            let fixed: std.sys.EnvMap = try { std.sys.EnvMap.from(pairs.view_of())? } catch {
+                std.Malformed { .. } => std.sys.EnvMap.empty(),
+            }
+            provide { std.sys.Env.Fixed(move fixed) } { std.sys.which_for(flavor, program, .AllowScripts) }
+        },
+        .None => std.sys.which_for(flavor, program, .AllowScripts),
+    }
+    found ?? program.clone()
+}
+
+/// The configured program, ready to spawn with piped stdio.
+fn server_command(command: str, args: Vec<str>, env: Vec<domain.NameValue>) -> std.sys.Command
+    needs { std.sys.Env, std.sys.Fs }
+    fails { domain.AppError }
+{
+    let flavor = std.path.host_flavor()
+    let windows = flavor == .Windows
+    let program = resolve_program(flavor, command, path_override(env, windows))
+    let out = command_for(flavor, program, args, comspec())?
+    if !env.is_empty() {
+        out.env = .Some(child_environment(std.sys.Env.vars(), env, windows))
+    }
+    out
+}

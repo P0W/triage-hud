@@ -1,0 +1,41 @@
+namespace engine;
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+/// Whether Cards should wait because the user is presenting or wants quiet.
+pub fn is_suppressed(settings: domain.Settings, state: domain.PresentationState) -> bool {
+    match state {
+        .Available => false,
+        .BusyScreenShareOrFullscreen => settings.overlay.queue_during_screen_share,
+        .FocusAssistActive => settings.overlay.queue_during_focus_assist,
+    }
+}
+
+priv fn choose_view(reveal: domain.Reveal, current: domain.View, suppressed: bool, has_cards: bool, show_orb: bool) -> domain.View {
+    match reveal {
+        .Open => return .Panel,
+        .Keep => if current == domain.View.Panel { return .Panel },
+        _ => {},
+    }
+    if suppressed { return .Hidden }
+    if reveal == domain.Reveal.IfNeeded && has_cards { return .Panel }
+    if show_orb { .Orb } else { .Hidden }
+}
+
+pub fn tray_tooltip(cards: u64, suppressed: bool) -> str {
+    if cards == 0 {
+        "Triage HUD — Monitoring (0 pending)"
+    } else if suppressed {
+        "Triage HUD — $cards card(s) queued (Presenting / DND)"
+    } else {
+        "Triage HUD — $cards card(s) ready"
+    }
+}
+
+/// Midnight of `now`'s local day, given the local UTC offset in seconds.
+priv fn start_of_day(now: std.time.Timestamp, offset_secs: i64) -> std.time.Timestamp {
+    let offset = offset_secs * 1_000_000_000
+    let local = now.ns + offset
+    let into_day = ((local % DAY_NS) + DAY_NS) % DAY_NS
+    std.time.Timestamp { ns: local - into_day - offset }
+}

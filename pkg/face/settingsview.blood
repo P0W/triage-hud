@@ -1,0 +1,481 @@
+namespace face;
+
+priv const SIDEBAR_W: f32 = 188.0
+priv const THUMB_R: f32 = 9.0
+
+/// Draw the settings window.
+pub fn draw_settings(s: State, mut v: ui.View<Msg>) {
+    let background = window_background(mut v)
+    let move_info = vertical_move(s, mut v, true, form_width())
+    v.stack("root", ui.Box { style: background, w: .Fill, h: .Fill }) { v =>
+        v.row("layout", ui.Box { w: .Fill, h: .Fill }) { v =>
+            if s.form is .Some(f) && s.update is .Some(u) {
+                sidebar(s, u, f, mut v)
+                content(s, u, f, mut v)
+            }
+        }
+        if s.palette is .Some(p) && p.settings { palette_view(s, p, 760.0, mut v) }
+    }
+    route_keys(mut v, true, move move_info)
+}
+
+priv fn form_width() -> f32 { 760.0 - SIDEBAR_W - 44.0 - 2.0 - 20.0 - 8.0 }
+
+priv fn set_button(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, enabled: bool, act: Act) {
+    let style = button_style(mut v, tone, enabled)
+    v.button_styled(key, label, style, Msg.Do { act: act.clone(), settings: true })
+}
+
+priv fn sidebar(s: State, u: api.Update, f: Form, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style { bg: wash(WHITE, 0.035), pad: insets(12.0, 14.0) })
+    v.col("sidebar", ui.Box { style: frame, w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 3.0 }) { v =>
+        v.row("brand", ui.Box { gap: 8.0, align: .Center }) { v =>
+            halo(mut v, "mark", status_text(u).1)
+            let title = ink(mut v, TEXT, strong(14.0))
+            v.text("title", "Triage HUD", title)
+        }
+        let sub = ink(mut v, MUTED, font(10.5))
+        v.text_box("subtitle", status_text(u).0, .Fill, .Hug, sub)
+        v.spacer("gap", .Fill, .Fixed { pt: 8.0 })
+        for i in 0..9 {
+            let tab = TABS[i]
+            let on = tab == f.tab
+            let item = v.style(ui.Style {
+                bg: wash(if on { LOW } else { WHITE }, if on { 0.16 } else { 0.0 }),
+                hover_bg: wash(WHITE, 0.08),
+                radius: 8.0,
+                pad: insets(10.0, 6.0),
+            })
+            v.row_ix(i, ui.Box { style: item }) { v =>
+                let text = ink(mut v, if on { TEXT } else { SOFT }, medium(12.0))
+                v.text_box("name", tab_name(tab), .Fill, .Hug, text)
+            }
+            v.on_click(Msg.Do { act: .ShowTab(tab), settings: true })
+        }
+        v.spacer("fill", .Fill, .Fill)
+        if u.health.last_error is .Some(error) {
+            let frame = accent_layer(mut v, HIGH, 8.0, insets(8.0, 6.0))
+            v.col("problem", ui.Box { style: frame }) { v =>
+                let text = ink(mut v, HIGH, font(10.5))
+                v.text_box("text", "Background problem: $error", .Fill, .Hug, text)
+            }
+        }
+        if u.last_poll is .Some(p) {
+            let text = ink(mut v, MUTED, font(10.5))
+            v.text_box("polled", "Polled: ${p.outlook_fetched} mail, ${p.teams_fetched} teams, ${p.enqueued_unseen} new.", .Fill, .Hug, text)
+            if !p.errors.is_empty() {
+                let bad = ink(mut v, HIGH, font(10.5))
+                v.text_box("errors", std.text.join(p.errors.clone(), " · "), .Fill, .Hug, bad)
+            }
+        }
+        let hint = ink(mut v, FAINT, font(10.0))
+        v.text("hint", "Alt+←→ tabs · Ctrl+K", hint)
+    }
+}
+
+priv fn content(s: State, u: api.Update, f: Form, mut v: ui.View<Msg>) {
+    let controls = tab_controls(s, f.tab)
+    let frame = v.style(ui.Style { pad: insets(22.0, 16.0) })
+    v.col("content", ui.Box { style: frame, w: .Fill, h: .Fill, gap: 10.0 }) { v =>
+        let title = ink(mut v, TEXT, strong(18.0))
+        v.text("title", tab_name(f.tab), title)
+        if f.tab == .General && !u.settings.is_monitoring_ready() && u.settings_error is .None {
+            let text = ink(mut v, SOFT, font(12.0))
+            let hint = if u.profile is .Some(_) {
+                "These are the details of your signed-in work account. Check them and save to start monitoring."
+            } else {
+                "Enter your work email and save. Then open Connections to sign in to Copilot and test your work accounts."
+            }
+            v.text_box("setup", hint, .Fill, .Hug, text)
+        }
+        if u.settings_error is .Some(error) {
+            let frame = accent_layer(mut v, HIGH, 9.0, insets(10.0, 7.0))
+            v.col("broken", ui.Box { style: frame }) { v =>
+                let text = ink(mut v, TEXT, font(11.5))
+                v.text_box("text", "config.toml is invalid and is kept as it is. Fix it before saving. $error", .Fill, .Hug, text)
+            }
+        }
+        v.scroll("tab-${tab_name(f.tab)}-${f.top}", ui.Box { h: .Fill, gap: 10.0 }) { v =>
+            match f.tab {
+                .Connections => connections(u, mut v),
+                .Models => model_notices(u, mut v),
+                _ => {},
+            }
+            if f.tab == .Mutes {
+                mute_rows(s, u, f, mut v)
+            } else {
+                form_controls(s, f, controls, mut v)
+            }
+            match f.tab {
+                .Connections => mcp_report(u, mut v),
+                .Ado => org_sync(u, mut v),
+                .Audit => audit_log(s, u, mut v),
+                _ => {},
+            }
+        }
+        v.row("foot", ui.Box { gap: 8.0, align: .Center, h: .Fixed { pt: 32.0 } }) { v =>
+            let message = match s.flash {
+                .Some(m) => m.clone(),
+                .None => if f.dirty || f.style_dirty { "Unsaved changes" } else { "" },
+            }
+            let style = ink(mut v, if f.dirty { MEDIUM } else { SOFT }, font(11.5))
+            v.text_box("flash", ellipsize(mut v, message, 300.0, font(11.5)), .Fill, .Hug, style)
+            let n = controls.len()
+            focus_ring(mut v, "close-ring", f.focus == n - 1) { v =>
+                set_button(mut v, "close", "Close", .Plain, true, .CloseSettings)
+            }
+            focus_ring(mut v, "save-ring", f.focus == n - 2) { v =>
+                set_button(mut v, "save", "Save settings", .Accent(LOW), u.settings_error is .None, .SaveSettings)
+            }
+        }
+    }
+}
+
+priv fn focus_ring(mut v: ui.View<Msg>, key: str, on: bool, body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style {
+        border: wash(LOW, if on { 0.9 } else { 0.0 }),
+        border_w: 1.5,
+        radius: 11.0,
+        pad: insets(2.0, 2.0),
+    })
+    v.row(key, ui.Box { style, w: .Hug }, body)
+}
+
+priv fn form_controls(s: State, f: Form, controls: Vec<Control>, mut v: ui.View<Msg>) {
+    let half = (form_width() + 20.0 - 14.0) / 2.0 - 22.0
+    let rows = control_rows(controls)
+    if f.top > 0 {
+        let more = ink(mut v, FAINT, font(10.5))
+        v.row("earlier", ui.Box {}) { v => v.text("label", "↑ Earlier settings", more) }
+        v.on_click(Msg.Do { act: .FocusControl(0), settings: true })
+    }
+    for r in std.num.min(f.top, rows.len())..rows.len() {
+        let row = rows[r]
+        let i = row.from
+        let c = controls[i].clone()
+        if narrow(c) {
+            v.row_ix(i, ui.Box { gap: 14.0, align: .Start }) { v =>
+                control_cell(s, f, controls[i], i, half, mut v)
+                if row.to - i == 2 {
+                    control_cell(s, f, controls[i + 1], i + 1, half, mut v)
+                } else {
+                    v.spacer("empty", .Fill, .Fixed { pt: 1.0 })
+                }
+            }
+        } else if c.kind == .Button {
+            button_row(f, controls, i, row.to, mut v)
+        } else {
+            v.row_ix(i, ui.Box {}) { v => control_cell(s, f, controls[i], i, form_width(), mut v) }
+            if f.focus == i && model_choice(c) { model_picker(s, f, controls, mut v) }
+        }
+    }
+}
+
+priv fn button_row(f: Form, controls: Vec<Control>, from: u64, to: u64, mut v: ui.View<Msg>) {
+    v.row_ix(from, ui.Box { gap: 6.0 }) { v =>
+        for i in from..to {
+            let c = controls[i].clone()
+            let act = c.act ?? .CloseSettings
+            let current = match act {
+                .AuditType(kind) => kind == f.audit_type,
+                _ => false,
+            }
+            v.row_ix(i, ui.Box { w: .Hug }) { v =>
+                focus_ring(mut v, "ring", f.focus == i) { v =>
+                    set_button(mut v, "button", c.label, if current { .Ghost(LOW) } else { .Plain }, true, act.clone())
+                }
+            }
+        }
+    }
+}
+
+priv fn control_cell(s: State, f: Form, c: Control, ix: u64, width: f32, mut v: ui.View<Msg>) {
+    let on = f.focus == ix
+    v.col_ix(ix + 1000, ui.Box { w: .Fill, gap: 3.0 }) { v =>
+        match c.kind {
+            .Field | .Area => {
+                let label = ink(mut v, if on { TEXT } else { SOFT }, medium(11.5))
+                v.text("label", c.label, label)
+                if field_editor(f, c.key) is .Some(e) {
+                    let look = EditorLook { accent: LOW, focused: on, placeholder: c.hint.clone(), size: 12.5 }
+                    editor_box(mut v, "editor", .FormField(ix), e, width, look, s.dragging)
+                }
+                if field_problem(f, c.key) is .Some(problem) {
+                    let style = ink(mut v, HIGH, font(10.5))
+                    v.text("problem", problem, style)
+                } else if c.hint.len > 0 && (c.kind == .Area || field_editor(f, c.key) is .Some(e) && e.text.len > 0) {
+                    let style = ink(mut v, FAINT, font(10.0))
+                    v.text("hint", c.hint, style)
+                }
+            },
+            .Toggle => toggle_control(f, c, on, width, mut v),
+            .Choice => choice_control(s, f, c, ix, on, width, mut v),
+            .Slider => slider_control(f, c, on, width, mut v),
+            .Button => {},
+        }
+    }
+}
+
+priv fn slider_control(f: Form, c: Control, on: bool, width: f32, mut v: ui.View<Msg>) {
+    let (value, lo, hi) = slide_range(f.values, c.key)
+    v.row("head", ui.Box { gap: 8.0 }) { v =>
+        let label = ink(mut v, if on { TEXT } else { SOFT }, medium(11.5))
+        v.text_box("label", c.label, .Fill, .Hug, label)
+        let amount = ink(mut v, TEXT, medium(11.5))
+        v.text("value", "$value%", amount)
+    }
+    let spec = ui.kit.SliderSpec { min: lo.to_u64().to_f32(), max: hi.to_u64().to_f32(), step: 1.0 }
+    let track = width + 22.0
+    let ratio = ui.kit.slider_ratio(value.to_u64().to_f32(), spec)
+    v.row("slider", ui.Box { w: .Fixed { pt: track }, h: .Fixed { pt: 2.0 * THUMB_R + 4.0 } }) { v =>
+        v.canvas("track", ui.Size { w: track, h: 2.0 * THUMB_R + 4.0 }) { cv, _ =>
+            let y = THUMB_R + 2.0
+            let from = ui.canvas.Pt.new(THUMB_R, y)
+            let at = ui.canvas.Pt.new(THUMB_R + (track - 2.0 * THUMB_R) * ratio, y)
+            cv.line(from, ui.canvas.Pt.new(track - THUMB_R, y), ui.canvas.StrokeStyle { width: 4.0, ink: tint(WHITE, 0.16), caps: 3u32 })
+            cv.line(from, at, ui.canvas.StrokeStyle { width: 4.0, ink: solid(LOW), caps: 3u32 })
+            if on { disc(mut cv, at, THUMB_R, tint(LOW, 0.45)) }
+            disc(mut cv, at, THUMB_R - 2.0, solid(TEXT))
+        }
+    }
+    let key = c.key.clone()
+    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+        if ev.kind is .Cancel { return .None }
+        let next = ui.kit.slider_from_ratio((ev.x - ev.rect.x - THUMB_R) / (ev.rect.w - 2.0 * THUMB_R), spec)
+        let picked = std.f32.round(next).to_u64().to_u32()
+        if picked == value { .None } else { .Some(Msg.Do { act: .Slide { key: key.clone(), value: picked }, settings: true }) }
+    })
+    let hint = ink(mut v, FAINT, font(10.0))
+    v.text("hint", c.hint, hint)
+}
+
+priv fn field_problem(f: Form, key: str) -> Option<str> {
+    for e in f.errors {
+        if e.key == key { return .Some(e.editor.text.clone()) }
+    }
+    .None
+}
+
+priv fn toggle_control(f: Form, c: Control, on: bool, width: f32, mut v: ui.View<Msg>) {
+    let enabled = switch_on(f.values, c.key)
+    let frame = v.style(ui.Style {
+        bg: wash(WHITE, if on { 0.07 } else { 0.03 }),
+        hover_bg: wash(WHITE, 0.08),
+        border: wash(if on { LOW } else { WHITE }, if on { 0.8 } else { 0.06 }),
+        border_w: 1.0,
+        radius: 9.0,
+        pad: insets(10.0, 8.0),
+    })
+    v.row("toggle", ui.Box { style: frame, gap: 10.0, align: .Center }) { v =>
+        v.canvas("switch", ui.Size { w: 30.0, h: 18.0 }) { cv, _ =>
+            let track = if enabled { solid(LOW) } else { tint(WHITE, 0.16) }
+            cv.line(ui.canvas.Pt.new(9.0, 9.0), ui.canvas.Pt.new(21.0, 9.0), ui.canvas.StrokeStyle { width: 16.0, ink: track, caps: 3u32 })
+            disc(mut cv, ui.canvas.Pt.new(if enabled { 21.0 } else { 9.0 }, 9.0), 6.5, solid(TEXT))
+        }
+        v.col("words", ui.Box { w: .Fill, gap: 1.0 }) { v =>
+            let label = ink(mut v, TEXT, medium(12.0))
+            v.text_box("label", c.label, .Fill, .Hug, label)
+            if c.hint.len > 0 {
+                let hint = ink(mut v, FAINT, font(10.0))
+                v.text_box("hint", c.hint, .Fill, .Hug, hint)
+            }
+        }
+    }
+    v.on_click(Msg.Do { act: .Activate(c.key.clone()), settings: true })
+}
+
+priv fn choice_control(s: State, f: Form, c: Control, ix: u64, on: bool, width: f32, mut v: ui.View<Msg>) {
+    let current = chosen(f.values, c.key)
+    let label = ink(mut v, if on { TEXT } else { SOFT }, medium(11.5))
+    v.text("label", c.label, label)
+    let shown = option_label(s, c.key, current)
+    let frame = v.style(ui.Style {
+        bg: wash(if on { LOW } else { WHITE }, if on { 0.07 } else { 0.045 }),
+        hover_bg: wash(WHITE, 0.08),
+        border: wash(if on { LOW } else { WHITE }, if on { 0.75 } else { 0.11 }),
+        border_w: 1.0,
+        radius: 9.0,
+        pad: insets(10.0, 8.0),
+    })
+    v.row("choice", ui.Box { style: frame, gap: 6.0, align: .Center, h: .Fixed { pt: 36.0 } }) { v =>
+        let text = ink(mut v, TEXT, font(12.0))
+        v.text_box("value", ellipsize(mut v, shown, width - 30.0, font(12.0)), .Fill, .Hug, text)
+        icon(mut v, "chevron", "chevron.down", 10.0, MUTED)
+    }
+    v.on_click(Msg.Do { act: .FocusControl(ix), settings: true })
+    if c.hint.len > 0 {
+        let style = ink(mut v, FAINT, font(10.0))
+        v.text("hint", c.hint, style)
+    }
+}
+
+priv fn option_label(s: State, key: str, current: str) -> str {
+    for (value, label) in options(s, key) {
+        if value == current { return label.clone() }
+    }
+    "$current (unavailable)"
+}
+
+/// The models the focused role can use, listed under it.
+priv fn model_picker(s: State, f: Form, controls: Vec<Control>, mut v: ui.View<Msg>) {
+    let c = controls[f.focus].clone()
+    let frame = layer(mut v, 0.035, 0.08, 11.0, insets(8.0, 8.0))
+    v.col("picker", ui.Box { style: frame, gap: 2.0 }) { v =>
+        let title = ink(mut v, FAINT, strong(9.5))
+        v.text("title", "${std.text.ascii_lower_str(c.label)} model · ← → to change", title)
+        let current = chosen(f.values, c.key)
+        let list = options(s, c.key)
+        for i in 0..list.len() {
+            let (value, name) = list[i].clone()
+            let picked = value == current
+            let row = v.style(ui.Style {
+                bg: wash(LOW, if picked { 0.16 } else { 0.0 }),
+                hover_bg: wash(WHITE, 0.08),
+                radius: 7.0,
+                pad: insets(9.0, 4.0),
+            })
+            v.row_ix(i, ui.Box { style: row, gap: 8.0, align: .Center }) { v =>
+                dot(mut v, "dot", 6.0, if picked { LOW } else { FAINT })
+                let text = ink(mut v, if picked { TEXT } else { SOFT }, font(12.0))
+                v.text_box("name", name, .Fill, .Hug, text)
+                if value.len > 0 && model_info(s, value) is .Some(m) {
+                    let meta = ink(mut v, MUTED, font(10.5))
+                    v.text("meta", model_meta(m), meta)
+                }
+            }
+            v.on_click(Msg.Do { act: .Choose { key: c.key.clone(), value: value.clone() }, settings: true })
+        }
+    }
+}
+
+priv fn model_notices(u: api.Update, mut v: ui.View<Msg>) {
+    let lines: Vec<str> = []
+    for m in u.model_use {
+        if m.unavailable is .Some(id) {
+            lines.push("${role_label(std.text.replace(m.setting, "_model", ""))}: $id is unavailable, so Automatic is using ${m.name}.")
+        }
+    }
+    if lines.is_empty() { return }
+    let frame = accent_layer(mut v, MEDIUM, 9.0, insets(10.0, 8.0))
+    v.col("unavailable", ui.Box { style: frame, gap: 3.0 }) { v =>
+        for i in 0..lines.len() {
+            let text = ink(mut v, TEXT, font(11.5))
+            v.row_ix(i, ui.Box {}) { v => v.text_box("line", lines[i], .Fill, .Hug, text) }
+        }
+    }
+}
+
+priv fn status_row(mut v: ui.View<Msg>, key: str, name: str, ok: bool, detail: str) {
+    v.row(key, ui.Box { gap: 8.0, align: .Center }) { v =>
+        dot(mut v, "dot", 7.0, if ok { OK } else { HIGH })
+        let label = ink(mut v, TEXT, medium(12.0))
+        v.text_box("name", name, .Fixed { pt: 110.0 }, .Hug, label)
+        let text = ink(mut v, MUTED, font(11.5))
+        v.text_box("detail", detail, .Fill, .Hug, text)
+    }
+}
+
+priv fn connections(u: api.Update, mut v: ui.View<Msg>) {
+    let auth = u.health.copilot_auth
+    let frame = layer(mut v, 0.035, 0.08, 11.0, insets(12.0, 10.0))
+    v.col("status", ui.Box { style: frame, gap: 6.0 }) { v =>
+        let detail = if auth.authenticated {
+            "Signed in${match auth.account_login { .Some(a) => " as $a", .None => "" }} · ${auth.auth_source}"
+        } else {
+            (auth.error_hint ?? "Not signed in").clone()
+        }
+        status_row(mut v, "copilot", "Copilot", auth.authenticated, detail)
+        let down = if u.mcp_report is .None { "Checking…" } else { "Not connected" }
+        status_row(mut v, "workiq", "Work IQ", u.health.workiq_ok, if u.health.workiq_ok { "Connected" } else { down })
+        status_row(mut v, "ado", "Azure DevOps", u.health.ado_ok, if u.health.ado_ok { "Connected" } else { down })
+    }
+}
+
+priv fn mcp_report(u: api.Update, mut v: ui.View<Msg>) {
+    let .Some(report) = u.mcp_report else { return }
+    let found = report.workiq.configured || report.ado.configured
+    let path = report.config_path ?? if found { "Auto-discovered" } else { "not found" }
+    let note = ink(mut v, MUTED, font(11.0))
+    v.text_box("path", "Config: $path", .Fill, .Hug, note)
+    let servers: [domain.McpServerHealth; 2] = [report.workiq.clone(), report.ado.clone()]
+    for i in 0..2 {
+        let h = servers[i].clone()
+        let frame = layer(mut v, 0.035, 0.08, 10.0, insets(11.0, 9.0))
+        v.col_ix(i + 2000, ui.Box { style: frame, gap: 4.0 }) { v =>
+            let state = if h.connected { "Connected" } else if h.configured { "Not connected" } else { "Not configured" }
+            status_row(mut v, "head", h.server_key, h.connected, "$state · ${h.endpoint_redacted ?? "—"}")
+            let tools = ink(mut v, SOFT, font(11.0))
+            v.text_box("tools", "${h.read_tools_discovered.len()} read · ${h.write_tools_discovered.len()} write tools", .Fill, .Hug, tools)
+            if h.error is .Some(error) {
+                let bad = ink(mut v, HIGH, font(11.0))
+                v.text_box("error", error, .Fill, .Hug, bad)
+            }
+        }
+    }
+}
+
+priv fn org_sync(u: api.Update, mut v: ui.View<Msg>) {
+    let .Some(sync) = u.org_sync else { return }
+    let message = if sync.member_count == 0 && sync.leader_email.len == 0 {
+        "Org leader email is blank or ADO scoping is disabled."
+    } else {
+        "Org hierarchy synced: ${sync.member_count} members cached under ${sync.leader_email}."
+    }
+    let text = ink(mut v, OK, font(11.5))
+    v.text_box("synced", message, .Fill, .Hug, text)
+}
+
+priv fn audit_log(s: State, u: api.Update, mut v: ui.View<Msg>) {
+    if u.audit_error is .Some(error) {
+        let bad = ink(mut v, HIGH, font(11.5))
+        v.text_box("error", "Could not read the audit log: $error", .Fill, .Hug, bad)
+        return
+    }
+    if u.audit.is_empty() {
+        let none = ink(mut v, MUTED, font(12.0))
+        v.text("none", "No audit entries yet.", none)
+        return
+    }
+    v.col("entries", ui.Box { gap: 4.0 }) { v =>
+        for i in 0..std.num.min(u.audit.len(), 200) {
+            let e = u.audit[i].clone()
+            let frame = layer(mut v, 0.03, 0.06, 8.0, insets(9.0, 5.0))
+            v.col_ix(i, ui.Box { style: frame, gap: 1.0 }) { v =>
+                v.row("head", ui.Box { gap: 8.0, align: .Center }) { v =>
+                    let kind = ink(mut v, LOW, mono(11.0))
+                    v.text_box("type", e.event_type, .Fill, .Hug, kind)
+                    let when = ink(mut v, FAINT, font(10.5))
+                    v.text("time", date_time(s, e.created_at), when)
+                }
+                let json = ink(mut v, MUTED, mono(10.0))
+                v.text_box("details", ellipsize(mut v, e.details_json, form_width(), mono(10.0)), .Fill, .Hug, json)
+            }
+        }
+    }
+}
+
+priv fn mute_rows(s: State, u: api.Update, f: Form, mut v: ui.View<Msg>) {
+    if u.mutes.is_empty() {
+        let none = ink(mut v, MUTED, font(12.0))
+        v.text("none", "Nothing is muted. Mute a thread or a sender from its card.", none)
+        return
+    }
+    let first = if f.focus > 8 && f.focus < u.mutes.len() { f.focus - 8 } else { 0 }
+    for i in first..u.mutes.len() {
+        let m = u.mutes[i].clone()
+        let frame = layer(mut v, 0.035, 0.07, 9.0, insets(11.0, 7.0))
+        v.row_ix(i, ui.Box { style: frame, gap: 10.0, align: .Center }) { v =>
+            v.col("words", ui.Box { w: .Fill, gap: 1.0 }) { v =>
+                let name = ink(mut v, TEXT, medium(12.0))
+                v.text_box("label", m.label, .Fill, .Hug, name)
+                let meta = ink(mut v, FAINT, font(10.5))
+                let kind = match m.kind { .Conversation => "Thread", .Sender => "Sender" }
+                let until = match m.expires_at { .Some(t) => " · until ${date_time(s, t)}", .None => "" }
+                v.text("meta", "$kind · ${m.source.name()}$until", meta)
+            }
+            focus_ring(mut v, "ring", f.focus == i) { v =>
+                set_button(mut v, "unmute", "Unmute", .Plain, true, .Send(api.Command.RemoveMute(m.id)))
+            }
+        }
+    }
+}

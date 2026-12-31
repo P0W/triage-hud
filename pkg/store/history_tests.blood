@@ -1,0 +1,158 @@
+namespace store;
+
+test "the audit log filters, searches, pages and is capped, newest first" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            for i in 0..510 {
+                ports.Store.append_audit(audit_of("tick", "{\"n\":${i}}", at(i.to_i64())))?
+            }
+            ports.Store.append_audit(domain.AuditEntry { card_id: .None, action_id: .Some("act-7"), ..audit_of("mute_added", "{\"label\":\"50%_off\"}", at(600)) })?
+
+            let newest = ports.Store.query_audit(domain.AuditQuery { limit: 2, ..everything() })?
+            assert newest.len() == 2 && newest[0].event_type == "mute_added"
+            assert newest[0].card_id is .None && newest[0].action_id == .Some("act-7") && newest[0].created_at == at(600)
+            let next = ports.Store.query_audit(domain.AuditQuery { limit: 1, offset: 1, ..everything() })?
+            assert next[0].details_json == "{\"n\":509}"
+            assert ports.Store.query_audit(domain.AuditQuery { limit: 10_000, ..everything() })?.len() == 500
+            assert ports.Store.query_audit(domain.AuditQuery { event_type: .Some("mute_added"), search: .None })?.len() == 1
+            assert ports.Store.query_audit(domain.AuditQuery { event_type: .None, search: .Some("\"n\":42}") })?.len() == 1
+            assert ports.Store.query_audit(domain.AuditQuery { event_type: .None, search: .Some("50%_off") })?.len() == 1
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "history search finds Cards, quiet Messages and audit entries, by word prefix" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(sample_card())?
+            let quiet = domain.Message { body_plain: "Lunch on the penguin terrace?", sender: domain.Participant { name: "Alex Morgan", email: "alex@example.com" }, ..message("m-9", at(5)) }
+            assert ports.Store.enqueue_message(quiet, at(5))?
+            ports.Store.finish_messages(batch_of([quiet]), .DroppedByTriage, .Some("social"), at(6))?
+            ports.Store.append_audit(audit_of("mute_added", "{\"label\":\"release chatter\"}", at(7)))?
+
+            let cards = ports.Store.search_history("pipel invest", 10)?
+            assert cards.len() == 1 && cards[0].kind == .Card && cards[0].id == "card-1"
+            assert cards[0].card_id == .Some("card-1") && cards[0].at == at(0)
+            assert cards[0].title.contains("Sam Lee") && cards[0].snippet.contains("pipeline")
+
+            let messages = ports.Store.search_history("PENGUIN", 10)?
+            assert messages.len() == 1 && messages[0].kind == .Message && messages[0].id == "m-9"
+            assert messages[0].card_id is .None && messages[0].snippet.contains("penguin terrace")
+            assert hit_ids("morgan")? == ["m-9"]
+
+            let audit = ports.Store.search_history("chatter", 10)?
+            assert audit.len() == 1 && audit[0].kind == .Audit && audit[0].card_id == .Some("card-1")
+
+            // Query syntax is taken as plain words.
+            for text in ["", "   ", "\"", "* OR (", "nothing-like-this"] {
+                assert ports.Store.search_history(text, 10)?.is_empty()
+            }
+            assert hit_ids("PR #42")?.contains("card-1")
+            assert ports.Store.search_history("example", 0)?.is_empty()
+
+            let _ = ports.Store.update_action_draft("card-1", 1, "act-1", "Rerunning the flamingo job", true, at(8))?
+            assert hit_ids("flamingo")? == ["card-1"]
+            ports.Store.append_audit(audit_of("note", "flamingo grounded", at(9)))?
+            let both = ports.Store.search_history("flamingo", 10)?
+            assert both.len() == 2 && both[0].kind == .Audit && both[1].kind == .Card
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "Messages that become Cards stay searchable" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            let asked = domain.Message { body_plain: "The walrus build is red again", ..message("m-1", at(0)) }
+            assert ports.Store.enqueue_message(asked, at(0))?
+            assert hit_ids("walrus")? == ["m-1"]
+
+            ports.Store.insert_card(sample_card())?
+            let found = ports.Store.search_history("walrus", 10)?
+            assert found.len() == 1 && found[0].kind == .Message && found[0].id == "m-1"
+            assert found[0].title == "Sam Lee" && found[0].at == at(0)
+
+            let later = domain.Message { body_plain: "Narwhal deploy too", ..message("m-2", at(1)) }
+            assert ports.Store.enqueue_message(later, at(1))?
+            ports.Store.finish_messages(batch_of([later]), .CardCreated, .None, at(2))?
+            assert hit_ids("narwhal")? == ["m-2"]
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "Message hits say which source and Conversation they are from" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            for chat in ["chat-a", "chat-b"] {
+                let same = domain.Message { conversation_id: chat.clone(), body_plain: "Otter deploy", ..message("1700000000000", at(0)) }
+                assert ports.Store.enqueue_message(same, at(0))?
+            }
+            let hits = ports.Store.search_history("otter", 10)?
+            assert hits.len() == 2 && hits[0].source == .Some(.Teams) && hits[1].source == .Some(.Teams)
+            assert hits[0].conversation_id == .Some("chat-b") && hits[1].conversation_id == .Some("chat-a")
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a Message joined without ever being queued is stored with what it said" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(sample_card())?
+            assert ports.Store.join_card("card-1", domain.Card { sources: [], actions: [], traces: [], ..sample_card() }, one("m-2"), at(3))?
+        }
+        {
+            let db = bsqlite.Database.open_rw(db_in(dir))?
+            defer bsqlite.Database.close(move db)
+            let rows = db.query("SELECT sender_name, sender_email, subject, snippet FROM messages WHERE message_id = 'm-2'")?
+            assert str_at(rows, 0, 0) == "Sam Lee" && str_at(rows, 0, 1) == "sam@example.com"
+            assert str_at(rows, 0, 2) == "1:1 DM" && str_at(rows, 0, 3) == "Why did PR #42 fail?"
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+/// Loads many rows per statement, so that building the data takes a fraction of the test's time limit.
+priv fn insert_docs(mut d: bsqlite.Database, count: u64) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let subjects = ["build", "release", "review", "deploy"]
+    let rows: str = ""
+    for i in 0..count {
+        rows.push(if rows.is_empty() { "INSERT INTO search_docs(kind, ref, card_id, title, body, at) VALUES " } else { "," })
+        rows.push("('audit', $i, NULL, 'event', 'the ${subjects[i % 4]} of service ${i % 500} needs attention before the next window number $i', $i)")
+        if i % 500 == 499 || i + 1 == count {
+            let _ = d.exec(rows)?
+            rows = ""
+        }
+    }
+}
+
+test "history search over 50,000 records answers within 100 ms" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } { ports.Store.set_paused(false)? }
+        // Bulk load through the search table itself; one Store call per record is too slow here.
+        {
+            let db = bsqlite.Database.open_rw(db_in(dir))?
+            defer bsqlite.Database.close(move db)
+            db.transaction_immediate({ mut d => insert_docs(mut d, 50_000)? })?
+        }
+        provide { Store.Sqlite(db_in(dir)) } {
+            for text in ["build service", "the", "41234", "rele wind"] {
+                let started = std.perf.now_ns()
+                let hits = ports.Store.search_history(text, 50)?
+                let ms = (std.perf.now_ns() - started) / 1_000_000
+                std.sys.Stdio.eprintln("search '${text}' over 50000 records: ${hits.len()} hits in ${ms} ms")
+                assert hits.len() > 0
+                assert ms < 100
+            }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

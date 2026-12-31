@@ -1,0 +1,177 @@
+namespace store;
+
+// The audit log, history search and retention.
+
+priv const SNIPPET_BEFORE: u64 = 40
+priv const SNIPPET_AFTER: u64 = 120
+
+/// `scope` is the Conversation of a Message, whose id is only unique within it.
+priv fn put_doc(mut d: bsqlite.Database, kind: str, scope: str, key: str, card_id: Option<str>, title: str, body: str, at: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let _ = run(mut d, "DELETE FROM search_docs WHERE kind = ?1 AND scope = ?2 AND ref = ?3", [text(kind), text(scope), text(key)])?
+    let _ = run(mut d, "INSERT INTO search_docs (kind, scope, ref, card_id, title, body, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        [text(kind), text(scope), text(key), maybe_text(card_id), text(title), text(body), time(at)])?
+}
+
+/// Runs inside the caller's transaction.
+priv fn append_audit_row(mut d: bsqlite.Database, e: domain.AuditEntry) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let _ = run(mut d, "INSERT INTO audit_log (card_id, action_id, event_type, details, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        [maybe_text(e.card_id), maybe_text(e.action_id), text(e.event_type), text(e.details_json), time(e.created_at)])?
+    put_doc(mut d, "audit", "", "${d.last_insert_rowid()}", e.card_id, e.event_type, e.details_json, e.created_at)?
+}
+
+priv fn append_audit_op(mut d: bsqlite.Database, e: domain.AuditEntry) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    begin(mut d)?
+    errdefer rollback(mut d)
+    append_audit_row(mut d, e)?
+    commit(mut d)?
+}
+
+priv fn query_audit_op(mut d: bsqlite.Database, q: domain.AuditQuery) -> Vec<domain.AuditEntry> needs { std.sys.Fs } fails { domain.AppError } {
+    let event_type = q.event_type.clone() ?? ""
+    let search = q.search.clone() ?? ""
+    let pattern = if search.trim().len() > 0 { "%${search}%" } else { "" }
+    let rows = select(mut d, "SELECT id, card_id, action_id, event_type, details, created_at FROM audit_log
+        WHERE (?1 = '' OR event_type = ?1)
+          AND (?2 = '' OR details LIKE ?2 OR event_type LIKE ?2 OR COALESCE(card_id, '') LIKE ?2)
+        ORDER BY id DESC LIMIT ?3 OFFSET ?4",
+        [text(if event_type.trim().len() > 0 { event_type } else { "" }), text(pattern),
+         int(lesser(q.limit, domain.AUDIT_QUERY_MAX).to_i64()), int(lesser(q.offset, 1_000_000_000).to_i64())])?
+    let out: Vec<domain.AuditEntry> = []
+    for i in 0..rows.len() {
+        out.push(domain.AuditEntry {
+            id: int_at(rows, i, 0),
+            card_id: opt_str(rows, i, 1),
+            action_id: opt_str(rows, i, 2),
+            event_type: str_at(rows, i, 3),
+            details_json: str_at(rows, i, 4),
+            created_at: time_at(rows, i, 5),
+        })
+    }
+    out
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 0x80
+}
+
+/// The words of what the user typed; FTS5 query syntax never gets through.
+priv fn words_of(typed: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..typed.len() {
+        if !is_word_byte(typed.byte(i)) {
+            if i > start { words.push(typed[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    if typed.len() > start { words.push(typed[start..].clone()) }
+    words
+}
+
+priv fn snippet_of(body: str, words: Vec<str>) -> str {
+    let flat = body.replace("\n", " ")
+    let lower = flat.lower()
+    let found: u64 = lower.find(words[0].lower()) ?? 0
+    // Lowercasing can change byte lengths outside ASCII, so the offset is only a hint.
+    let at = lesser(found, flat.len())
+    let from = if at > SNIPPET_BEFORE { at - SNIPPET_BEFORE } else { 0 }
+    let to = lesser(flat.len(), at + SNIPPET_AFTER)
+    // Never cut a multi-byte character in two.
+    while from > 0 && (flat.byte(from) & 0xC0) == 0x80 { from -= 1 }
+    while to < flat.len() && (flat.byte(to) & 0xC0) == 0x80 { to += 1 }
+    flat[from..to].trim().clone()
+}
+
+priv fn search_op(mut d: bsqlite.Database, typed: str, limit: u64) -> Vec<domain.SearchHit> needs { std.sys.Fs } fails { domain.AppError } {
+    let words = words_of(typed)
+    let out: Vec<domain.SearchHit> = []
+    if words.is_empty() || limit == 0 { return out }
+    let query: str = ""
+    for w in words { query.push("\"${w}\"* ") }
+    // Newest first: ranking by relevance would score every match, far too slow for a common word.
+    let best = select(mut d, "SELECT rowid FROM search_fts WHERE search_fts MATCH ?1 ORDER BY rowid DESC LIMIT ?2",
+        [text(query), int(lesser(limit, 200).to_i64())])?
+    for i in 0..best.len() {
+        let rows = select(mut d, "SELECT kind, ref, card_id, title, body, at, scope FROM search_docs WHERE docid = ?1", [int(int_at(best, i, 0))])?
+        if rows.len() == 0 { continue }
+        let stored = str_at(rows, 0, 0)
+        let kind: domain.HitKind = match stored {
+            "card" => .Card,
+            "audit" => .Audit,
+            _ => .Message,
+        }
+        let source: Option<domain.Source> = .None
+        let conversation_id: Option<str> = .None
+        if kind == domain.HitKind.Message {
+            source = domain.Source.from_name(stored["message_".len()..].clone())
+            conversation_id = .Some(str_at(rows, 0, 6))
+        }
+        out.push(domain.SearchHit {
+            kind,
+            id: str_at(rows, 0, 1),
+            card_id: opt_str(rows, 0, 2),
+            title: str_at(rows, 0, 3),
+            snippet: snippet_of(str_at(rows, 0, 4), words),
+            at: time_at(rows, 0, 5),
+            source,
+            conversation_id,
+        })
+    }
+    out
+}
+
+/// Cards with something posted and something still owed, whatever the Card's status says.
+priv const PARTLY_SENT: str = "SELECT card_id FROM actions WHERE status = 'sent' AND card_id IN (
+    SELECT card_id FROM actions WHERE status IN ('failed', 'held', 'unconfirmed', 'sending')
+        OR (status = 'pending' AND (enabled = 1 OR unticked_by_app = 1)))"
+
+/// Cards retention may delete: closed, last touched before ?1, with nothing left to settle.
+priv fn prunable_cards() -> str {
+    "SELECT id FROM cards WHERE updated_at < ?1
+    AND status IN ('dismissed', 'executed', 'expired')
+    AND id NOT IN (${PARTLY_SENT})
+    AND id NOT IN (SELECT card_id FROM actions WHERE status IN ('sending', 'unconfirmed'))
+    AND id NOT IN (SELECT card_id FROM send_attempts WHERE state IN ('started', 'unconfirmed'))
+    AND id NOT IN (SELECT card_id FROM actions WHERE status <> 'pending'
+        AND card_id IN (SELECT id FROM cards WHERE status = 'expired'))"
+}
+
+priv fn prune_op(mut d: bsqlite.Database, retention: domain.RetentionSettings, wake_lookback_minutes: u64, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let records = time_before(now, retention.records_days)
+    // Ids must outlive the wake lookback, or old Messages would be taken for new ones.
+    let lookback = now.ns - lesser(wake_lookback_minutes, 10_000_000).to_i64() * MINUTE_NS
+    let ids = smaller(records, lookback)
+    begin(mut d)?
+    errdefer rollback(mut d)
+    for card_id in first_column(select(mut d, prunable_cards(), [int(records)])?) {
+        for sql in ["DELETE FROM actions WHERE card_id = ?1", "DELETE FROM traces WHERE card_id = ?1",
+                    "DELETE FROM card_sources WHERE card_id = ?1", "DELETE FROM send_attempts WHERE card_id = ?1",
+                    "DELETE FROM search_docs WHERE kind = 'card' AND ref = ?1", "DELETE FROM cards WHERE id = ?1"] {
+            let _ = run(mut d, sql, [text(card_id)])?
+        }
+    }
+    let _ = run(mut d, "DELETE FROM send_attempts WHERE finished_at < ?1 AND state IN ('sent', 'failed')
+        AND card_id NOT IN (SELECT id FROM cards WHERE status IN ('queued', 'presented', 'snoozed', 'executing', 'partially_executed', 'expired'))
+        AND card_id NOT IN (${PARTLY_SENT})", [int(records)])?
+    let old = select(mut d, "SELECT source, conversation_id, message_id FROM messages WHERE processed_at < ?1 AND received_at < ?2", [int(records), int(ids)])?
+    for i in 0..old.len() {
+        let source = str_at(old, i, 0)
+        let conversation = str_at(old, i, 1)
+        let message_id = str_at(old, i, 2)
+        if select(mut d, "SELECT 1 FROM pending WHERE source = ?1 AND conversation_id = ?2 AND message_id = ?3",
+            [text(source), text(conversation), text(message_id)])?.len() > 0 { continue }
+        let _ = run(mut d, "DELETE FROM messages WHERE source = ?1 AND conversation_id = ?2 AND message_id = ?3",
+            [text(source), text(conversation), text(message_id)])?
+        let _ = run(mut d, "DELETE FROM search_docs WHERE kind = ?1 AND scope = ?2 AND ref = ?3",
+            [text("message_${source}"), text(conversation), text(message_id)])?
+    }
+    let _ = run(mut d, "DELETE FROM sent WHERE sent_at < ?1", [int(ids)])?
+    let audit = time_before(now, retention.audit_days)
+    let _ = run(mut d, "DELETE FROM search_docs WHERE kind = 'audit' AND at < ?1", [int(audit)])?
+    let _ = run(mut d, "DELETE FROM audit_log WHERE created_at < ?1", [int(audit)])?
+    commit(mut d)?
+}
+
+priv fn time_before(now: std.time.Timestamp, days: u64) -> i64 {
+    now.ns - lesser(days, 36_500).to_i64() * DAY_NS
+}

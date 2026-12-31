@@ -1,0 +1,285 @@
+namespace store;
+
+// Seen and queued Messages, and the small tables around polling.
+
+priv const MAX_ATTEMPTS: i64 = 12
+priv const MAX_OUTAGE_ATTEMPTS: i64 = 7
+priv const MAX_OUTAGE_DAYS: i64 = 7
+priv const MAX_WAIT_MINUTES: i64 = 60
+priv const MINUTE_NS: i64 = 60_000_000_000
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+priv fn watermark_op(mut d: bsqlite.Database, source: domain.Source) -> Option<domain.Watermark> needs { std.sys.Fs } fails { domain.AppError } {
+    let rows = select(mut d, "SELECT last_item_at, last_poll_at FROM watermarks WHERE source = ?1", [text(source.name())])?
+    if rows.len() == 0 { return .None }
+    .Some(domain.Watermark { source, last_item_at: time_at(rows, 0, 0), last_poll_at: time_at(rows, 0, 1) })
+}
+
+priv fn set_watermark_op(mut d: bsqlite.Database, w: domain.Watermark) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let _ = run(mut d, "INSERT OR REPLACE INTO watermarks (source, last_item_at, last_poll_at) VALUES (?1, ?2, ?3)",
+        [text(w.source.name()), time(w.last_item_at), time(w.last_poll_at)])?
+}
+
+priv fn enqueue_op(mut d: bsqlite.Database, m: domain.Message, now: std.time.Timestamp) -> bool needs { std.sys.Fs } fails { domain.AppError } {
+    begin(mut d)?
+    errdefer rollback(mut d)
+    let added = run(mut d, "INSERT INTO messages (source, message_id, conversation_id, sender_name, sender_email, subject, snippet, received_at, outcome, reason, processed_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10) ON CONFLICT (source, conversation_id, message_id) DO NOTHING",
+        [text(m.source.name()), text(m.message_id), text(m.conversation_id), text(m.sender.name), text(m.sender.email),
+         text(m.subject_or_channel), text(m.snippet()), time(m.received_at), text(domain.MessageOutcome.Debouncing.name()), time(now)])? == 1
+    if added {
+        // Zero is in the past, so a new Message is due whatever the clock says.
+        let _ = run(mut d, "INSERT INTO pending (source, conversation_id, message_id, received_at, payload, attempts, next_attempt_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0)",
+            [text(m.source.name()), text(m.conversation_id), text(m.message_id), time(m.received_at), text(message_json(m))])?
+        index_message(mut d, m)?
+    }
+    commit(mut d)?
+    added
+}
+
+priv fn index_message(mut d: bsqlite.Database, m: domain.Message) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    put_doc(mut d, "message_${m.source.name()}", m.conversation_id, m.message_id, .None, m.sender.name,
+        "${m.subject_or_channel}\n${m.snippet()}\n${m.sender.email}", m.received_at)?
+}
+
+/// Runs inside the caller's transaction.
+priv fn finish_one(mut d: bsqlite.Database, m: domain.Message, outcome: domain.MessageOutcome, reason: Option<str>, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let source = m.source.name()
+    let _ = run(mut d, "INSERT INTO messages (source, message_id, conversation_id, sender_name, sender_email, subject, snippet, received_at, outcome, reason, processed_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        ON CONFLICT (source, conversation_id, message_id) DO UPDATE SET sender_name = excluded.sender_name, sender_email = excluded.sender_email,
+            subject = excluded.subject, snippet = excluded.snippet, received_at = excluded.received_at,
+            outcome = excluded.outcome, reason = excluded.reason, processed_at = excluded.processed_at",
+        [text(source), text(m.message_id), text(m.conversation_id), text(m.sender.name), text(m.sender.email),
+         text(m.subject_or_channel), text(m.snippet()), time(m.received_at), text(outcome.name()), maybe_text(reason), time(now)])?
+    let _ = run(mut d, "DELETE FROM pending WHERE source = ?1 AND conversation_id = ?2 AND message_id = ?3",
+        [text(source), text(m.conversation_id), text(m.message_id)])?
+    index_message(mut d, m)?
+}
+
+priv fn finish_messages_op(mut d: bsqlite.Database, batch: domain.Batch, outcome: domain.MessageOutcome, reason: Option<str>, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    begin(mut d)?
+    errdefer rollback(mut d)
+    for m in batch.messages { finish_one(mut d, m, outcome, reason, now)? }
+    commit(mut d)?
+}
+
+priv fn postpone_op(mut d: bsqlite.Database, batch: domain.Batch, error: domain.AppError, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let outage = error.is_outage()
+    let why = error.message()
+    let given_up: Vec<str> = []
+    begin(mut d)?
+    errdefer rollback(mut d)
+    for m in batch.messages {
+        let rows = select(mut d, "SELECT attempts FROM pending WHERE source = ?1 AND conversation_id = ?2 AND message_id = ?3",
+            [text(m.source.name()), text(m.conversation_id), text(m.message_id)])?
+        // Already finished, so there is nothing to try again.
+        if rows.len() == 0 { continue }
+        let earlier = int_at(rows, 0, 0)
+        let next = smaller(earlier + 1, MAX_OUTAGE_ATTEMPTS)
+        // An outage is not the Message's fault: it keeps backing off without using up its attempts.
+        let attempts = if !outage { earlier + 1 } else if next > earlier { next } else { earlier }
+        let give_up = if outage { now.ns - m.received_at.ns > MAX_OUTAGE_DAYS * DAY_NS } else { attempts >= MAX_ATTEMPTS }
+        if give_up {
+            finish_one(mut d, m, .Failed, .Some(why.clone()), now)?
+            given_up.push(m.message_id.clone())
+            continue
+        }
+        let wait = backoff_minutes(attempts)
+        let _ = run(mut d, "UPDATE pending SET attempts = ?4, next_attempt_at = ?5 WHERE source = ?1 AND conversation_id = ?2 AND message_id = ?3",
+            [text(m.source.name()), text(m.conversation_id), text(m.message_id), int(attempts), int(now.ns + wait * MINUTE_NS)])?
+    }
+    if !given_up.is_empty() {
+        append_audit_row(mut d, domain.AuditEntry {
+            card_id: .None,
+            action_id: .None,
+            event_type: "message_failed",
+            details_json: std.json.encode(GivenUp {
+                provider: batch.source.name(),
+                conversationId: batch.conversation_id.clone(),
+                messageIds: given_up,
+                error: why,
+            }),
+            created_at: now,
+        })?
+    }
+    commit(mut d)?
+}
+
+@derive(std.Json)
+priv struct GivenUp {
+    provider: str
+    conversationId: str
+    messageIds: Vec<str>
+    error: str
+}
+
+priv fn backoff_minutes(attempts: i64) -> i64 {
+    let wait: i64 = 1
+    for i in 1..attempts {
+        if wait >= MAX_WAIT_MINUTES { break }
+        wait *= 2
+    }
+    smaller(wait, MAX_WAIT_MINUTES)
+}
+
+priv fn take_due_op(mut d: bsqlite.Database, now: std.time.Timestamp, max: u64) -> Vec<domain.Message> needs { std.sys.Fs } fails { domain.AppError } {
+    let limit = lesser(max, 1_000_000)
+    let out: Vec<domain.Message> = []
+    begin(mut d)?
+    errdefer rollback(mut d)
+    // Every row read leaves the due set, so this ends once enough are claimed or none are due.
+    while out.len() < limit {
+        let rows = select(mut d, "SELECT source, conversation_id, message_id, payload FROM pending WHERE next_attempt_at IS NOT NULL AND next_attempt_at <= ?1
+            ORDER BY received_at, source, conversation_id, message_id LIMIT ?2", [time(now), int((limit - out.len()).to_i64())])?
+        if rows.len() == 0 { break }
+        for i in 0..rows.len() {
+            let source = str_at(rows, i, 0)
+            let conversation = str_at(rows, i, 1)
+            let message_id = str_at(rows, i, 2)
+            let parsed = try { message_from(str_at(rows, i, 3))? }
+            // The row is claimed by its key, so a payload naming another Message cannot be settled.
+            let unreadable: str = match parsed {
+                .Ok(m) => if m.source.name() == source && m.conversation_id == conversation && m.message_id == message_id {
+                    let _ = run(mut d, "UPDATE pending SET next_attempt_at = NULL WHERE source = ?1 AND conversation_id = ?2 AND message_id = ?3",
+                        [text(source), text(conversation), text(message_id)])?
+                    out.push(m.clone())
+                    continue
+                } else {
+                    "it does not match its queue key"
+                },
+                .Err(e) => e.message(),
+            }
+            quarantine(mut d, Unreadable {
+                provider: source.clone(),
+                conversationId: conversation.clone(),
+                messageId: message_id.clone(),
+                error: "unreadable stored record: ${unreadable}",
+            }, now)?
+        }
+    }
+    commit(mut d)?
+    out
+}
+
+/// Gives up on a queued row that can never be read back, leaving a record of why.
+priv fn quarantine(mut d: bsqlite.Database, row: Unreadable, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let _ = run(mut d, "UPDATE messages SET outcome = ?4, reason = ?5, processed_at = ?6 WHERE source = ?1 AND conversation_id = ?2 AND message_id = ?3",
+        [text(row.provider), text(row.conversationId), text(row.messageId), text(domain.MessageOutcome.Failed.name()), text(row.error), time(now)])?
+    let _ = run(mut d, "DELETE FROM pending WHERE source = ?1 AND conversation_id = ?2 AND message_id = ?3",
+        [text(row.provider), text(row.conversationId), text(row.messageId)])?
+    append_audit_row(mut d, domain.AuditEntry {
+        card_id: .None,
+        action_id: .None,
+        event_type: "message_unreadable",
+        details_json: std.json.encode(row),
+        created_at: now,
+    })?
+}
+
+@derive(std.Json)
+priv struct Unreadable {
+    provider: str
+    conversationId: str
+    messageId: str
+    error: str
+}
+
+priv fn count_quiet_op(mut d: bsqlite.Database, since: std.time.Timestamp) -> u64 needs { std.sys.Fs } fails { domain.AppError } {
+    let rows = select(mut d, "SELECT COUNT(*) FROM messages
+        WHERE outcome IN ('dropped_stage1', 'dropped_stage2', 'out_of_scope_skipped')
+          AND COALESCE(reason, '') <> 'self_message' AND processed_at >= ?1", [time(since)])?
+    int_at(rows, 0, 0).to_u64()
+}
+
+priv fn record_sent_row(mut d: bsqlite.Database, r: domain.SentRecord) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    // Teams ids repeat across chats, so the Conversation is part of the key.
+    let key = if r.remote_id.len() > 0 { r.remote_id.clone() } else { "no-id:${r.sent_at.ns}" }
+    let _ = run(mut d, "INSERT OR REPLACE INTO sent (kind, conversation_key, key, remote_id, text, sent_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [text(r.kind.name()), text(r.conversation_key), text(key), text(r.remote_id), text(r.text), time(r.sent_at)])?
+}
+
+priv fn sent_records_op(mut d: bsqlite.Database, source: domain.Source) -> Vec<domain.SentRecord> needs { std.sys.Fs } fails { domain.AppError } {
+    let kind: domain.SentKind = match source {
+        .Teams => .Teams,
+        .Outlook => .Outlook,
+    }
+    let rows = select(mut d, "SELECT remote_id, conversation_key, text, sent_at FROM sent WHERE kind = ?1 ORDER BY sent_at, conversation_key, key", [text(kind.name())])?
+    let out: Vec<domain.SentRecord> = []
+    for i in 0..rows.len() {
+        out.push(domain.SentRecord { kind, remote_id: str_at(rows, i, 0), conversation_key: str_at(rows, i, 1), text: str_at(rows, i, 2), sent_at: time_at(rows, i, 3) })
+    }
+    out
+}
+
+priv fn email_key(email: str) -> str { std.text.lower(email.trim()) }
+
+priv fn replace_org_op(mut d: bsqlite.Database, leader_email: str, hierarchy: domain.OrgHierarchy, now: std.time.Timestamp) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let leader = email_key(leader_email)
+    begin(mut d)?
+    errdefer rollback(mut d)
+    let _ = run(mut d, "INSERT OR REPLACE INTO org_sync (leader, complete, synced_at) VALUES (?1, ?2, ?3)",
+        [text(leader), flag(hierarchy.complete), time(now)])?
+    let _ = run(mut d, "DELETE FROM org_members WHERE leader = ?1", [text(leader)])?
+    for m in hierarchy.members {
+        let manager: Option<str> = match m.manager_email {
+            .Some(e) => .Some(email_key(e)),
+            .None => .None,
+        }
+        let _ = run(mut d, "INSERT OR REPLACE INTO org_members (leader, email, name, manager_email, depth) VALUES (?1, ?2, ?3, ?4, ?5)",
+            [text(leader), text(email_key(m.email)), text(m.name), maybe_text(manager), int(m.depth.to_i64())])?
+    }
+    commit(mut d)?
+}
+
+priv fn org_members_op(mut d: bsqlite.Database, leader_email: str) -> domain.OrgHierarchy needs { std.sys.Fs } fails { domain.AppError } {
+    let leader = email_key(leader_email)
+    let sync = select(mut d, "SELECT complete FROM org_sync WHERE leader = ?1", [text(leader)])?
+    let rows = select(mut d, "SELECT email, name, manager_email, depth FROM org_members WHERE leader = ?1 ORDER BY depth, rowid", [text(leader)])?
+    let members: Vec<domain.OrgMember> = []
+    for i in 0..rows.len() {
+        members.push(domain.OrgMember { email: str_at(rows, i, 0), name: str_at(rows, i, 1), manager_email: opt_str(rows, i, 2), depth: int_at(rows, i, 3).to_u32() })
+    }
+    domain.OrgHierarchy { members, complete: int_at(sync, 0, 0) == 1 }
+}
+
+priv fn org_synced_op(mut d: bsqlite.Database, leader_email: str) -> Option<std.time.Timestamp> needs { std.sys.Fs } fails { domain.AppError } {
+    let rows = select(mut d, "SELECT synced_at FROM org_sync WHERE leader = ?1", [text(email_key(leader_email))])?
+    opt_time(rows, 0, 0)
+}
+
+priv fn active_mutes_op(mut d: bsqlite.Database, now: std.time.Timestamp) -> Vec<domain.Mute> needs { std.sys.Fs } fails { domain.AppError } {
+    let rows = select(mut d, "SELECT id, source, kind, target_id, label, muted_at, expires_at FROM mutes
+        WHERE expires_at IS NULL OR expires_at > ?1 ORDER BY muted_at DESC, id DESC", [time(now)])?
+    let out: Vec<domain.Mute> = []
+    for i in 0..rows.len() {
+        out.push(domain.Mute {
+            id: int_at(rows, i, 0),
+            source: source_from(str_at(rows, i, 1)),
+            kind: domain.MuteKind.from_name(str_at(rows, i, 2)) ?? domain.MuteKind.Conversation,
+            target_id: str_at(rows, i, 3),
+            label: str_at(rows, i, 4),
+            muted_at: time_at(rows, i, 5),
+            expires_at: opt_time(rows, i, 6),
+        })
+    }
+    out
+}
+
+priv fn add_mute_op(mut d: bsqlite.Database, m: domain.Mute) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let _ = run(mut d, "INSERT INTO mutes (source, kind, target_id, label, muted_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT (source, kind, target_id) DO UPDATE SET label = excluded.label, muted_at = excluded.muted_at, expires_at = excluded.expires_at",
+        [text(m.source.name()), text(m.kind.name()), text(m.target_id), text(m.label), time(m.muted_at), maybe_time(m.expires_at)])?
+}
+
+priv fn remove_mute_op(mut d: bsqlite.Database, id: i64) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let _ = run(mut d, "DELETE FROM mutes WHERE id = ?1", [int(id)])?
+}
+
+priv fn is_paused_op(mut d: bsqlite.Database) -> bool needs { std.sys.Fs } fails { domain.AppError } {
+    str_at(select(mut d, "SELECT value FROM settings WHERE key = 'paused'", [])?, 0, 0) == "1"
+}
+
+priv fn set_paused_op(mut d: bsqlite.Database, paused: bool) -> () needs { std.sys.Fs } fails { domain.AppError } {
+    let _ = run(mut d, "INSERT OR REPLACE INTO settings (key, value) VALUES ('paused', ?1)", [text(if paused { "1" } else { "0" })])?
+}

@@ -1,0 +1,165 @@
+namespace face;
+
+priv const LINE_H: f32 = 18.0
+priv const PAD_X: f32 = 10.0
+priv const PAD_Y: f32 = 8.0
+
+/// Where an editor's text goes, measured for this frame.
+@derive(Eq)
+priv struct Layout {
+    lines: Vec<Line>
+    /// Per line, the x of every caret position.
+    stops: Vec<Vec<Stop>>
+    /// The y of the first line.
+    top: f32
+}
+
+@derive(Copy, Eq)
+priv struct Stop {
+    at: u64
+    x: f32
+}
+
+priv fn layout_of(mut v: ui.View<Msg>, e: Editor, width: f32, f: ui.Font) -> Layout {
+    let lines = if e.multiline {
+        wrap_near(e.text, width, e.caret, |t| v.measure_text(t, f))
+    } else {
+        let one: Vec<Line> = [single_line(e.text, e.caret)]
+        one
+    }
+    let stops: Vec<Vec<Stop>> = []
+    for line in lines {
+        let row: Vec<Stop> = [Stop { at: line.start, x: 0.0 }]
+        let p = line.start
+        // Measure from the last space, not the line's start, so long lines stay cheap.
+        let (from, base, n) = (line.start, 0.0f32, 0u64)
+        while p < line.end {
+            p = next_boundary(e.text, p)
+            let x = base + v.measure_text(slice_of(e.text, from, p), f)
+            row.push(Stop { at: p, x })
+            n += 1
+            if std.text.byte(e.text, p - 1) == 32 || n >= 16 {
+                from = p
+                base = x
+                n = 0
+            }
+        }
+        stops.push(row)
+    }
+    let top = if lines[0].start > 0 { PAD_Y + LINE_H } else { PAD_Y }
+    Layout { lines, stops, top }
+}
+
+priv fn nearest_stop(layout: Layout, line: u64, x: f32) -> u64 {
+    let row = layout.stops[line]
+    let best = row[0].at
+    let distance = std.f32.abs(x - row[0].x)
+    for stop in row {
+        let d = std.f32.abs(x - stop.x)
+        if d < distance {
+            best = stop.at
+            distance = d
+        }
+    }
+    best
+}
+
+priv fn line_at(layout: Layout, y: f32) -> u64 {
+    let row = (y - layout.top) / LINE_H
+    if !(row > 0.0) { return 0 }
+    std.num.min(row.to_u64(), layout.lines.len() - 1)
+}
+
+/// How an editor looks.
+priv struct EditorLook {
+    accent: u32
+    focused: bool
+    placeholder: str = ""
+    size: f32 = 12.5
+}
+
+/// A text box drawing `e` with its caret and selection; clicks and drags move the caret.
+priv fn editor_box(mut v: ui.View<Msg>, key: str, field: FieldRef, e: Editor, width: f32, look: EditorLook, dragging: bool) {
+    let f = font(look.size)
+    let layout = layout_of(mut v, e, width, f)
+    let frame = v.style(ui.Style {
+        bg: wash(if look.focused { look.accent } else { WHITE }, if look.focused { 0.07 } else { 0.045 }),
+        hover_bg: wash(WHITE, 0.07),
+        border: wash(if look.focused { look.accent } else { WHITE }, if look.focused { 0.75 } else { 0.11 }),
+        border_w: 1.0,
+        radius: 9.0,
+        pad: insets(PAD_X, PAD_Y),
+    })
+    v.col(key, ui.Box { style: frame }) { v =>
+        let body = ink(mut v, TEXT, f)
+        let faint = ink(mut v, FAINT, f)
+        let composing = ink(mut v, look.accent, f)
+        let selected = v.style(ui.Style { color: paint(WHITE), font: f, bg: wash(look.accent, 0.38), radius: 2.0 })
+        if e.text.len == 0 && e.composing.len == 0 {
+            v.row("empty", ui.Box { h: .Fixed { pt: LINE_H }, align: .Center }) { v =>
+                if look.focused { caret_bar(mut v, look.accent) }
+                v.text("placeholder", look.placeholder, faint)
+            }
+            return
+        }
+        let (a, b) = selection(e)
+        let caret_line = line_of(layout.lines, e.caret)
+        // Text outside the drawn window is still there; say so.
+        if layout.lines[0].start > 0 {
+            v.row("above", ui.Box { h: .Fixed { pt: LINE_H }, align: .Center }) { v => v.text("more", "… more text above", faint) }
+        }
+        for i in 0..layout.lines.len() {
+            let line = layout.lines[i]
+            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE_H }, align: .Center }) { v =>
+                let cuts: Vec<u64> = [line.start]
+                for c in [a, e.caret, b] {
+                    if c > line.start && c < line.end && look.focused { cuts.push(c) }
+                }
+                cuts.push(line.end)
+                cuts.sort()
+                let here = look.focused && i == caret_line
+                for k in 0..cuts.len() - 1 {
+                    let (from, to) = (cuts[k], cuts[k + 1])
+                    if here && e.caret == from { draw_caret(mut v, e, look.accent, composing) }
+                    if from == to { continue }
+                    let style = if look.focused && from >= a && to <= b && a != b { selected } else { body }
+                    v.text("s$k", slice_of(e.text, from, to), style)
+                }
+                if here && e.caret >= line.end && (line.end > line.start || e.caret == line.start) {
+                    draw_caret(mut v, e, look.accent, composing)
+                }
+                if line.end == line.start && !here { v.spacer("blank", .Fixed { pt: 1.0 }, .Fixed { pt: LINE_H }) }
+            }
+        }
+        if layout.lines[layout.lines.len() - 1].end < e.text.len {
+            v.row("below", ui.Box { h: .Fixed { pt: LINE_H }, align: .Center }) { v => v.text("more", "… more text below", faint) }
+        }
+    }
+    v.on_input(|move ev| -> ui.Reply<Msg> {
+        match ev.kind {
+            .Down { clicks, .. } => {
+                let at = nearest_stop(layout, line_at(layout, ev.y), ev.x - PAD_X)
+                if clicks >= 2u32 { return .Send(Msg.PickWord { field: field.clone(), at }) }
+                .Send(Msg.Point { field: field.clone(), at, select: ev.mods.shift })
+            },
+            .Move => {
+                if !dragging { return .Pass }
+                .Send(Msg.Drag { at: nearest_stop(layout, line_at(layout, ev.y), ev.x - PAD_X) })
+            },
+            .Up { .. } => .Send(Msg.Release),
+            .Cancel => .Send(Msg.Release),
+            _ => .Pass,
+        }
+    })
+}
+
+priv fn draw_caret(mut v: ui.View<Msg>, e: Editor, accent: u32, composing: ui.StyleId) {
+    if e.composing.len > 0 { v.text("composing", e.composing, composing) }
+    caret_bar(mut v, accent)
+}
+
+priv fn caret_bar(mut v: ui.View<Msg>, accent: u32) {
+    v.canvas_static("caret", ui.Size { w: 1.5, h: 15.0 }) { c =>
+        c.line(ui.canvas.Pt.new(0.75, 0.0), ui.canvas.Pt.new(0.75, 15.0), ui.canvas.StrokeStyle { width: 1.5, ink: solid(accent) })
+    }
+}

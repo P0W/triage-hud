@@ -1,0 +1,221 @@
+namespace domain;
+
+/// The place an Action is sent to.
+@derive(Eq)
+pub enum Target {
+    OutlookReply { message_id: str, conversation_id: str, to: Vec<str>, cc: Vec<str>, subject: str, reply_all: bool }
+    /// Answers `reply_to_message_id` inside its thread. `thread_root_id` is the thread's first
+    /// message, when the message answered is not that one itself.
+    TeamsReply { chat_or_channel_id: str, reply_to_message_id: Option<str>, thread_root_id: Option<str>, target_label: str, is_group: bool }
+    AdoPrComment { organization: str, project: str, repo_id: str, pr_id: u64, file_path: Option<str>, line: Option<u32> }
+    AdoWorkItemComment { organization: str, project: str, work_item_id: u64, title: str }
+}
+
+pub fn Target.kind_name(t: Target) -> str {
+    match t {
+        .OutlookReply { .. } => "outlook_reply",
+        .TeamsReply { .. } => "teams_reply",
+        .AdoPrComment { .. } => "ado_pr_comment",
+        .AdoWorkItemComment { .. } => "ado_work_item_comment",
+    }
+}
+
+pub fn Target.is_ado(t: Target) -> bool {
+    match t {
+        .AdoPrComment { .. } | .AdoWorkItemComment { .. } => true,
+        _ => false,
+    }
+}
+
+/// A plain-text reply with its small print, if any, underneath.
+pub fn with_caption(body: str, caption: str) -> str {
+    if caption.is_empty() { body.clone() } else { "${body.trim()}\n\n──────────\n$caption" }
+}
+
+/// Whether a Teams chat is between two people, which has no threads.
+pub fn is_direct_chat(chat_id: str) -> bool {
+    chat_id.ends_with("@unq.gbl.spaces")
+}
+
+/// Whether the reply can be left as a draft in Outlook or Teams for the user to send there.
+/// Teams cannot open a draft inside a group thread, so those are reviewed here.
+pub fn Target.opens_in_app(t: Target) -> bool {
+    match t {
+        .OutlookReply { .. } => true,
+        .TeamsReply { is_group, .. } => !is_group,
+        .AdoPrComment { .. } | .AdoWorkItemComment { .. } => false,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ActionStatus {
+    Pending
+    Sending
+    Sent
+    Failed
+    /// The write may or may not have happened; never repeated automatically.
+    Unconfirmed
+    /// A reply not sent because an earlier Azure DevOps Action on the same Card failed.
+    Held
+}
+
+pub fn ActionStatus.name(s: ActionStatus) -> str {
+    match s {
+        .Pending => "pending",
+        .Sending => "sending",
+        .Sent => "sent",
+        .Failed => "failed",
+        .Unconfirmed => "unconfirmed",
+        .Held => "held",
+    }
+}
+
+pub fn ActionStatus.from_name(s: str) -> ActionStatus {
+    match s {
+        "sending" => .Sending,
+        "sent" => .Sent,
+        "failed" => .Failed,
+        "unconfirmed" => .Unconfirmed,
+        "held" => .Held,
+        _ => .Pending,
+    }
+}
+
+/// One write the user can approve and send from a Card.
+@derive(Eq)
+pub struct Action {
+    pub id: str
+    pub sort_order: u32 = 0
+    pub enabled: bool = true
+    pub target: Target
+    pub initial_draft: str
+    pub current_draft: str
+    pub status: ActionStatus = .Pending
+    pub remote_result_id: Option<str> = .None
+    pub error_message: Option<str> = .None
+    pub executed_at: Option<std.time.Timestamp> = .None
+    /// The app unticked it because its send may have happened; unlike a user's untick this
+    /// does not release Held replies.
+    pub unticked_by_app: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum CardStatus { Queued, Presented, Snoozed, Executing, PartiallyExecuted, Executed, Dismissed, Expired }
+
+pub fn CardStatus.name(s: CardStatus) -> str {
+    match s {
+        .Queued => "queued",
+        .Presented => "presented",
+        .Snoozed => "snoozed",
+        .Executing => "executing",
+        .PartiallyExecuted => "partially_executed",
+        .Executed => "executed",
+        .Dismissed => "dismissed",
+        .Expired => "expired",
+    }
+}
+
+pub fn CardStatus.from_name(s: str) -> CardStatus {
+    match s {
+        "presented" => .Presented,
+        "snoozed" => .Snoozed,
+        "executing" => .Executing,
+        "partially_executed" => .PartiallyExecuted,
+        "executed" => .Executed,
+        "dismissed" => .Dismissed,
+        "expired" => .Expired,
+        _ => .Queued,
+    }
+}
+
+/// Which Message joined a Card, so joining and Stale checks know every Conversation.
+@derive(Eq)
+pub struct SourceRecord {
+    pub source: Source
+    pub conversation_id: str
+    pub message_id: str
+    /// The first message of the Teams thread it was posted in, if any.
+    pub thread_root_id: Option<str> = .None
+    pub received_at: std.time.Timestamp
+}
+
+/// The one item shown to the user for a Batch, possibly with no Actions.
+@derive(Eq)
+pub struct Card {
+    pub id: str
+    /// Bumped on every change that matters to approval (drafts, ticks, joins, send results);
+    /// approvals carry the revision they saw.
+    pub revision: u64 = 1
+    pub created_at: std.time.Timestamp
+    pub updated_at: std.time.Timestamp
+    pub source: Source
+    pub conversation_id: str
+    /// The message the Card shows and a reply answers. Others in its Batch may be newer.
+    pub message_id: str = ""
+    pub sender_name: str
+    pub sender_email: str
+    pub context_label: str
+    pub original_snippet: str
+    pub summary: str
+    pub urgency: Urgency = .Medium
+    pub confidence: Confidence = .NeedsReview
+    pub verifier_summary: str = ""
+    pub verification_rounds: u32 = 1
+    pub ado_intents: Vec<AdoIntent> = []
+    pub evidence: Vec<Evidence> = []
+    pub out_of_scope_note: Option<str> = .None
+    /// For the user to copy or act on. Kept apart from `actions`, which can be sent.
+    pub suggested_reply: Option<str> = .None
+    pub suggested_task: Option<str> = .None
+    pub status: CardStatus = .Queued
+    pub snooze_until: Option<std.time.Timestamp> = .None
+    pub actions: Vec<Action> = []
+    pub traces: Vec<Trace> = []
+    pub sources: Vec<SourceRecord> = []
+}
+
+/// The id of the reply the user starts from the suggested one.
+pub fn Card.own_reply_id(c: Card) -> str {
+    "${c.id}-reply"
+}
+
+/// Whether the user can start a reply: there is text to start from and no reply yet.
+pub fn Card.can_reply(c: Card) -> bool {
+    let .Some(text) = c.suggested_reply else { return false }
+    if text.trim().is_empty() || c.actions.any({ a => !a.target.is_ado() }) { return false }
+    match c.status {
+        .Queued | .Presented | .PartiallyExecuted => c.reply_target() is .Some(_),
+        .Snoozed | .Executing | .Executed | .Dismissed | .Expired => false,
+    }
+}
+
+/// Answers the message the Card shows. `.None` when it is not known, so a reply is never
+/// sent somewhere guessed.
+pub fn Card.reply_target(c: Card) -> Option<Target> {
+    if c.message_id.is_empty() { return .None }
+    let shown: Option<SourceRecord> = .None
+    for s in c.sources {
+        if s.source == c.source && s.conversation_id == c.conversation_id && s.message_id == c.message_id { shown = .Some(s.clone()) }
+    }
+    let .Some(from) = shown else { return .None }
+    .Some(match c.source {
+        .Teams => {
+            let is_group = !is_direct_chat(c.conversation_id)
+            .TeamsReply {
+                chat_or_channel_id: c.conversation_id.clone(),
+                reply_to_message_id: .Some(from.message_id.clone()),
+                thread_root_id: from.thread_root_id.clone(),
+                target_label: if is_group { c.context_label.clone() } else { c.sender_name.clone() },
+                is_group,
+            }
+        },
+        .Outlook => .OutlookReply {
+            message_id: from.message_id.clone(),
+            conversation_id: c.conversation_id.clone(),
+            to: [c.sender_email.clone()],
+            cc: [],
+            subject: c.context_label.clone(),
+            reply_all: false,
+        },
+    })
+}

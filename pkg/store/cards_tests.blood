@@ -1,0 +1,397 @@
+namespace store;
+
+test "a Card round-trips with everything it holds and finishes its Messages" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        let card = domain.Card {
+            actions: [
+                teams_reply("act-1", "conv-1", "Checked PR #42."),
+                domain.Action { sort_order: 1, enabled: false, ..pr_comment("act-2", 42, "LGTM") },
+                domain.Action {
+                    sort_order: 2,
+                    target: .OutlookReply { message_id: "mm", conversation_id: "mc", to: ["a@x.com", "b@x.com"], cc: [], subject: "Re: build", reply_all: true },
+                    ..teams_reply("act-3", "conv-1", "Mail")
+                },
+                domain.Action {
+                    sort_order: 3,
+                    target: .AdoWorkItemComment { organization: "org", project: "proj", work_item_id: 7, title: "Bug" },
+                    ..teams_reply("act-4", "conv-1", "Noted")
+                },
+            ],
+            ..sample_card()
+        }
+        provide { Store.Sqlite(db_in(dir)) } {
+            for id in ["m-1", "m-2"] { assert ports.Store.enqueue_message(message(id, at(0)), at(0))? }
+            let with_sources = domain.Card {
+                sources: [card.sources[0].clone(), domain.SourceRecord { message_id: "m-2", ..card.sources[0].clone() }],
+                ..card.clone()
+            }
+            ports.Store.insert_card(with_sources)?
+            assert load("card-1")? == with_sources
+            assert ports.Store.card("missing")? is .None
+
+            // An error after the Card exists must not lead to a second Card.
+            ports.Store.postpone_messages(batch_of([message("m-1", at(0)), message("m-2", at(0))]), domain.AppError.CopilotSchema("x"), at(1))?
+            ports.Store.recover_interrupted_work(at(2))?
+            assert ports.Store.take_due_messages(days(1), 10)?.is_empty()
+            assert ports.Store.count_handled_quietly(at(-1))? == 0
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a Card being sent cannot be claimed, changed or closed" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(sample_card())?
+            assert ports.Store.claim_card_for_execution("card-1", 1, at(1))? == .Queued
+            assert load("card-1")?.status == .Executing
+
+            let refused: u64 = 0
+            try { let _ = ports.Store.claim_card_for_execution("card-1", 1, at(2))? } catch { e => match e { .CardBusy => { refused += 1 }, _ => { fail e } } }
+            try { ports.Store.dismiss_card("card-1", at(2))? } catch { e => match e { .CardBusy => { refused += 1 }, _ => { fail e } } }
+            try { ports.Store.snooze_card("card-1", at(10), at(2))? } catch { e => match e { .CardBusy => { refused += 1 }, _ => { fail e } } }
+            try { let _ = ports.Store.update_action_draft("card-1", 1, "act-1", "changed", true, at(2))? } catch { e => match e { .CardBusy => { refused += 1 }, _ => { fail e } } }
+            try { let _ = ports.Store.apply_refined_draft("card-1", 1, "act-1", "changed", at(2))? } catch { e => match e { .CardBusy => { refused += 1 }, _ => { fail e } } }
+            assert refused == 5
+            assert !ports.Store.transition_card("card-1", .Queued, .Presented, at(2))?
+
+            ports.Store.set_card_status("card-1", .Presented, at(3))?
+            assert ports.Store.transition_card("card-1", .Presented, .Queued, at(3))?
+            ports.Store.dismiss_card("card-1", at(4))?
+            assert load("card-1")?.status == .Dismissed
+
+            let errors: Vec<str> = []
+            try { let _ = ports.Store.claim_card_for_execution("card-1", 1, at(5))? } catch { e => errors.push(e.message()) }
+            try { ports.Store.dismiss_card("missing", at(5))? } catch { e => match e { .CardNotFound(_) => errors.push("missing"), _ => { fail e } } }
+            try { ports.Store.set_card_status("missing", .Queued, at(5))? } catch { e => match e { .CardNotFound(_) => errors.push("missing"), _ => { fail e } } }
+            assert errors.len() == 3
+
+            ports.Store.insert_card(domain.Card { id: "card-2", actions: [], traces: [], sources: [], ..sample_card() })?
+            ports.Store.set_card_status("card-2", .Executed, at(6))?
+            let closed: u64 = 0
+            try { ports.Store.dismiss_card("card-2", at(7))? } catch { e => match e { .CardBusy => { closed += 1 }, _ => { fail e } } }
+            try { ports.Store.snooze_card("card-2", at(10), at(7))? } catch { e => match e { .CardBusy => { closed += 1 }, _ => { fail e } } }
+            assert closed == 2
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "every approval-relevant change makes a new revision, so stale edits and approvals are refused" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(sample_card())?
+            assert ports.Store.update_action_draft("card-1", 1, "act-1", "Edited", true, at(1))? == 2
+            // Saving the same text again changes nothing.
+            assert ports.Store.update_action_draft("card-1", 2, "act-1", "Edited", true, at(1))? == 2
+            assert ports.Store.update_action_draft("card-1", 2, "act-1", "Edited", false, at(2))? == 3
+
+            let stale: Vec<u64> = []
+            try { let _ = ports.Store.update_action_draft("card-1", 2, "act-1", "late", true, at(3))? } catch { e => match e { .StaleRevision { actual, .. } => stale.push(actual), _ => { fail e } } }
+            // A Refine that was asked for before the untick.
+            try { let _ = ports.Store.apply_refined_draft("card-1", 2, "act-1", "refined", at(3))? } catch { e => match e { .StaleRevision { actual, .. } => stale.push(actual), _ => { fail e } } }
+            try { let _ = ports.Store.claim_card_for_execution("card-1", 2, at(3))? } catch { e => match e { .StaleRevision { actual, .. } => stale.push(actual), _ => { fail e } } }
+            assert stale == [3u64, 3, 3]
+
+            assert ports.Store.apply_refined_draft("card-1", 3, "act-1", "refined", at(4))? == 4
+            let card = load("card-1")?
+            assert card.revision == 4 && card.status == .Queued
+            assert card.actions[0].current_draft == "refined" && !card.actions[0].enabled
+            assert card.actions[0].initial_draft == "Checked PR #42."
+
+            let missing = false
+            try { let _ = ports.Store.update_action_draft("card-1", 4, "nope", "x", true, at(5))? } catch { e => match e { .ActionNotFound(_) => { missing = true }, _ => { fail e } } }
+            assert missing
+
+            // Showing or snoozing the Card does not invalidate what the user has seen.
+            ports.Store.set_card_status("card-1", .Presented, at(5))?
+            ports.Store.snooze_card("card-1", at(6), at(5))?
+            let _ = ports.Store.wake_due_snoozed(at(6))?
+            assert load("card-1")?.revision == 4
+            assert ports.Store.claim_card_for_execution("card-1", 4, at(7))? == .Queued
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "cards list by urgency then age, and snoozed Cards are waiting but not on show" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            let bare = domain.Card { actions: [], traces: [], sources: [], evidence: [], ..sample_card() }
+            for spec in [
+                ("low", domain.Urgency.Low, 5i64, domain.CardStatus.Queued),
+                ("old-high", domain.Urgency.High, 1, domain.CardStatus.Presented),
+                ("new-high", domain.Urgency.High, 2, domain.CardStatus.Executing),
+                ("medium", domain.Urgency.Medium, 3, domain.CardStatus.PartiallyExecuted),
+                ("asleep", domain.Urgency.High, 4, domain.CardStatus.Snoozed),
+                ("gone", domain.Urgency.High, 6, domain.CardStatus.Dismissed),
+            ] {
+                let (id, urgency, minute, status) = spec
+                ports.Store.insert_card(domain.Card { id: id.clone(), urgency, status, created_at: at(minute), ..bare.clone() })?
+            }
+            assert card_ids(ports.Store.active_cards()?) == ["new-high", "old-high", "medium", "low"]
+            assert card_ids(ports.Store.waiting_cards()?) == ["asleep", "old-high", "low"]
+
+            ports.Store.snooze_card("low", at(30), at(10))?
+            assert load("low")?.status == .Snoozed && load("low")?.snooze_until == .Some(at(30))
+            assert ports.Store.wake_due_snoozed(at(29))? == 0
+            assert ports.Store.wake_due_snoozed(at(30))? == 1
+            let woken = load("low")?
+            assert woken.status == .Queued && woken.snooze_until is .None
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "old Cards expire, partly sent ones included, and reopen against the revision seen" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            let bare = domain.Card { actions: [], traces: [], sources: [], ..sample_card() }
+            for spec in [("queued", domain.CardStatus.Queued), ("part", domain.CardStatus.PartiallyExecuted), ("sending", domain.CardStatus.Executing), ("done", domain.CardStatus.Executed)] {
+                let (id, status) = spec
+                ports.Store.insert_card(domain.Card { id: id.clone(), status, ..bare.clone() })?
+            }
+            ports.Store.insert_card(domain.Card { id: "fresh", updated_at: at(3 * 24 * 60), ..bare.clone() })?
+            assert ports.Store.expire_old_cards(72, days(3))? == 0
+            assert ports.Store.expire_old_cards(72, days(4))? == 2
+            assert load("queued")?.status == .Expired && load("part")?.status == .Expired
+            assert load("sending")?.status == .Executing && load("fresh")?.status == .Queued
+
+            let refused: Vec<str> = []
+            try { ports.Store.reopen_expired_card("queued", 9, days(4))? } catch { e => match e { .StaleRevision { .. } => refused.push("stale"), _ => { fail e } } }
+            try { ports.Store.reopen_expired_card("done", 1, days(4))? } catch { e => match e { .CardBusy => refused.push("busy"), _ => { fail e } } }
+            assert refused == ["stale", "busy"]
+            ports.Store.reopen_expired_card("queued", 1, days(4))?
+            let reopened = load("queued")?
+            assert reopened.status == .Queued && reopened.revision == 2
+            // Reopening restarts its age.
+            assert ports.Store.expire_old_cards(72, days(5))? == 0
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+priv fn repeat_card(sources: Vec<domain.SourceRecord>, actions: Vec<domain.Action>) -> domain.Card {
+    domain.Card {
+        id: "card-2",
+        conversation_id: "conv-2",
+        message_id: "m-2",
+        source: .Teams,
+        urgency: .High,
+        original_snippet: "Any news on the pipeline?",
+        evidence: [
+            domain.Evidence { kind: .Pr, label: "PR #42", url: "https://dev.azure.com/org/proj/_git/repo/pullrequest/42", snippet: .None },
+            domain.Evidence { kind: .Pipeline, label: "Build 9", url: "https://dev.azure.com/org/proj/_build/results?buildId=9", snippet: .None },
+        ],
+        suggested_reply: .Some("Looking now"),
+        suggested_task: .Some("Fix the build"),
+        actions: actions.clone(),
+        traces: [domain.Trace {
+            id: "run-2", round: 1, role: .SameRequest, model: "gpt-5", status: .Succeeded,
+            tools_called: [], summary: "Same request", duration_ms: 5, created_at: at(3),
+        }],
+        sources: sources.clone(),
+        ..sample_card()
+    }
+}
+
+test "a repeated request joins the waiting Card without ticking anything new" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            let card = domain.Card {
+                urgency: .Low,
+                actions: [pr_comment("act-1", 42, "Fixed"), domain.Action { sort_order: 1, ..teams_reply("act-2", "conv-1", "Checked PR #42.") }],
+                ..sample_card()
+            }
+            ports.Store.insert_card(card)?
+            ports.Store.update_action_draft("card-1", 1, "act-1", "Fixed", false, at(1))?
+            ports.Store.snooze_card("card-1", at(100), at(1))?
+
+            let follow_up = domain.Message { conversation_id: "conv-2", ..message("m-2", at(2)) }
+            assert ports.Store.enqueue_message(follow_up, at(2))?
+            let source = domain.SourceRecord { source: .Teams, conversation_id: "conv-2", message_id: "m-2", received_at: at(2) }
+            let repeat = repeat_card([source.clone()], [
+                pr_comment("act-1", 42, "Fixed"),
+                pr_comment("act-2", 42, "A different answer"),
+                teams_reply("act-3", "conv-2", "On it"),
+            ])
+            assert ports.Store.join_card("card-1", repeat, batch_of([follow_up]), at(3))?
+
+            let joined = load("card-1")?
+            assert joined.revision == 3 && joined.status == .Snoozed
+            assert joined.urgency == .High
+            // Both requests keep their link, each under its own words.
+            assert joined.evidence.len() == 3 && joined.evidence[2].snippet == .Some("Any news on the pipeline?")
+            assert joined.suggested_reply == .Some("Looking now") && joined.suggested_task == .Some("Fix the build")
+            assert joined.sources.len() == 2 && joined.sources[1] == source
+            assert joined.reply_target() is .Some(.TeamsReply { chat_or_channel_id: "conv-1", reply_to_message_id: .Some(m), .. }) && m == "m-1"
+            assert joined.traces.len() == 2
+            assert joined.actions.len() == 4
+            // The identical comment merged and stays unticked, as the user left it.
+            assert joined.actions[0].id == "act-1" && !joined.actions[0].enabled
+            assert joined.actions[2].current_draft == "A different answer" && !joined.actions[2].enabled
+            assert joined.actions[3].current_draft == "On it" && !joined.actions[3].enabled
+            let seen: Vec<str> = []
+            for a in joined.actions {
+                assert !seen.contains(a.id)
+                seen.push(a.id.clone())
+            }
+            assert ports.Store.latest_source_message_at("card-1")? == at(2)
+            ports.Store.recover_interrupted_work(at(4))?
+            assert ports.Store.take_due_messages(days(1), 10)?.is_empty()
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "only a reply to the Card's own Conversation is ticked by a join" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            let quiet = domain.Card { actions: [pr_comment("act-1", 42, "Fixed")], sources: [], ..sample_card() }
+            ports.Store.insert_card(quiet)?
+            ports.Store.insert_card(domain.Card { id: "card-b", actions: [pr_comment("act-b", 42, "Fixed")], ..quiet.clone() })?
+            let elsewhere = repeat_card([], [teams_reply("act-9", "conv-2", "On it")])
+            assert ports.Store.join_card("card-1", elsewhere, one("m-2"), at(3))?
+            assert !load("card-1")?.actions[1].enabled
+            let here = repeat_card([], [domain.Action { current_draft: "Here", ..teams_reply("act-9", "conv-1", "Here") }])
+            assert ports.Store.join_card("card-b", here, one("m-3"), at(3))?
+            assert load("card-b")?.actions[1].enabled
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+priv fn work_item(id: str, title: str, draft: str) -> domain.Action {
+    domain.Action {
+        id: id.clone(),
+        target: .AdoWorkItemComment { organization: "org", project: "proj", work_item_id: 7, title: title.clone() },
+        initial_draft: draft.clone(),
+        current_draft: draft.clone(),
+    }
+}
+
+priv fn renamed_reply(id: str, draft: str) -> domain.Action {
+    domain.Action {
+        target: .TeamsReply { chat_or_channel_id: "conv-1", reply_to_message_id: .Some("msg-2"), thread_root_id: .Some("msg-1"), target_label: "Samuel", is_group: true },
+        ..teams_reply(id, "conv-1", draft)
+    }
+}
+
+priv fn in_thread(chat: str, message: str, root: Option<str>) -> domain.Target {
+    .TeamsReply { chat_or_channel_id: chat.clone(), reply_to_message_id: .Some(message.clone()), thread_root_id: root.clone(), target_label: "", is_group: true }
+}
+
+test "replies in different threads of a chat are different destinations" {
+    assert same_destination(in_thread("c", "2", .Some("1")), in_thread("c", "1", .None))
+    assert !same_destination(in_thread("c", "2", .Some("1")), in_thread("c", "2", .None))
+    assert same_destination(in_thread("a_b@unq.gbl.spaces", "1", .None), in_thread("a_b@unq.gbl.spaces", "2", .None))
+}
+
+test "a reply the user starts is added once, for the revision they saw, and survives a restart" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        let source = domain.SourceRecord { thread_root_id: .Some("root-1"), ..sample_card().sources[0].clone() }
+        let card = domain.Card { sources: [source.clone()], actions: [], ..sample_card() }
+        let target = card.reply_target()
+        assert target is .Some(.TeamsReply { thread_root_id: .Some(_), .. })
+        if target is .Some(to) {
+            let action = domain.Action { id: card.own_reply_id(), target: to.clone(), initial_draft: "Hi", current_draft: "Hi" }
+            provide { Store.Sqlite(db_in(dir)) } {
+                ports.Store.insert_card(card)?
+                assert ports.Store.add_action("card-1", 1, action, at(5))? == 2
+                assert (try ports.Store.add_action("card-1", 1, action, at(5))) is .Err { error } && error.code() == "STALE_REVISION"
+            }
+            provide { Store.Sqlite(db_in(dir)) } {
+                let saved = load("card-1")?
+                assert saved.actions == [action] && saved.sources == [source] && saved.revision == 2
+            }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "Actions that write to the same place are one destination however they are labelled" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            let card = domain.Card {
+                sources: [],
+                actions: [
+                    work_item("act-1", "Bug 7", "Fixed"),
+                    domain.Action { sort_order: 1, ..pr_comment("act-2", 42, "Fixed") },
+                    domain.Action { sort_order: 2, ..teams_reply("act-3", "conv-1", "Done") },
+                ],
+                ..sample_card()
+            }
+            ports.Store.insert_card(card)?
+            let same_pr = domain.Action {
+                target: .AdoPrComment { organization: "", project: "Proj", repo_id: "REPO", pr_id: 42, file_path: .Some("/src/a.rs"), line: .Some(12) },
+                ..pr_comment("act-5", 42, "Fixed")
+            }
+            let repeat = repeat_card([], [work_item("act-4", "Build breaks on main", "Fixed"), same_pr, renamed_reply("act-6", "Done")])
+            assert ports.Store.join_card("card-1", repeat, one("m-2"), at(3))?
+            assert load("card-1")?.actions.len() == 3
+
+            let rivals = repeat_card([], [work_item("act-7", "Other title", "Also fixed"), renamed_reply("act-8", "Sorted")])
+            assert ports.Store.join_card("card-1", rivals, one("m-3"), at(4))?
+            let actions = load("card-1")?.actions
+            assert actions.len() == 5 && !actions[3].enabled && !actions[4].enabled
+
+            // Another organization is another place; letter case and padding are not.
+            let elsewhere = domain.Action { target: .AdoWorkItemComment { organization: " ORG ", project: "proj", work_item_id: 7, title: "" }, ..work_item("act-9", "", "Fixed") }
+            assert ports.Store.join_card("card-1", repeat_card([], [elsewhere]), one("m-4"), at(5))?
+            assert load("card-1")?.actions.len() == 5
+            let other = domain.Action { target: .AdoWorkItemComment { organization: "fabrikam", project: "proj", work_item_id: 7, title: "" }, ..work_item("act-10", "", "Fixed") }
+            let other_pr = domain.Action {
+                target: .AdoPrComment { organization: "fabrikam", project: "proj", repo_id: "repo", pr_id: 42, file_path: .Some("src/a.rs"), line: .Some(12) },
+                ..pr_comment("act-11", 42, "Fixed")
+            }
+            assert ports.Store.join_card("card-1", repeat_card([], [other, other_pr]), one("m-5"), at(6))?
+            assert load("card-1")?.actions.len() == 7
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "joining keeps the words quoted by the supplied Evidence" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(sample_card())?
+            let quoted = domain.Evidence { kind: .Pipeline, label: "Build 9", url: "https://dev.azure.com/org/proj/_build/results?buildId=9", snippet: .Some("error CS1002") }
+            let repeat = domain.Card { evidence: [quoted.clone()], ..repeat_card([], []) }
+            assert ports.Store.join_card("card-1", repeat, one("m-2"), at(3))?
+            let evidence = load("card-1")?.evidence
+            assert evidence.len() == 2 && evidence[1] == quoted
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a Card that was dismissed or partly sent is not joined and nothing changes" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = scratch()
+        provide { Store.Sqlite(db_in(dir)) } {
+            ports.Store.insert_card(domain.Card { actions: [domain.Action { status: .Unconfirmed, ..teams_reply("act-1", "conv-1", "x") }], ..sample_card() })?
+            ports.Store.insert_card(domain.Card { id: "card-b", actions: [], traces: [], sources: [], ..sample_card() })?
+            ports.Store.dismiss_card("card-b", at(1))?
+            let before = load("card-1")?
+            let follow_up = message("m-2", at(2))
+            assert ports.Store.enqueue_message(follow_up, at(2))?
+
+            assert !ports.Store.join_card("card-1", repeat_card([], []), batch_of([follow_up.clone()]), at(3))?
+            assert !ports.Store.join_card("card-b", repeat_card([], []), batch_of([follow_up.clone()]), at(3))?
+            assert !ports.Store.join_card("missing", repeat_card([], []), batch_of([follow_up.clone()]), at(3))?
+            assert load("card-1")? == before
+            assert ids(ports.Store.take_due_messages(at(3), 10)?) == ["m-2"]
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
