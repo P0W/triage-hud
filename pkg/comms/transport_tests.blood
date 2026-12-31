@@ -178,7 +178,10 @@ priv fn call(server: domain.McpServer, tool: str, url: str, secs: i64 = 1) -> st
 }
 
 priv fn tools_of(server: domain.McpServer) -> Vec<str> needs { ports.McpTransport } {
-    try { ports.McpTransport.list_tools(server, std.time.Duration { ns: 5000000000 })? } catch { e => ["failed: ${e.message()}"] }
+    let listed = try { ports.McpTransport.list_tools(server, std.time.Duration { ns: 5000000000 })? } catch { e => return ["failed: ${e.message()}"] }
+    let names: Vec<str> = []
+    for tool in listed { names.push(tool.name.clone()) }
+    names
 }
 
 test "stdio completes the handshake, pages tools and ignores unrelated messages" {

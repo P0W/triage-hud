@@ -64,25 +64,19 @@ priv fn specialist(role: domain.SpecialistRole, model: str, grant: domain.ToolGr
 
 priv fn ado_server() -> domain.McpAttachment {
     domain.McpAttachment {
-        server: domain.McpServer { key: "ado", spec: .Stdio { command: "npx", args: ["-y", "ado mcp"], env: [domain.NameValue { name: "K", value: "V" }] } },
         kind: .Ado,
-        allowed_tools: ["wit_work_item", "wit_work_item_write"],
+        tools: [
+            domain.McpTool { name: "wit_work_item", description: "Reads \"items\"", schema: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}}}" },
+            domain.McpTool { name: "wit_work_item_write" },
+        ],
     }
 }
 
-priv fn write_only_server() -> domain.McpAttachment {
-    domain.McpAttachment {
-        server: domain.McpServer { key: "writer", spec: .Http { url: "https://example.com/mcp", headers: [] } },
-        kind: .Ado,
-        allowed_tools: ["wit_work_item_write"],
-    }
-}
 
 priv fn workiq_server() -> domain.McpAttachment {
     domain.McpAttachment {
-        server: domain.McpServer { key: "workiq", spec: .Http { url: "https://example.com/mcp", headers: [] } },
         kind: .WorkIq,
-        allowed_tools: ["fetch"],
+        tools: [domain.McpTool { name: "fetch" }],
     }
 }
 
@@ -122,21 +116,21 @@ test "a completion sends a locked-down session, returns the reply and deletes th
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("completion", "")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
-            let grant = domain.ToolGrant.ReadOnly { servers: [ado_server(), write_only_server()] }
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+            let grant = domain.ToolGrant.ReadOnly { servers: [ado_server()] }
             let response = answered(specialist(.PrReview, "fake-complete", grant))
             assert response.text == "done ✓"
-            assert response.tools_called == ["mcp:ado-wit_work_item"]
             assert response.scope_verdicts.is_empty()
 
             let log = received(r.home)
             assert log.contains("\"argv\":[\"--server\",\"--stdio\",\"--no-auto-update\"]")
             assert log.contains("\"keytarDisabled\":false") || std.sys.Env.var("COPILOT_DISABLE_KEYTAR").is_some()
             assert log.contains("\"supportedTaskKinds\":[\"agent\",\"client\",\"shell\"]")
-            assert log.contains("\"availableTools\":[\"mcp:ado-wit_work_item\"]")
-            assert log.contains("\"definitions\":[]")
-            assert log.contains("\"mcp\":{\"servers\":{\"ado\":{\"type\":\"stdio\",\"command\":\"npx\",\"args\":[\"-y\",\"ado mcp\"],\"env\":{\"K\":\"V\"},\"tools\":[\"wit_work_item\"]}},\"disabledServers\":[\"github-mcp-server\"],")
-            assert !log.contains("writer")
+            assert log.contains("\"availableTools\":[\"custom:ado-wit_work_item\"]")
+            assert log.contains("\"definitions\":[{\"name\":\"ado-wit_work_item\",\"description\":\"Reads \\\"items\\\"\",\"parameters\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}}},\"hasHandler\":true}]")
+            // A session never starts a server itself: each would ask the user to sign in.
+            assert log.contains("\"mcp\":{\"disabledServers\":[\"github-mcp-server\"]},")
+
             // Nothing the CLI would find on this machine is picked up.
             assert log.contains("\"enableConfigDiscovery\":false,\"permissions\":{\"request\":true}")
             assert log.contains("\"sessionCapabilities\":[]")
@@ -163,7 +157,7 @@ test "no grant offers no tools at all" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("no-grant", "")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             let response = answered(request("fake-empty", .None))
             assert response.text == ""
             assert received(r.home).contains("\"tools\":{\"definitions\":[],\"availableTools\":[]},\"mcp\":{\"disabledServers\":[\"github-mcp-server\"]},")
@@ -176,10 +170,10 @@ test "permissions are denied except for granted read tools and the scope tool" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("permissions", "")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             let grant = domain.ToolGrant.WorkItemScope { servers: [ado_server()], scope: scope_context() }
             let response = answered(specialist(.WorkItemScope, "fake-permissions", grant))
-            assert response.text == "custom-other=reject custom-scope=approve-once mcp-allowed=approve-once mcp-bare-name=approve-once mcp-other-server=reject mcp-write-tool=reject policy-allows=approve-once policy-forbids=reject read=reject shell=reject url=reject write=reject"
+            assert response.text == "custom-other=reject custom-read=approve-once custom-scope=approve-once custom-write=reject mcp=reject policy-allows=approve-once policy-forbids=reject read=reject shell=reject url=reject write=reject"
 
             let ungranted = answered(request("fake-permissions", .None))
             assert !ungranted.text.contains("approve-once")
@@ -194,7 +188,7 @@ test "the scope tool answers from Azure DevOps facts, ignoring the model's" {
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {
             facts: [domain.WorkItemFacts { work_item_id: 42, area_path: .Some("ExampleProject\\Other"), assigned_to_email: .Some("alex.morgan@example.com") }],
         })
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             let grant = domain.ToolGrant.WorkItemScope { servers: [], scope: scope_context() }
             let response = answered(specialist(.WorkItemScope, "fake-scope", grant))
             assert response.tools_called == ["custom:check_work_item_org_scope"]
@@ -218,11 +212,33 @@ test "the scope tool answers from Azure DevOps facts, ignoring the model's" {
     }
 }
 
+test "a granted read is made through the app's own connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = rig("read-tool", "")
+        let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+            let grant = domain.ToolGrant.ReadOnly { servers: [ado_server()] }
+            let response = answered(specialist(.PrReview, "fake-read", grant))
+            assert response.text == "read by Azure DevOps"
+            assert response.tools_called == ["mcp:ado-wit_work_item"]
+
+            ado.with_mutex(|mut s: fakes.AdoState| { s.failure = .Some(domain.AppError.McpTransient { server: "ado", detail: "down" }) })
+            assert answered(specialist(.PrReview, "fake-read", grant)).text.contains("down")
+            // Neither a write tool nor an ungranted read reaches the server.
+            assert answered(specialist(.PrReview, "fake-write", grant)).text.contains("not available")
+            assert answered(request("fake-read", .None)).text.contains("not available")
+        }
+        let calls = ado.with_mutex(|mut s: fakes.AdoState| -> Vec<str> { s.calls.clone() })
+        assert calls == ["read wit_work_item {\"action\":\"get\",\"id\":7}", "read wit_work_item {\"action\":\"get\",\"id\":7}"]
+        std.sync.Shared.release_mutex(move ado)
+    }
+}
+
 test "a failed facts lookup leaves the work item in scope" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("scope-unknown", "")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState { failure: .Some(domain.AppError.McpTransient { server: "ado", detail: "down" }) })
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             let grant = domain.ToolGrant.WorkItemScope { servers: [], scope: scope_context() }
             let response = answered(specialist(.WorkItemScope, "fake-scope", grant))
             assert response.scope_verdicts[0].in_scope
@@ -236,7 +252,7 @@ test "a silent completion is aborted, its session deleted, and another model ask
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("timeout", "")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             assert error_of("fake-timeout", 1) == "no error: done ✓"
             let log = received(r.home)
             assert count(log, "\"method\":\"session.abort\"") == 1
@@ -253,7 +269,7 @@ test "session failures are reported without sending a prompt where the session i
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("failures", "")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             assert error_of("fake-reject-options", 20).contains("tool restriction was not accepted")
             let refused = error_of("fake-create-error", 20)
             assert refused.contains("Failed creating Copilot session: Copilot reported an error") && !refused.contains("SECRET")
@@ -270,7 +286,7 @@ test "a server exit fails the completion and the next one starts a new child" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("exit", "")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             assert error_of("fake-exit", 20).contains("the Copilot CLI exited")
             assert answered(request("fake-complete", .None)).text == "done ✓"
             assert count(received(r.home), "\"argv\"") == 3
@@ -285,7 +301,7 @@ test "a rejected sign-in restarts the CLI once and asks again" {
             let r = rig("rejected-${case.0}", "catalog")
             break_models(r.home, "{\"mid-a\":\"${case.0}\"}")
             let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-            provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+            provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
                 assert asking(.Planner, "", "USER").text.contains(case.1)
                 assert count(received(r.home), "\"argv\"") == 2
             }
@@ -298,7 +314,7 @@ test "parallel completions share one child and get their own replies" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("parallel", "")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             scope {
                 let one = fork { prompted("one") }
                 let two = fork { prompted("two") }
@@ -315,7 +331,7 @@ test "sign-in status, models and reconnect" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("status", "catalog")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             let status = ports.Copilot.auth_status()
             assert status.authenticated
             assert status.account_login == .Some("octocat")
@@ -349,7 +365,7 @@ test "each role gets the best listed model, and the list is read once" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("choice", "catalog")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             let triage = asking(.Triage, "", "USER")
             assert triage.model == "small-a" && triage.unavailable_model is .None
             assert asking(.Planner, "", "USER").model == "mid-a"
@@ -370,7 +386,7 @@ test "a refused model is passed over until the list is renewed" {
         let r = rig("failover", "catalog")
         break_models(r.home, "{\"mid-a\":\"create\",\"mid-b\":\"send\"}")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             let response = asking(.Planner, "mid-a", "USER")
             assert response.text == "ok"
             assert response.model == "big-a"
@@ -394,7 +410,7 @@ test "after three refused models Copilot picks its own" {
         let r = rig("last-resort", "catalog")
         break_models(r.home, "{\"mid-a\":\"data\",\"mid-b\":\"forbidden\",\"big-a\":\"create\"}")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             let response = asking(.Planner, "", "USER")
             assert response.text == "ok"
             assert response.model == "cli-default"
@@ -411,7 +427,7 @@ test "a silent model is passed over once, and a used-up quota ends the completio
         let r = rig("no-failover", "catalog")
         break_models(r.home, "{\"mid-a\":\"quota\",\"small-a\":\"hang\"}")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             let out_of_quota = asking(.Planner, "", "USER").text
             assert out_of_quota.contains("the Copilot quota is used up") && !out_of_quota.contains("SECRET")
             assert count(received(r.home), "\"method\":\"session.create\"") == 1
@@ -430,7 +446,7 @@ test "without a model list the configured id is sent, else none" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("no-models", "no-models")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             assert asking(.Planner, "chosen-by-user", "USER").model == "chosen-by-user"
             assert count(received(r.home), "\"model\":") == 1
             let unnamed = asking(.Planner, "", "USER")
@@ -445,7 +461,7 @@ test "a session with plugin hooks is not sent a prompt" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("plugin-hooks", "plugin-hooks")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             assert error_of("fake-complete", 20).contains("loaded plugin hooks")
             assert !received(r.home).contains("session.sendAndWait")
         }
@@ -457,7 +473,7 @@ test "a grant wider than the role allows is refused before any session" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("grants", "")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             let read_ado = domain.ToolGrant.ReadOnly { servers: [ado_server()] }
             let read_workiq = domain.ToolGrant.ReadOnly { servers: [workiq_server()] }
             let scoped = domain.ToolGrant.WorkItemScope { servers: [], scope: scope_context() }
@@ -483,7 +499,7 @@ test "a child that stops reading is stopped instead of holding every session" {
         let r = rig("stall", "stall")
         let launch = Launch { write_timeout_ms: 500, ..r.launch.clone() }
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(launch) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(launch) } {
             // Far more than a pipe holds.
             let prompt: str = ""
             for _ in 0..100_000 { prompt.push("0123456789") }
@@ -541,7 +557,7 @@ test "an abandoned request is forgotten" {
         assert conn.with_mutex(|mut c: Conn| -> u64 { c.waiting.len() }) == 0
 
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()) } {
             let asked = domain.CompletionRequest { timeout_secs: 0, ..request("fake-timeout", .None) }
             let turn = Turn {}
             let timed_out = try {
@@ -574,6 +590,7 @@ priv layer SlowAdo: ports.Ado needs { std.sys.Clock } {
         if within.ns < cap { fail domain.AppError.McpTransient { server: "ado", detail: "gave up" } }
         domain.WorkItemFacts { work_item_id, area_path: .Some("ExampleProject\\Other"), assigned_to_email: .None }
     }
+    fn read(_tool: str, _arguments_json: str, _within: std.time.Duration) -> str fails { domain.AppError } { "" }
     fn health() -> domain.McpServerHealth { domain.McpServerHealth { server_key: "ado", endpoint_redacted: .None, error: .None } }
     fn probe() -> domain.McpServerHealth { domain.McpServerHealth { server_key: "ado", endpoint_redacted: .None, error: .None } }
     fn read_attachment() -> Option<domain.McpAttachment> { .None }
@@ -582,7 +599,7 @@ priv layer SlowAdo: ports.Ado needs { std.sys.Clock } {
 test "a slow scope lookup does not outlast the completion" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("slow-lookup", "")
-        provide { SlowAdo, Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), SlowAdo, Copilot.Cli(r.launch.clone()) } {
             let grant = domain.ToolGrant.WorkItemScope { servers: [], scope: scope_context() }
             let asked = domain.CompletionRequest { timeout_secs: 4, ..specialist(.WorkItemScope, "fake-scope", grant) }
             let response = answered(asked)
@@ -597,7 +614,7 @@ test "a turn that cannot be aborted ends with its process" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("abort-fails", "abort-fails")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             assert error_of("fake-timeout", 1) == "no error: done ✓"
             assert count(received(r.home), "\"argv\"") == 2
         }
@@ -609,7 +626,7 @@ test "a deletion lost with the child is done by another before the app closes" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("delete-on-close", "abort-fails")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             assert error_of("fake-timeout", 1) == "no error: done ✓"
             // Only the session that answered.
             assert count(received(r.home), "\"method\":\"session.delete\"") == 1
@@ -667,7 +684,7 @@ test "a failed deletion is tried again" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("flaky-delete", "flaky-delete")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             assert answered(request("fake-complete", .None)).text == "done ✓"
             assert answered(request("fake-complete", .None)).text == "done ✓"
             assert count(received(r.home), "\"method\":\"session.delete\"") == 3
@@ -680,11 +697,11 @@ test "a model list overtaken by a sign-in change is read again" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
         let chosen = rig("stale-models", "stale-models")
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(chosen.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(chosen.launch.clone()) } {
             assert asking(.Planner, "", "USER").model == "new-model"
         }
         let listed = rig("stale-listed", "stale-models")
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(listed.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(listed.launch.clone()) } {
             let models = ports.Copilot.list_models() ?? []
             assert models.len() == 1 && models[0].id == "new-model"
         }
@@ -709,7 +726,7 @@ test "a list that never stays current is an error, not a stale answer" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig("churn-models", "churn-models")
         let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-        provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
+        provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(r.launch.clone()) } {
             let failed = try {
                 let _ = ports.Copilot.list_models()?
                 ""
@@ -729,7 +746,7 @@ test "a model reported as unable to call tools is not given any" {
 
 priv fn status_of(launch: Launch) -> domain.CopilotAuthStatus needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let ado = std.sync.Shared.new_mutex(fakes.AdoState {})
-    let status: domain.CopilotAuthStatus = provide { fakes.Ado.Fake(ado.share()), Copilot.Cli(launch.clone()) } {
+    let status: domain.CopilotAuthStatus = provide { fakes.WorkIq.Fake(std.sync.Shared.new_mutex(fakes.WorkIqState {})), fakes.Ado.Fake(ado.share()), Copilot.Cli(launch.clone()) } {
         ports.Copilot.auth_status()
     }
     std.sync.Shared.release_mutex(move ado)

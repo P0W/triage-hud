@@ -25,8 +25,11 @@ pub shareable service WorkIq {
     fn health() -> domain.McpServerHealth;
     /// "Test connections": lists the tools now and returns the refreshed health.
     fn probe() -> domain.McpServerHealth;
-    /// How a Copilot session may attach this server read-only, when configured.
+    /// The read tools a Copilot session may use through `read`, when the server can list them.
     fn read_attachment() -> Option<domain.McpAttachment>;
+    /// One read tool called for a Copilot session; returns what the model reads. One runs at a
+    /// time, and none for a while after the server failed to sign in.
+    fn read(tool: str, arguments_json: str, within: std.time.Duration) -> str fails { domain.AppError };
 }
 
 /// Replies inside a Teams chat's thread, which Work IQ cannot send. Real layer: `comms`.
@@ -46,14 +49,17 @@ pub shareable service Ado {
     fn work_item_facts(work_item_id: u64, within: std.time.Duration) -> domain.WorkItemFacts fails { domain.AppError };
     fn health() -> domain.McpServerHealth;
     fn probe() -> domain.McpServerHealth;
+    /// As `WorkIq.read_attachment`.
     fn read_attachment() -> Option<domain.McpAttachment>;
+    /// As `WorkIq.read`.
+    fn read(tool: str, arguments_json: str, within: std.time.Duration) -> str fails { domain.AppError };
 }
 
 /// The wire under `WorkIq` and `Ado`: one MCP server call over stdio or HTTP.
 /// Real layers: `comms`.
 pub shareable service McpTransport {
-    /// Tool names from `tools/list`.
-    fn list_tools(server: domain.McpServer, timeout: std.time.Duration) -> Vec<str> fails { domain.AppError };
+    /// The tools from `tools/list`.
+    fn list_tools(server: domain.McpServer, timeout: std.time.Duration) -> Vec<domain.McpTool> fails { domain.AppError };
     /// One `tools/call`, returning the result JSON. Fails `McpUnconfirmed` when the request
     /// was sent but never answered. `timeout` bounds each request; `within`, when given, the
     /// whole call, so nothing is started or waited for once it has passed.

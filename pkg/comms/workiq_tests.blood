@@ -453,7 +453,7 @@ test "health follows probes and the session attachment holds only reviewed reads
         assert probed.write_tools_discovered.len() == 1
         let attached = ports.WorkIq.read_attachment()
         assert attached is .Some(_)
-        if attached is .Some(a) { assert a.allowed_tools.len() == 1 && a.allowed_tools[0] == "fetch" }
+        if attached is .Some(a) { assert a.tools == [domain.McpTool { name: "fetch", description: "About fetch" }] }
     }
 }
 

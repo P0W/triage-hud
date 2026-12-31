@@ -1,6 +1,6 @@
 Package {
     name: "comms"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Fs, .Net, .Process, .Env, .Clock, .Random]
     test_caps: [.Scheduler]
     deps: [Dep { name: "domain" }, Dep { name: "ports" }]

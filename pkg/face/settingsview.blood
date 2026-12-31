@@ -394,7 +394,7 @@ priv fn connections(u: api.Update, mut v: ui.View<Msg>) {
 priv fn mcp_report(u: api.Update, mut v: ui.View<Msg>) {
     let .Some(report) = u.mcp_report else { return }
     let found = report.workiq.configured || report.ado.configured
-    let path = report.config_path ?? if found { "Auto-discovered" } else { "not found" }
+    let path = report.config_path ?? if found { "Auto-discovered" } else { "no Work IQ or Azure DevOps server found" }
     let note = ink(mut v, MUTED, font(11.0))
     v.text_box("path", "Config: $path", .Fill, .Hug, note)
     let servers: [domain.McpServerHealth; 2] = [report.workiq.clone(), report.ado.clone()]

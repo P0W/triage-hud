@@ -28,15 +28,9 @@ const ADO_READ_TOOLS: [str; 22] = [
     "wit_work_item", "wit_work_item_attachment", "work",
 ]
 
-/// An attached server and the read tools of it that survived the check.
-struct Server {
-    server: domain.McpServer
-    tools: Vec<str>
-}
-
 /// Everything one session may use.
 struct Tools {
-    servers: Vec<Server> = []
+    servers: Vec<domain.McpAttachment> = []
     scope: Option<domain.ScopeContext> = .None
     /// Shell and file tools are granted.
     local: bool = false
@@ -96,12 +90,10 @@ fn granted_tools(grant: domain.ToolGrant) -> Tools {
         },
     }
     for attachment in attachments {
-        let safe: Vec<str> = []
-        for tool in attachment.allowed_tools {
-            if is_read_tool(attachment.kind, tool) { safe.push(tool.clone()) }
-        }
-        // A server with nothing safe to offer is not attached at all.
-        if !safe.is_empty() { tools.servers.push(Server { server: attachment.server.clone(), tools: safe }) }
+        tools.servers.push(domain.McpAttachment {
+            kind: attachment.kind,
+            tools: attachment.tools.filter({ t => is_read_tool(attachment.kind, t.name) }),
+        })
     }
     tools
 }
@@ -141,52 +133,46 @@ fn json_strings(items: Vec<str>) -> str {
     out
 }
 
-fn json_pairs(pairs: Vec<domain.NameValue>) -> str {
-    let out: str = "{"
-    for i in 0..pairs.len() {
-        if i > 0 { out.push(",") }
-        out.push("${std.json.encode(pairs[i].name)}:${std.json.encode(pairs[i].value)}")
-    }
-    out.push("}")
-    out
+/// The name a model calls an MCP server's tool by.
+fn offered_name(kind: domain.McpServerKind, tool: str) -> str {
+    match kind { .WorkIq => "workiq-$tool", .Ado => "ado-$tool" }
 }
 
-fn server_entry(s: Server) -> str {
-    let spec = match s.server.spec {
-        .Http { url, headers } => "\"type\":\"http\",\"url\":${std.json.encode(url)},\"headers\":${json_pairs(headers)}",
-        .Stdio { command, args, env } => "\"type\":\"stdio\",\"command\":${std.json.encode(command)},\"args\":${json_strings(args)},\"env\":${json_pairs(env)}",
+/// The granted MCP tool a model means by `name`.
+fn mcp_tool(tools: Tools, name: str) -> Option<(domain.McpServerKind, str)> {
+    for s in tools.servers {
+        for tool in s.tools {
+            if name == offered_name(s.kind, tool.name) { return .Some((s.kind, tool.name.clone())) }
+        }
     }
-    "${std.json.encode(s.server.key)}:{$spec,\"tools\":${json_strings(s.tools)}}"
+    .None
 }
 
 /// `session.create` parameters. `availableTools` is always present: without it the CLI turns
 /// its own shell and file tools on. An empty `model` leaves the choice to the CLI.
 fn create_params(request: domain.CompletionRequest, model: str, session_id: str, tools: Tools) -> str {
     let available: Vec<str> = []
-    let servers: str = ""
+    let definitions: str = ""
     for s in tools.servers {
-        for tool in s.tools { available.push("mcp:${s.server.key}-$tool") }
-        if servers.len() > 0 { servers.push(",") }
-        servers.push(server_entry(s))
+        for tool in s.tools {
+            let name = offered_name(s.kind, tool.name)
+            available.push("custom:$name")
+            if !definitions.is_empty() { definitions.push(",") }
+            definitions.push("{\"name\":${std.json.encode(name)},\"description\":${std.json.encode(tool.description)},\"parameters\":${tool.schema},\"hasHandler\":true}")
+        }
     }
     if tools.local {
         for tool in LOCAL_TOOLS { available.push("builtin:$tool") }
     }
-    let definitions = if tools.scope.is_some() {
+    if tools.scope.is_some() {
         available.push("custom:${SCOPE_TOOL}")
-        SCOPE_TOOL_DEFINITION.clone()
-    } else {
-        ""
-    }
-    let mcp = if servers.len() > 0 {
-        "\"mcp\":{\"servers\":{$servers},$BUILTIN_MCP_SERVERS,\"envValueMode\":\"direct\",\"enableApps\":false,\"oauthTokenStorage\":\"persistent\"},"
-    } else {
-        "\"mcp\":{$BUILTIN_MCP_SERVERS},"
+        if !definitions.is_empty() { definitions.push(",") }
+        definitions.push(SCOPE_TOOL_DEFINITION)
     }
     let named = if model.is_empty() { "" } else { "\"model\":${std.json.encode(model)}," }
     let folder = if tools.folder.is_empty() { "" } else { "\"workingDirectory\":${std.json.encode(tools.folder)}," }
     let head = "\"sessionId\":${std.json.encode(session_id)},$named$folder\"clientName\":\"triage-hud\",\"systemMessage\":{\"mode\":\"replace\",\"content\":${std.json.encode(request.system_prompt)}}"
-    let offered = "\"tools\":{\"definitions\":[$definitions],\"availableTools\":${json_strings(available)}},$mcp"
+    let offered = "\"tools\":{\"definitions\":[$definitions],\"availableTools\":${json_strings(available)}},\"mcp\":{$BUILTIN_MCP_SERVERS},"
     // Much of what the CLI would otherwise find on this machine is on by default: turn it off.
     let locked = "\"enableConfigDiscovery\":false,\"permissions\":{\"request\":true},\"interaction\":{\"requestUserInput\":false,\"requestExitPlanMode\":false,\"requestAutoModeSwitch\":false,\"requestElicitation\":false},\"state\":{\"embeddingCacheStorage\":\"in-memory\",\"skipEmbeddingRetrieval\":true,\"enableCrossSessionStore\":false,\"memory\":{\"enabled\":false}},\"agents\":{\"localDiscoveryOnly\":true,\"includedBuiltinAgents\":[]},\"instructions\":{\"onDemandDiscovery\":false,\"skipCustomInstructions\":true},\"hooks\":{\"enableHostHooks\":false,\"enableRepositoryHooks\":false,\"hasHandlers\":false},\"git\":{\"enableHostGitOperations\":false},\"skills\":{\"enabled\":false,\"includedBuiltinSkills\":[]},\"github\":{\"telemetryEnabled\":false},\"experiments\":{\"enableExperimentalMode\":false},\"inference\":{},\"policy\":{},\"events\":{},\"canvases\":{},\"extensions\":{},\"filesystem\":{},\"plugins\":{},\"execution\":{}"
     "{$head,$offered$locked}"
@@ -216,25 +202,41 @@ fn is_true(v: std.json.Value, key: str) -> bool {
 }
 
 /// Why a request is refused, for the model to work around; `.None` allows it. Default deny: only a
-/// granted read tool of an attached server, the granted scope tool, or what a local check may do.
+/// granted read tool of an MCP server, the granted scope tool, or what a local check may do.
 fn refusal(tools: Tools, request: std.json.Value) -> Option<str> {
     if tools.local && local_kind(text_of(request, "kind")) { return local_refusal(tools.folder, request) }
     if permits_tool(tools, request) { .None } else { .Some("This tool is not available in this session") }
 }
 
 fn permits_tool(tools: Tools, request: std.json.Value) -> bool {
-    let kind = text_of(request, "kind")
+    if text_of(request, "kind") != "custom-tool" { return false }
     let name = text_of(request, "toolName")
-    if kind == "custom-tool" { return tools.scope.is_some() && name == SCOPE_TOOL }
-    if kind != "mcp" { return false }
-    let server_name = text_of(request, "serverName")
-    for s in tools.servers {
-        if s.server.key != server_name { continue }
-        for tool in s.tools {
-            if name == tool || name == "${server_name}-$tool" { return true }
-        }
+    (tools.scope.is_some() && name == SCOPE_TOOL) || mcp_tool(tools, name) is .Some(_)
+}
+
+/// How long a tool call may take: it leaves the model part of the completion's time to use the
+/// answer. A blocked call cannot be cancelled from here, so the port is told how long it has.
+fn call_budget(until: u64) -> std.time.Duration needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.time.nanos(if until > now { (until - now) / 4 * 3 } else { 0 })
+}
+
+/// Call a granted MCP tool through the app's own connection; the answer's JSON member.
+fn call_mcp(kind: domain.McpServerKind, tool: str, data: std.json.Value, until: u64) -> str
+    needs { ports.WorkIq, ports.Ado, std.sys.Clock }
+{
+    let arguments: str = match data.get_view("arguments") {
+        .Some(given) => "$given",
+        .None => "{}",
     }
-    false
+    let within = call_budget(until)
+    try {
+        let result = match kind {
+            .WorkIq => ports.WorkIq.read(tool, arguments, within)?,
+            .Ado => ports.Ado.read(tool, arguments, within)?,
+        }
+        "\"result\":${std.json.encode(result)}"
+    } catch { e => "\"error\":${std.json.encode(e.message())}" }
 }
 
 /// The verdict for one call of the scope tool, as the JSON the model reads. The model's area
@@ -243,13 +245,10 @@ fn check_scope(scope: domain.ScopeContext, work_item_id: u64, until: u64, mut tu
     needs { ports.Ado, std.sys.Clock }
 {
     let unknown = domain.WorkItemFacts { work_item_id, area_path: .None, assigned_to_email: .None }
-    // Leave the model part of the completion's time to use the answer. A blocked lookup cannot
-    // be cancelled from here, so the port is told how long it has.
-    let now = std.sys.Clock.now()
-    let allowed: u64 = if until > now { (until - now) / 4 * 3 } else { 0 }
-    let facts = if scope.enabled && allowed > 0 {
+    let within = call_budget(until)
+    let facts = if scope.enabled && within.ns > 0 {
         // Without the work item's facts it is judged on what is unknown, which keeps it in scope.
-        ports.Ado.work_item_facts(work_item_id, std.time.nanos(allowed)) ?? unknown.clone()
+        ports.Ado.work_item_facts(work_item_id, within) ?? unknown.clone()
     } else {
         unknown
     }
@@ -265,7 +264,7 @@ fn check_scope(scope: domain.ScopeContext, work_item_id: u64, until: u64, mut tu
 
 /// The reply one event calls for, as `(method, params)`; `.None` when it needs none.
 fn on_event(event: std.json.Value, session_id: str, tools: Tools, until: u64, mut turn: Turn) -> Option<(str, str)>
-    needs { ports.Ado, std.sys.Clock }
+    needs { ports.WorkIq, ports.Ado, std.sys.Clock }
 {
     let kind = text_of(event, "type")
     let .Some(data) = event.get_view("data") else { return .None }
@@ -294,8 +293,9 @@ fn on_event(event: std.json.Value, session_id: str, tools: Tools, until: u64, mu
             .Some(("session.permissions.handlePendingPermissionRequest", "{$head,\"result\":{$decision}}"))
         },
         "external_tool.requested" => {
+            let name = text_of(data, "toolName")
             let answer = match tools.scope {
-                .Some(scope) if text_of(data, "toolName") == SCOPE_TOOL => {
+                .Some(scope) if name == SCOPE_TOOL => {
                     turn.tools_called.push("custom:${SCOPE_TOOL}")
                     let work_item: Option<u64> = match data.get_view("arguments") {
                         .Some(arguments) => match arguments.get_view("workItemId") {
@@ -309,15 +309,20 @@ fn on_event(event: std.json.Value, session_id: str, tools: Tools, until: u64, mu
                         .None => "\"error\":\"Invalid check_work_item_org_scope arguments: workItemId must be an integer\"",
                     }
                 },
-                _ => "\"error\":\"This tool is not available in this session\"",
+                _ => match mcp_tool(tools, name) {
+                    .Some(found) => {
+                        turn.tools_called.push("mcp:$name")
+                        call_mcp(found.0, found.1, data, until)
+                    },
+                    .None => "\"error\":\"This tool is not available in this session\"",
+                },
             }
             .Some(("session.tools.handlePendingToolCall", "{$head,$answer}"))
         },
         "tool.execution_start" => {
             let name = text_of(data, "toolName")
-            if name != SCOPE_TOOL {
-                turn.tools_called.push(if text_of(data, "mcpServerName").len() > 0 { "mcp:$name" } else { local_call(name, data) })
-            }
+            // The app's own tools are noted when it is asked to run them.
+            if name != SCOPE_TOOL && mcp_tool(tools, name) is .None { turn.tools_called.push(local_call(name, data)) }
             .None
         },
         "session.error" => {
@@ -389,7 +394,7 @@ fn converse(
     tools: Tools,
     mut turn: Turn,
 ) -> str
-    needs { ports.Ado, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    needs { ports.WorkIq, ports.Ado, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
     fails { Failure }
 {
     let turns = if request.max_tool_turns == 0 { "" } else { ",\"maxToolTurns\":${request.max_tool_turns}" }
@@ -409,6 +414,8 @@ fn converse(
                     if c.generation != generation { fail Failure.Lost }
                     post(mut c, reply.0, reply.1)?
                 })
+                // A tool may have taken a while, which is not the model being quiet.
+                until = deadline(request.timeout_secs)
             }
         }
         if next.outcome is .Some(outcome) { return result_of(outcome)? }
@@ -450,7 +457,7 @@ fn run_session(
     tools: Tools,
     mut turn: Turn,
 ) -> str
-    needs { ports.Ado, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    needs { ports.WorkIq, ports.Ado, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
     fails { domain.AppError }
 {
     try { call(conn, generation, "session.create", create_params(request, model, session_id, tools), CREATE_TIMEOUT_SECS)? } catch {
@@ -501,7 +508,7 @@ fn attempt(
     tools: Tools,
     mut turn: Turn,
 ) -> str
-    needs { ports.Ado, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { ports.WorkIq, ports.Ado, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { domain.AppError }
 {
     let session_id: str = try { "${std.Uuid.v4()?}" } catch {
@@ -552,7 +559,7 @@ fn recover(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, generation: u64, fa
 /// `MODEL_ATTEMPTS` naming none. A rejected sign-in, a silent model or a lost CLI is recovered
 /// from once. Sessions are for reading, so asking again is safe.
 pub fn complete_on(conn: view std.sync.Shared<std.sync.Mutex<Conn>>, request: domain.CompletionRequest) -> domain.CompletionResponse
-    needs { ports.Ado, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { ports.WorkIq, ports.Ado, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { domain.AppError }
 {
     let started = std.time.Timer.start()

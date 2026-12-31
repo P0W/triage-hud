@@ -86,10 +86,10 @@ priv fn assignee(item: std.json.Value) -> Option<str> {
 
 /// Read by id from ADO itself, never from what a model said about the item.
 fn ado_work_item_facts(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, work_item_id: u64, within: std.time.Duration) -> domain.WorkItemFacts
-    needs { ports.McpTransport }
+    needs { ports.McpTransport, std.sys.Clock }
     fails { domain.AppError }
 {
-    let item = tool_payload(call_read(state, "wit_work_item", "{\"action\":\"get\",\"id\":${work_item_id}}", .Some(within))?)
+    let item = tool_payload(call_read_for_session(state, "wit_work_item", "{\"action\":\"get\",\"id\":${work_item_id}}", within)?)
     // A reply about some other item says nothing about this one.
     if number_at(item, "id") != .Some(work_item_id) {
         return domain.WorkItemFacts { work_item_id, area_path: .None, assigned_to_email: .None }
@@ -102,7 +102,7 @@ fn ado_work_item_facts(state: view std.sync.Shared<std.sync.Mutex<ClientState>>,
 }
 
 /// Azure DevOps over `ports.McpTransport`.
-pub layer Ado.Mcp(move env: std.sys.EnvMap): ports.Ado needs { ports.McpTransport, std.sys.Fs } {
+pub layer Ado.Mcp(move env: std.sys.EnvMap): ports.Ado needs { ports.McpTransport, std.sys.Fs, std.sys.Clock } {
     let state: std.sync.Shared<std.sync.Mutex<ClientState>> = new_client(.Ado)
     defer release_client(move state)
 
@@ -117,6 +117,9 @@ pub layer Ado.Mcp(move env: std.sys.EnvMap): ports.Ado needs { ports.McpTranspor
         ado_work_item_facts(state, work_item_id, within)?
     }
     fn health() -> domain.McpServerHealth { health_of(state) }
-    fn probe() -> domain.McpServerHealth { probe_client(state) }
+    fn probe() -> domain.McpServerHealth { probe_afresh(state) }
     fn read_attachment() -> Option<domain.McpAttachment> { attachment_of(state) }
+    fn read(tool: str, arguments_json: str, within: std.time.Duration) -> str fails { domain.AppError } {
+        read_for_session(state, tool, arguments_json, within)?
+    }
 }

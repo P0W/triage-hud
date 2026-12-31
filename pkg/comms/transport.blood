@@ -181,25 +181,29 @@ priv fn result_member(result: str, key: str) -> Option<str> {
     } catch { std.json.Bad { .. } => .None }
 }
 
-priv fn tool_names(result: str) -> Vec<str> {
-    let out: Vec<str> = []
+priv fn listed_tools(result: str) -> Vec<domain.McpTool> {
+    let out: Vec<domain.McpTool> = []
     try {
         let value = std.json.Value.parse(result)?
         let .Some(tools) = value.get_view("tools") else { return out }
         for i in 0..tools.len() {
             let .Some(tool) = tools.at_view(i) else { continue }
             let .Some(name) = tool.get_view("name") else { continue }
-            if name.as_str() is .Some(n) { out.push(n.clone()) }
+            let .Some(n) = name.as_str() else { continue }
+            let described = domain.McpTool { name: n.clone() }
+            if tool.get_view("description") is .Some(d) { described.description = d.as_str() ?? "" }
+            if tool.get_view("inputSchema") is .Some(schema) { described.schema = "$schema" }
+            out.push(described)
         }
     } catch { std.json.Bad { .. } => return [] }
     out
 }
 
-priv fn list_all_tools(peers: view std.sync.Shared<std.sync.Mutex<Peers>>, server: domain.McpServer, timeout_secs: u64) -> Vec<str>
+priv fn list_all_tools(peers: view std.sync.Shared<std.sync.Mutex<Peers>>, server: domain.McpServer, timeout_secs: u64) -> Vec<domain.McpTool>
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
     fails { domain.AppError }
 {
-    let tools: Vec<str> = []
+    let tools: Vec<domain.McpTool> = []
     let cursor: Option<str> = .None
     for _ in 0..MAX_TOOL_PAGES {
         let params = match cursor {
@@ -209,7 +213,7 @@ priv fn list_all_tools(peers: view std.sync.Shared<std.sync.Mutex<Peers>>, serve
         let page = try { send(peers, server, "tools/list", params, false, timeout_secs, .None)? } catch {
             e => fail scrubbed(e, secrets_of(server.spec)),
         }
-        for name in tool_names(page) { tools.push(name.clone()) }
+        for tool in listed_tools(page) { tools.push(tool.clone()) }
         let next = result_member(page, "nextCursor")
         if next is .None || next == cursor { break }
         cursor = next.clone()
@@ -221,7 +225,7 @@ pub layer McpTransport.Native(move env: std.sys.EnvMap): ports.McpTransport need
     let peers: std.sync.Shared<std.sync.Mutex<Peers>> = std.sync.Shared.new_mutex(Peers {})
     defer release_peers(move peers)
 
-    fn list_tools(server: domain.McpServer, timeout: std.time.Duration) -> Vec<str> fails { domain.AppError } {
+    fn list_tools(server: domain.McpServer, timeout: std.time.Duration) -> Vec<domain.McpTool> fails { domain.AppError } {
         provide { std.sys.Env.Fixed(env.clone()) } { list_all_tools(peers, server, timeout_secs_of(timeout))? }
     }
 

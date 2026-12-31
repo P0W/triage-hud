@@ -114,11 +114,7 @@ test "each role gets only the tools it needs" {
 }
 
 fn attachment(kind: domain.McpServerKind) -> domain.McpAttachment {
-    domain.McpAttachment {
-        server: domain.McpServer { key: "server", spec: .Http { url: "https://example.invalid", headers: [] } },
-        kind,
-        allowed_tools: ["fetch"],
-    }
+    domain.McpAttachment { kind, tools: [domain.McpTool { name: "fetch" }] }
 }
 
 test "a question about current state is checked on this PC only when the user allows it" {

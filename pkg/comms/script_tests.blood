@@ -18,6 +18,7 @@ struct Script {
     rules: Vec<Rule> = []
     write_result: str = "{\"content\":[],\"isError\":false}"
     write_fails: Option<domain.AppError> = .None
+    read_fails: Option<domain.AppError> = .None
     tools: Vec<str> = []
     fetched: Vec<str> = []
     writes: Vec<Call> = []
@@ -101,8 +102,12 @@ fn release_script(move script: std.sync.Shared<std.sync.Mutex<Script>>) {
 pub layer McpTransport.Scripted(move script: std.sync.Shared<std.sync.Mutex<Script>>): ports.McpTransport {
     defer release_script(move script)
 
-    fn list_tools(server: domain.McpServer, timeout: std.time.Duration) -> Vec<str> fails { domain.AppError } {
-        script.with_mutex(|mut s: Script| -> Vec<str> { s.tools.clone() })
+    fn list_tools(server: domain.McpServer, timeout: std.time.Duration) -> Vec<domain.McpTool> fails { domain.AppError } {
+        script.with_mutex(|mut s: Script| -> Vec<domain.McpTool> {
+            let out: Vec<domain.McpTool> = []
+            for name in s.tools { out.push(domain.McpTool { name: name.clone(), description: "About $name" }) }
+            out
+        })
     }
 
     fn call_tool(server: domain.McpServer, tool: str, arguments_json: str, timeout: std.time.Duration, within: Option<std.time.Duration>) -> str fails { domain.AppError } {
@@ -110,6 +115,7 @@ pub layer McpTransport.Scripted(move script: std.sync.Shared<std.sync.Mutex<Scri
             if tool == "fetch" || tool == "workiq_fetch_override" { return fetch(mut s, arguments_json) }
             if tool == "wit_work_item" {
                 s.fetched.push(arguments_json.clone())
+                if s.read_fails is .Some(e) { return .Err(e.clone()) }
                 return .Ok(s.write_result.clone())
             }
             s.writes.push(Call { tool: tool.clone(), arguments: arguments_json.clone() })

@@ -24,13 +24,22 @@ pub struct McpServer {
 @derive(Copy, Eq)
 pub enum McpServerKind { WorkIq, Ado }
 
-/// An MCP server a Copilot session may use, limited to read tools.
+/// A tool as its MCP server describes it.
+@derive(Eq)
+pub struct McpTool {
+    pub name: str
+    pub description: str = ""
+    /// The JSON Schema of its arguments.
+    pub schema: str = "{\"type\":\"object\"}"
+}
+
+/// The read tools of one MCP server a Copilot session may ask the app to call. The session
+/// never gets the server itself: each one it started would ask the user to sign in again.
 @derive(Eq)
 pub struct McpAttachment {
-    pub server: McpServer
     pub kind: McpServerKind
     /// Explicit read-only allowlist; never a wildcard.
-    pub allowed_tools: Vec<str>
+    pub tools: Vec<McpTool>
 }
 
 /// Inputs for the app's own work-item-scope tool.

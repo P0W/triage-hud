@@ -1,6 +1,6 @@
 Package {
     name: "engine"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Fs, .Env, .Clock, .Random, .Scheduler]
     test_caps: [.Stdio]
     deps: [Dep { name: "domain" }, Dep { name: "api" }, Dep { name: "ports" }, Dep { name: "brain" }]

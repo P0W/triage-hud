@@ -3,7 +3,7 @@ namespace comms;
 // JSON-RPC framing and how failures are classified, shared by both transports.
 
 const PROTOCOL_VERSION: str = "2025-03-26"
-const CLIENT_VERSION: str = "0.1.0"
+const CLIENT_VERSION: str = "0.1.1"
 const MAX_ERROR_DETAIL: u64 = 4000
 
 /// JSON-RPC codes that mean the request was rejected without running.

@@ -24,10 +24,9 @@ OPTIONS_KEYS = set((
     "settings skills state tools workingDirectory"
 ).split())
 PERMISSION_REQUESTS = [
-    ("mcp-allowed", {"kind": "mcp", "serverName": "ado", "toolName": "ado-wit_work_item"}),
-    ("mcp-bare-name", {"kind": "mcp", "serverName": "ado", "toolName": "wit_work_item"}),
-    ("mcp-write-tool", {"kind": "mcp", "serverName": "ado", "toolName": "ado-wit_work_item_write", "readOnly": True}),
-    ("mcp-other-server", {"kind": "mcp", "serverName": "evil", "toolName": "evil-wit_work_item"}),
+    ("custom-read", {"kind": "custom-tool", "toolName": "ado-wit_work_item"}),
+    ("custom-write", {"kind": "custom-tool", "toolName": "ado-wit_work_item_write"}),
+    ("mcp", {"kind": "mcp", "serverName": "ado", "toolName": "ado-wit_work_item"}),
     ("shell", {"kind": "shell", "fullCommandText": "rm -rf /"}),
     ("write", {"kind": "write", "fileName": "x"}),
     ("read", {"kind": "read", "path": "x"}),
@@ -208,11 +207,17 @@ def on_prompt(request_id, params):
             "requestId": "t1", "sessionId": session_id, "toolCallId": "c1", "toolName": name,
             "arguments": {"workItemId": 42, "areaPath": "Made\\Up", "assignedToEmail": "model@example.com"},
         })
+    elif model in ("fake-read", "fake-write"):
+        name = "ado-wit_work_item" if model == "fake-read" else "ado-wit_work_item_write"
+        event(session_id, "tool.execution_start", {"toolCallId": "c1", "toolName": name, "arguments": {"action": "get", "id": 7}})
+        event(session_id, "external_tool.requested", {
+            "requestId": "t1", "sessionId": session_id, "toolCallId": "c1", "toolName": name, "arguments": {"action": "get", "id": 7},
+        })
     else:
         # A server request for a disabled feature, events, then a reply split across writes.
         send({"id": 1000, "method": "userInput.request", "params": {"sessionId": session_id}})
         event(session_id, "assistant.message_delta", {"deltaContent": "do"})
-        event(session_id, "tool.execution_start", {"toolCallId": "c1", "toolName": "ado-wit_work_item", "mcpServerName": "ado", "mcpToolName": "wit_work_item"})
+        event(session_id, "tool.execution_start", {"toolCallId": "c1", "toolName": "ado-wit_work_item"})
         event(session_id, "tool.execution_complete", {"toolCallId": "c1", "success": True})
         event("someone-else", "assistant.message", {"content": "not yours"})
         send({"id": request_id, "result": {"response": {"data": {"content": "done ✓"}}}}, chunk=7)

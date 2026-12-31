@@ -1,6 +1,6 @@
 Package {
     name: "store"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Fs, .Clock, .Random, .Stdio]
     deps: [
         Dep { name: "domain" }

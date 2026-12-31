@@ -2,7 +2,8 @@ namespace comms;
 
 // MCP over a child process: one JSON message per line on stdin and stdout.
 
-const STARTUP_TIMEOUT_SECS: u64 = 60
+/// Long enough for `npx` to download the server the first time.
+const STARTUP_TIMEOUT_SECS: u64 = 180
 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3
 const MAX_LINE_BYTES: u64 = 33554432
 const IO_SLICE_NS: u64 = 20000000
@@ -158,7 +159,7 @@ priv fn handshake(mut conn: StdioConn, key: str, wait_secs: u64, budget: Option<
             },
         }
     } catch {
-        PipeFault.TimedOut => .Some(transient(key, if until < full { OUT_OF_TIME } else { "did not start within ${wait_secs}s" })),
+        PipeFault.TimedOut => .Some(transient(key, if until < full { OUT_OF_TIME } else { "did not start within ${wait_secs}s. The first start may still be downloading it; test again" })),
         PipeFault.Stalled => .Some(transient(key, "server stopped reading requests")),
         PipeFault.Closed => .Some(transient(key, "server exited without answering")),
     }

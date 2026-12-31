@@ -62,7 +62,7 @@ priv fn fetch_entities(state: view std.sync.Shared<std.sync.Mutex<ClientState>>,
     fails { domain.AppError }
 {
     let tool = tool_name(settings_of(state), "workiq_fetch", "fetch")
-    let payload: std.json.Value = try { tool_payload(call_read(state, tool, url_list(urls), .None)?) } catch {
+    let payload: std.json.Value = try { tool_payload(call_read(state, tool, url_list(urls))?) } catch {
         domain.AppError.McpToolError { server, detail } => {
             let payload = tool_payload(detail)
             if !present(payload, "results") { fail domain.AppError.McpToolError { server: server.clone(), detail: bounded(detail) } }
@@ -558,6 +558,9 @@ pub layer WorkIq.Mcp(move env: std.sys.EnvMap): ports.WorkIq needs { ports.McpTr
         workiq_draft_outlook_reply(state, message_id, reply_all, body, caption)?
     }
     fn health() -> domain.McpServerHealth { health_of(state) }
-    fn probe() -> domain.McpServerHealth { probe_client(state) }
+    fn probe() -> domain.McpServerHealth { probe_afresh(state) }
     fn read_attachment() -> Option<domain.McpAttachment> { attachment_of(state) }
+    fn read(tool: str, arguments_json: str, within: std.time.Duration) -> str fails { domain.AppError } {
+        read_for_session(state, tool, arguments_json, within)?
+    }
 }

@@ -131,6 +131,10 @@ pub layer WorkIq.Fake(move state: std.sync.Shared<std.sync.Mutex<WorkIqState>>):
         })
     }
     fn read_attachment() -> Option<domain.McpAttachment> { .None }
+    fn read(tool: str, arguments_json: str, within: std.time.Duration) -> str fails { domain.AppError } {
+        record(state, "read $tool $arguments_json")?
+        "read by Work IQ"
+    }
 }
 
 pub layer Ado.Fake(move state: std.sync.Shared<std.sync.Mutex<AdoState>>): ports.Ado {
@@ -162,4 +166,8 @@ pub layer Ado.Fake(move state: std.sync.Shared<std.sync.Mutex<AdoState>>): ports
         })
     }
     fn read_attachment() -> Option<domain.McpAttachment> { .None }
+    fn read(tool: str, arguments_json: str, within: std.time.Duration) -> str fails { domain.AppError } {
+        record_ado(state, "read $tool $arguments_json")?
+        "read by Azure DevOps"
+    }
 }

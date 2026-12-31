@@ -2,7 +2,7 @@ namespace copilot;
 
 /// The installed Copilot CLI over stdio: one child, shared by all sessions and restarted on
 /// demand after it exits. Provide it with `copilot.discover()`.
-pub layer Copilot.Cli(launch: Launch): ports.Copilot needs { ports.Ado, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+pub layer Copilot.Cli(launch: Launch): ports.Copilot needs { ports.WorkIq, ports.Ado, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let state: std.sync.Shared<std.sync.Mutex<Conn>> = new_state(launch)
     defer close(move state)
 

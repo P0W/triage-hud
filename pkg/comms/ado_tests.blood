@@ -66,3 +66,52 @@ test "work item facts come from the item itself" {
         assert other.area_path is .None && other.assigned_to_email is .None
     }
 }
+
+priv fn read_outcome(tool: str) -> str needs { ports.Ado } {
+    try { ports.Ado.read(tool, "{\"action\":\"get\",\"id\":1}", std.time.seconds(5))? } catch { e => e.message() }
+}
+
+test "a session's read goes through the policy gate and comes back as text" {
+    let script = new_script()
+    defer release_script(move script)
+    answer_writes(script, "{\"content\":[{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"text\",\"text\":\"two\"}]}")
+    script.with_mutex(|mut s: Script| { s.tools = ["wit_work_item", "wit_work_item_write"] })
+    provide { TestHost, McpTransport.Scripted(script.share()), Ado.Mcp(std.sys.EnvMap.empty()) } {
+        configure_ado("[]")?
+        // The tools are listed when nothing has asked for them yet.
+        let .Some(attached) = ports.Ado.read_attachment() else { assert false; return }
+        assert attached.tools.len() == 1 && attached.tools[0].name == "wit_work_item"
+        assert read_outcome("wit_work_item") == "one\ntwo"
+        assert read_outcome("wit_work_item_comment_write").contains("wit_work_item_comment_write")
+    }
+    assert written(script).is_empty()
+}
+
+test "a sign-in that fails is not asked for again until the user tests the connection" {
+    let failures: [domain.AppError; 2] = [
+        domain.AppError.McpAuthExpired { server: "ado", detail: "rejected" },
+        domain.AppError.McpTransient { server: "ado", detail: "no answer" },
+    ]
+    for i in 0..2 {
+        let script = new_script()
+        defer release_script(move script)
+        provide { TestHost, McpTransport.Scripted(script.share()), Ado.Mcp(std.sys.EnvMap.empty()) } {
+            configure_ado("[]")?
+            script.with_mutex(|mut s: Script| { s.read_fails = .Some(failures[i].clone()) })
+            let _ = read_outcome("wit_work_item")
+            assert read_outcome("wit_work_item").contains("Test connections")
+            assert fetched_urls(script).len() == 1
+
+            let _ = ports.Ado.probe()
+            script.with_mutex(|mut s: Script| { s.read_fails = .None })
+            let _ = read_outcome("wit_work_item")
+            assert fetched_urls(script).len() == 2
+            // One slow answer from a server that is signed in changes nothing.
+            script.with_mutex(|mut s: Script| { s.read_fails = .Some(domain.AppError.McpTransient { server: "ado", detail: "no answer" }) })
+            let _ = read_outcome("wit_work_item")
+            script.with_mutex(|mut s: Script| { s.read_fails = .None })
+            let _ = read_outcome("wit_work_item")
+            assert fetched_urls(script).len() == 4
+        }
+    }
+}

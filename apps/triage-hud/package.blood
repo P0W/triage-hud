@@ -1,6 +1,6 @@
 Package {
     name: "triage_hud"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "triage_hud.main"
     windows: Windows {
         icon: "assets/icon.ico"

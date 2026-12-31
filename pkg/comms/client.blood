@@ -10,7 +10,20 @@ struct ClientState {
     settings: domain.McpSettings
     teams_api_url: str = ""
     health: domain.McpServerHealth
+    /// The reviewed read tools, once the server has listed them.
+    tools: Vec<domain.McpTool> = []
+    /// A Copilot session's call is under way.
+    reading: bool = false
+    /// The server has answered a call, so it is signed in.
+    answered: bool = false
+    /// When Copilot sessions may use a server that failed to sign in again.
+    paused_until: u64 = 0
 }
+
+/// How long the user has to finish signing in.
+const SIGN_IN_WAIT_SECS: i64 = 180
+const PAUSE_SECS: u64 = 300
+const TURN_POLL_MILLIS: i64 = 20
 
 struct Target {
     server: domain.McpServer
@@ -81,6 +94,9 @@ fn configure_client(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, se
         s.timeout_secs = mcp.request_timeout_secs
         if !unchanged {
             s.server = server.clone()
+            s.tools = []
+            s.answered = false
+            s.paused_until = 0
             let endpoint: Option<str> = match server {
                 .Some(found) => .Some(redact_endpoint(found.spec)),
                 .None => .None,
@@ -131,15 +147,20 @@ priv fn record_outcome(state: view std.sync.Shared<std.sync.Mutex<ClientState>>,
             .None => {
                 s.health.connected = true
                 s.health.error = .None
+                s.answered = true
             },
             .Some(e) => match e {
                 // The server answered, so it is reachable.
-                .McpToolError { .. } => s.health.connected = true,
+                .McpToolError { .. } => {
+                    s.health.connected = true
+                    s.answered = true
+                },
                 // The caller's budget ran out, which says nothing about the server.
                 .McpTransient { detail, .. } | .McpUnconfirmed { detail, .. } if detail == OUT_OF_TIME => {},
                 .McpAuthExpired { .. } | .McpTransient { .. } | .McpUnconfirmed { .. } => {
                     s.health.connected = false
                     s.health.error = .Some(e.message())
+                    s.answered = false
                 },
                 _ => {},
             },
@@ -159,15 +180,16 @@ fn is_error_result(result: str) -> bool {
 }
 
 /// The one gate: policy first, then the call. Returns the tool result JSON.
-priv fn call_tool(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, tool: str, arguments_json: str, mode: Access, within: Option<std.time.Duration>) -> str
+priv fn call_tool(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, tool: str, arguments_json: str, mode: Access, within: Option<std.time.Duration>, signing_in: bool = false) -> str
     needs { ports.McpTransport }
     fails { domain.AppError }
 {
     let kind = state.with_mutex(|mut s: ClientState| -> domain.McpServerKind { s.kind })
     enforce(kind, tool, arguments_json, mode)?
     let target = target_of(state)?
+    let timeout = if signing_in { std.time.Duration { ns: std.num.max(target.timeout.ns, SIGN_IN_WAIT_SECS * 1000000000) } } else { target.timeout }
     let outcome: Result<str, domain.AppError> = try {
-        .Ok(ports.McpTransport.call_tool(target.server, tool, arguments_json, target.timeout, within)?)
+        .Ok(ports.McpTransport.call_tool(target.server, tool, arguments_json, timeout, within)?)
     } catch {
         e => .Err(e),
     }
@@ -192,11 +214,88 @@ priv fn bounded_result(result: str) -> str {
     domain.truncate_chars(result, 100000)
 }
 
-fn call_read(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, tool: str, arguments_json: str, within: Option<std.time.Duration>) -> str
+fn call_read(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, tool: str, arguments_json: str) -> str
     needs { ports.McpTransport }
     fails { domain.AppError }
 {
-    call_tool(state, tool, arguments_json, .Read, within)?
+    call_tool(state, tool, arguments_json, .Read, .None)?
+}
+
+/// Waits until no other session's call is under way. A server may ask the user to sign in, so
+/// calls go one at a time and stop once that fails: each would open another sign-in window.
+/// Returns whether this call may be the one that signs in.
+priv fn take_turn(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, until: u64) -> bool
+    needs { std.sys.Clock }
+    fails { domain.AppError }
+{
+    loop {
+        let now = std.sys.Clock.now()
+        let turn = state.with_mutex(|mut s: ClientState| -> Result<Option<bool>, domain.AppError> {
+            if now < s.paused_until {
+                return .Err(transient(s.health.server_key, "it did not answer or finish signing in, so research leaves it alone for a few minutes. Test connections to try now"))
+            }
+            if s.reading { return .Ok(.None) }
+            s.reading = true
+            .Ok(.Some(!s.answered))
+        })
+        match turn {
+            .Err(e) => fail e.clone(),
+            .Ok(.Some(signing_in)) => return signing_in,
+            .Ok(.None) => {},
+        }
+        if now >= until { fail transient(server_key_of(state), OUT_OF_TIME) }
+        std.sys.Clock.sleep(std.time.millis(TURN_POLL_MILLIS))
+    }
+}
+
+/// A read for a Copilot session. Takes turns with the others and gives up on the server for a
+/// while when it does not sign in.
+fn call_read_for_session(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, tool: str, arguments_json: str, within: std.time.Duration) -> str
+    needs { ports.McpTransport, std.sys.Clock }
+    fails { domain.AppError }
+{
+    let until = std.sys.Clock.now() + (if within.ns > 0 { within.ns.to_u64() } else { 0 })
+    let signing_in = take_turn(state, until)?
+    let now = std.sys.Clock.now()
+    let left: i64 = if until > now { (until - now).to_i64() } else { 0 }
+    let outcome = try call_tool(state, tool, arguments_json, .Read, .Some(std.time.Duration { ns: left }), signing_in)
+    let ended = std.sys.Clock.now()
+    state.with_mutex(|mut s: ClientState| {
+        s.reading = false
+        if outcome is .Err(e) {
+            let silent = signing_in && (e is .McpTransient { .. } || e is .McpUnconfirmed { .. })
+            if silent || e is .McpAuthExpired { .. } { s.paused_until = ended + PAUSE_SECS * 1000000000 }
+        }
+    })
+    match outcome {
+        .Ok(result) => result.clone(),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// What a tool result says, as the text a model reads.
+fn readable_result(result: str) -> str {
+    let raw = parse_json(result) ?? return bounded_result(result)
+    let out: str = ""
+    for item in list_at(raw, "content") {
+        if text_at(item, "text") is .Some(text) {
+            if !out.is_empty() { out.push("\n") }
+            out.push(text)
+        }
+    }
+    if out.is_empty() && json_at(raw, "structuredContent") is .Some(structured) { out = "$structured" }
+    bounded_result(if out.is_empty() { result.clone() } else { out })
+}
+
+/// `call_read_for_session`, with the result or the error as the model should read it.
+fn read_for_session(state: view std.sync.Shared<std.sync.Mutex<ClientState>>, tool: str, arguments_json: str, within: std.time.Duration) -> str
+    needs { ports.McpTransport, std.sys.Clock }
+    fails { domain.AppError }
+{
+    readable_result(try { call_read_for_session(state, tool, arguments_json, within)? } catch {
+        domain.AppError.McpToolError { server, detail } => fail domain.AppError.McpToolError { server: server.clone(), detail: readable_result(detail) },
+        e => fail e,
+    })
 }
 
 /// A write the user approved. Sent at most once.
@@ -211,10 +310,16 @@ fn health_of(state: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> domain
     state.with_mutex(|mut s: ClientState| -> domain.McpServerHealth { s.health.clone() })
 }
 
-/// "Test connections": lists the server's tools and records the reviewed ones.
+/// "Test connections": also lets Copilot sessions use a server that failed to sign in.
+fn probe_afresh(state: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> domain.McpServerHealth needs { ports.McpTransport } {
+    state.with_mutex(|mut s: ClientState| { s.paused_until = 0 })
+    probe_client(state)
+}
+
+/// Lists the server's tools and records the reviewed ones.
 fn probe_client(state: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> domain.McpServerHealth needs { ports.McpTransport } {
     let kind = state.with_mutex(|mut s: ClientState| -> domain.McpServerKind { s.kind })
-    let listed: Result<Vec<str>, domain.AppError> = try {
+    let listed: Result<Vec<domain.McpTool>, domain.AppError> = try {
         let target = target_of(state)?
         .Ok(ports.McpTransport.list_tools(target.server, target.timeout)?)
     } catch {
@@ -225,8 +330,11 @@ fn probe_client(state: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> dom
             .Ok(tools) => {
                 s.health.connected = true
                 s.health.error = .None
-                s.health.read_tools_discovered = read_tools(kind, tools)
-                s.health.write_tools_discovered = write_tools(kind, tools)
+                let names: Vec<str> = []
+                for tool in tools { names.push(tool.name.clone()) }
+                s.health.read_tools_discovered = read_tools(kind, names)
+                s.health.write_tools_discovered = write_tools(kind, names)
+                s.tools = tools.filter({ t => classify(kind, t.name) == .Some(Access.Read) })
             },
             .Err(e) => {
                 s.health.connected = false
@@ -239,26 +347,12 @@ fn probe_client(state: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> dom
     health_of(state)
 }
 
-/// Every reviewed read tool, for a server that has not been probed.
-priv fn all_read_tools(kind: domain.McpServerKind) -> Vec<str> {
-    let names: Vec<str> = match kind {
-        .WorkIq => ["fetch", "ask", "get_schema", "search_paths"],
-        .Ado => [
-            "advsec_alerts", "core_list_project_teams", "core_list_projects", "pipelines_build",
-            "pipelines_build_log", "pipelines_definition", "pipelines_run", "repo_branch", "repo_file",
-            "repo_pull_request", "repo_pull_request_thread", "repo_repository", "repo_search_commits",
-            "search_code", "search_wiki", "search_workitem", "wiki", "wit_backlog", "wit_query",
-            "wit_work_item", "wit_work_item_attachment", "work",
-        ],
-    }
-    names
-}
-
-fn attachment_of(state: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> Option<domain.McpAttachment> {
+/// The reviewed read tools, listed first when they are not known yet.
+fn attachment_of(state: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> Option<domain.McpAttachment> needs { ports.McpTransport } {
+    let missing = state.with_mutex(|mut s: ClientState| -> bool { s.server is .Some(_) && s.tools.is_empty() })
+    if missing { let _ = probe_client(state) }
     state.with_mutex(|mut s: ClientState| -> Option<domain.McpAttachment> {
-        let .Some(server) = s.server else { return .None }
-        let discovered = s.health.read_tools_discovered.clone()
-        let allowed_tools = if discovered.is_empty() { all_read_tools(s.kind) } else { discovered }
-        .Some(domain.McpAttachment { server: server.clone(), kind: s.kind, allowed_tools })
+        if s.server is .None || s.tools.is_empty() { return .None }
+        .Some(domain.McpAttachment { kind: s.kind, tools: s.tools.clone() })
     })
 }
